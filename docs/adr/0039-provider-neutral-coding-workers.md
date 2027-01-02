@@ -101,7 +101,7 @@ SPEC과 plan은 **제어기가 모델 없이 만든다**(P1). 같은 프로바�
 - **맞춰 보기.** 표지는 `afdesk/10` 하나다. 뜻은 "이 동사와 기록을 안다"이지 "agy가 켜졌다"가 아니다. 켜짐, 고정, 실측은 동사의 답에 있는 값이다. 그래서 프로바이더가 늘어도 표지가 늘지 않는다. Desk는 서술자와 코어 답이 **둘 다** 된다고 할 때만 고른다.
 - **모델 없는 시작.** 모델을 고르지 않는 것은 정상이다. 코어는 기본 모델로 띄우고 `model_origin: "provider_default"`로 적는다. 요청한 모델과 관측한 모델이 다르면 프롬프트를 보내기 전에 닫는다.
 - **준비 단계(계약 §53.5).** SPEC은 `af start`가, plan은 `af continue`가 만든다. 검증 줄이 없는 이슈는 사람의 확인 1회 없이는 `run.done`이 되지 않는다. 화면은 이것을 시작 전에 알린다.
-- **진행 루프(계약 §18.2).** board의 `worker.path`가 `managed`인 run만 민다. 허용하는 모양은 `run-tasks`와 `continue` 둘뿐이다. `--approve`가 있으면 부르지 않는다. `host_boot_hold`, `scope_paused`(`settings.automations.enabled=false`), 코어 보류, `project_paused`(`kill switch`)에서는 0회다 *(전역 `estop`은 `#5237`·`ADR-0035 §11`으로 폐기)*.
+- **진행 루프(계약 §18.2).** board의 `worker.path`가 `managed`인 run만 민다. 허용하는 모양은 `run-tasks`와 `continue` 둘뿐이다. `--approve`가 있으면 부르지 않는다. `boot-hold`, (`estop`, `#5237` PR 3 제거 예정), 코어 보류, 프로젝트 `kill switch`에서는 0회다(PR 3 이행 전까지 기존 `estop` 차단 유지).
 - **예산(계약 §53.6).** USD를 지어내지 않는다. `dailyUnpricedRuns`의 기본값은 `0`이다. 이 한도는 횟수만 막고 금액은 막지 못한다. 화면이 이 말을 보인다. `itemBudgetUsd`가 있는 프로젝트에서는 금액을 모르는 프로바이더의 새 시작을 거절한다.
 - **실측 기록(계약 §53.7).** 호출 묶음마다 소유자 승인이 따로 필요하다. 필요한 회차가 모두 통과해야 `measured`가 참이다. 기록은 기계 id에 묶인다. 같은 OS 사용자가 일부러 만든 거짓 기록은 막지 못한다.
 

@@ -119,7 +119,7 @@
 | **8. 코딩 턴 경과·남은 시간 표시 및 읽기 전용 환경·하네스 진단 (`CD-G6`)** | **Class B 격리 모듈** (`server-rs/crates/af-desk-server/src/turn_budget_diagnostics.rs`, `GET /api/diagnostics/harness`, `GET /api/sessions/:id`·`/snapshot`의 `turnTiming`, `CONTRACTS.md §60`) | **Unship 트리거**: 지원하는 모든 프로바이더 CLI가 턴 경과·남은 시간과 읽기 전용 환경 건강 진단을 네이티브로 제공하거나, 3~6개월 정기 감사에서 운영 의존도가 0건으로 확인될 때 단일 diff로 제거한다.<br>**끄는 방법**: `AFDESK_B_OFF=1`이면 세션 조회 응답에서 `turnTiming`을 생략하고 진단 엔드포인트는 `classBDisabled: true`, `turnTimingEnabled: false`, `activeTurns: []`를 반환한다. DB·`af` 원장·`run.done` 쓰기 권한은 0건이며 모바일 토큰은 `DeniedForMobile` + `owner_required`로 fail-closed 차단한다. |
 
 - **공통 유지 기준**: 한 프로바이더라도 품질이 나빠지면 보완을 유지한다. 새 모델 하나의 결과만으로 모든 프로바이더에서 지우지 않는다.
-- **제외 대상 (Class A 영구 불변식)**: 권한, 3단계 정지(`host_boot_hold` > `scope_paused(settings.automations.enabled=false)` > `project_paused(kill-switch)`) 및 개별 봇·대화·작업 중단(전역 E-Stop은 `#5237`·`ADR-0035 §11`으로 폐기), 호출 상한, 원장(`af`), 완료 증거(`run.done`·`evidence_ref`)는 재검토·제거 대상에서 제외한다.
+- **제외 대상 (Class A 영구 불변식)**: 권한, 범위별·프로젝트별 정지(`host_boot_hold` > `scope_paused`(자동화 전체 끄기 `settings.automations.enabled = false`·공장 전역 `kill switch`·봇 일시정지 등) > `project_paused`(프로젝트 `kill switch`·프로젝트별 자동화 일시정지 등), `CONTRACTS.md` §30.3) 및 개별 봇·대화·작업 중단(전역 E-Stop은 `#5237`·`ADR-0035 §11`으로 폐기 결정됐으나 PR 3 이행 전까지 기존 차단을 유지한다), 호출 상한, 원장(`af`), 완료 증거(`run.done`·`evidence_ref`)는 재검토·제거 대상에서 제외한다.
 
 #### 모델이 새로 나왔을 때의 재평가 절차
 

@@ -55,7 +55,7 @@
 
 | 부류 | 대상 | 격리·해제 방법 |
 |---|---|---|
-| **Class A (영구 유지)** | 모델별 능력 검증·`unknown` fail-closed, 단일 조정 주체 상호배제, `provenance == user` 출처·역할·예산·`estop_epoch`*(전역 E-Stop은 `#5237`·`ADR-0035 §11`으로 폐기, 내부 승인·복원 세대 번호만 유지하며 후속 명칭 정리 예정)* 검사, `plan_slices` 승인 경로, `run.done` 완료 진실, `af-protocol/src/pm_delegation.rs` 검증 | 상시 유지. `AFDESK_B_OFF=1`에서도 생략하지 않는다 |
+| **Class A (영구 유지)** | 모델별 능력 검증·`unknown` fail-closed, 단일 조정 주체 상호배제, `provenance == user` 출처·역할·예산·`estop_epoch`*(전역 E-Stop은 `#5237`·`ADR-0035 §11.1`으로 폐기 결정; 내부 승인·복원 세대 번호 `estop_epoch`는 DB 열·와이어 서명 필드는 유지하고 Rust 내부 접근 함수만 중립 이름으로 분리)* 검사, `plan_slices` 승인 경로, `run.done` 완료 진실, `af-protocol/src/pm_delegation.rs` 검증 | 상시 유지. `AFDESK_B_OFF=1`에서도 생략하지 않는다 |
 | **Class B (삭제 가능)** | `routes_batch3/pm_assist/` 단일 경계 하네스, `consult_read_only` 6번째 PM 도구 노출·호스트 턴 범위 조사 자식 실행, 선택적 호출 유도 프롬프트 | `AFDESK_B_OFF=1` 또는 `sessions.pm_auto_delegation` 비활성 시 즉시 0도구·0spawn으로 차단한다 |
 
 - **측정 게이트 (`ADR-0033` §4~§5 기준, P5 게이트):** 운영 개방 전 관찰 전용 측정으로 조합별 유효 요청 수, 발화 수, 안전 위반 수, 중단 후 잔존 자식 수, 토큰 비용을 기록한다. 측정 결과가 없는 조합은 `candidate`로 두고 `native_exclusive`나 `host_exclusive`를 열지 않는다.
