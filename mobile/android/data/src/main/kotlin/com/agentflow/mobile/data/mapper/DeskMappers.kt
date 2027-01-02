@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.BudgetRow
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.ContextHandoffHop
 import com.agentflow.mobile.core.model.DurationLabel
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.ExternalConnectorKind
@@ -55,6 +56,10 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
+import com.agentflow.mobile.core.model.SESSION_HANDOFF_CAPABILITY_ID
+import com.agentflow.mobile.core.model.SessionContextHandoff
+import com.agentflow.mobile.core.model.SessionContextHandoffParser
 import com.agentflow.mobile.core.model.SessionQuestion
 import com.agentflow.mobile.core.model.SessionQueuedMessage
 import com.agentflow.mobile.core.model.SessionQuestionOption
@@ -131,6 +136,8 @@ import com.agentflow.mobile.core.network.dto.BotTemplateCategoryDto
 import com.agentflow.mobile.core.network.dto.BotTemplateListingDto
 import com.agentflow.mobile.core.network.dto.BotToolEventDto
 import com.agentflow.mobile.core.network.dto.BudgetsDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffHopDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
@@ -1154,7 +1161,72 @@ object DeskMappers {
             serviceTier = dto.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
             purpose = dto.purpose?.trim()?.takeIf { it.isNotEmpty() },
             hostLoginInUse = explicitHostLogin && resolvedAccountId == null && resolvedProvider != null,
+            contextHandoff = mapContextHandoff(dto.contextHandoff),
         )
+    }
+
+    fun isSessionsHandoffAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
+        capabilities?.takeIf { it.schema == 1 }
+            ?.items?.get(SESSION_HANDOFF_CAPABILITY_ID)?.state == "available"
+
+    fun mapContextHandoff(dto: ContextHandoffDto?): SessionContextHandoff? {
+        if (dto == null) return null
+        val sources = dto.sources.mapNotNull(::mapContextHandoffHop)
+        val target = mapContextHandoffHop(dto.target) ?: return null
+        if (sources.isEmpty()) return null
+        return SessionContextHandoff(
+            seqIndex = if (dto.seqIndex > 0) dto.seqIndex else sources.size,
+            sources = sources,
+            target = target,
+            updatedAt = dto.updatedAt?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    private fun mapContextHandoffHop(dto: ContextHandoffHopDto): ContextHandoffHop? {
+        val provider = dto.provider.trim()
+        val model = dto.model?.trim()?.takeIf { it.isNotEmpty() }
+        if (provider.isEmpty() && model == null) return null
+        return ContextHandoffHop(
+            provider = provider,
+            model = model,
+            accountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() },
+            accountDisplayName = dto.accountDisplayName?.trim()?.takeIf { it.isNotEmpty() },
+            switchedAt = dto.switchedAt?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    fun mapContextHandoffNoticeItem(
+        element: JsonElement?,
+        fallbackSessionId: String,
+        fallbackHandoff: SessionContextHandoff? = null,
+    ): ProjectSessionMessage? {
+        val root = element as? JsonObject ?: return null
+        val inner = root["item"] as? JsonObject
+        val entry = if (inner != null) {
+            SessionItemDto(
+                sessionId = root["sessionId"].primitiveContentOrNull()?.trim().orEmpty().ifEmpty { fallbackSessionId },
+                threadId = root["threadId"].primitiveContentOrNull()?.trim().orEmpty(),
+                turnId = root["turnId"].primitiveContentOrNull()?.trim().orEmpty(),
+                position = (root["position"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0,
+                item = inner,
+                createdAt = root["createdAt"].primitiveContentOrNull(),
+                updatedAt = root["updatedAt"].primitiveContentOrNull(),
+            )
+        } else {
+            SessionItemDto(
+                sessionId = fallbackSessionId,
+                turnId = root["turnId"].primitiveContentOrNull()?.trim().orEmpty(),
+                item = root,
+                createdAt = root["createdAt"].primitiveContentOrNull(),
+                updatedAt = root["updatedAt"].primitiveContentOrNull(),
+            )
+        }
+        val mapped = mapSessionItem(entry) ?: return null
+        return if (mapped.contextHandoff == null && fallbackHandoff != null) {
+            mapped.copy(contextHandoff = fallbackHandoff)
+        } else {
+            mapped
+        }
     }
 
     fun isProjectModesAvailable(capabilities: CapabilitiesSnapshotDto?): Boolean =
@@ -1633,6 +1705,11 @@ object DeskMappers {
             "notice" -> {
                 val code = obj["code"].primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val level = obj["level"].primitiveContentOrNull()?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "info"
+                val parsedHandoff = if (code?.equals(SESSION_CONTEXT_HANDOFF_NOTICE_CODE, ignoreCase = true) == true) {
+                    SessionContextHandoffParser.parseJson(obj["contextHandoff"] ?: obj["data"] ?: obj["handoff"] ?: obj)
+                } else {
+                    null
+                }
                 val rawText = firstNonBlank(
                     obj["message"].primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
@@ -1640,17 +1717,19 @@ object DeskMappers {
                 val resolvedText = rawText.ifEmpty {
                     when (code?.lowercase()) {
                         "team_result_missing" -> "팀 결과가 빠졌을 수 있어요."
+                        SESSION_CONTEXT_HANDOFF_NOTICE_CODE -> if (parsedHandoff != null) "컨텍스트 인계" else ""
                         else -> ""
                     }
                 }
-                if (resolvedText.isEmpty()) null else ProjectSessionMessage(
+                if (resolvedText.isEmpty() && parsedHandoff == null) null else ProjectSessionMessage(
                     messageId = id,
                     role = BotChatRole.SYSTEM,
-                    content = resolvedText,
+                    content = resolvedText.ifEmpty { "컨텍스트 인계" },
                     createdAtEpochMs = createdAtEpochMs,
                     isError = level == "error",
                     noticeCode = code ?: "notice",
                     noticeLevel = level,
+                    contextHandoff = parsedHandoff,
                 )
             }
             "user_question" -> mapUserQuestion(obj)?.let { userQuestion ->

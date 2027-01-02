@@ -133,3 +133,63 @@ data class SessionScheduleActionRequestDto(
     val requestId: String,
     val expectedRevision: String,
 )
+
+@Serializable
+data class SessionAgentCountsDto(
+    val running: Int = 0,
+    val waiting: Int = 0,
+    val blocked: Int = 0,
+    val done: Int = 0,
+    val failed: Int = 0,
+    val cancelled: Int = 0,
+    val unconfirmed: Int = 0,
+    val active: Int = 0,
+    val past: Int = 0,
+    val total: Int = 0,
+)
+
+@Serializable
+data class SessionAgentTargetDto(
+    val type: String = "",
+    val sessionId: String? = null,
+    val runId: String? = null,
+    val taskId: String? = null,
+    val threadId: String? = null,
+    val turnId: String? = null,
+    val itemId: String? = null,
+)
+
+@Serializable
+data class SessionAgentItemDto(
+    val key: String = "",
+    val parentKey: String? = null,
+    val kind: String = "",
+    val status: String = "",
+    val title: String? = null,
+    val role: String? = null,
+    val provider: String = "",
+    val model: String? = null,
+    val reason: String? = null,
+    val detail: String? = null,
+    val attempt: Int? = null,
+    val startedAt: String? = null,
+    val endedAt: String? = null,
+    val unobserved: List<String> = emptyList(),
+    val target: SessionAgentTargetDto? = null,
+    val accountLabel: String? = null,
+)
+
+@Serializable
+data class SessionAgentsResponseDto(
+    val schema: String = "",
+    val sessionId: String = "",
+    val projectId: String? = null,
+    val scope: String = "active",
+    val revision: String = "",
+    val observation: String = "unobservable",
+    val unobserved: List<String> = emptyList(),
+    val counts: SessionAgentCountsDto? = null,
+    val taskCounts: SessionAgentCountsDto? = null,
+    val items: List<SessionAgentItemDto> = emptyList(),
+    val nextCursor: String? = null,
+)

@@ -704,6 +704,8 @@ data class DeskSnapshot(
     val projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     val pmWorkTasksAvailable: Boolean = false,
     val sessionSchedulesAvailable: Boolean = false,
+    val sessionsHandoffAvailable: Boolean = false,
+    val sessionsAgentsAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -1018,6 +1020,7 @@ data class ProjectSessionSummary(
     val serviceTier: String? = null,
     val purpose: String? = null,
     val hostLoginInUse: Boolean = false,
+    val contextHandoff: SessionContextHandoff? = null,
 ) {
     val isWorkTask: Boolean
         get() = purpose.equals(WORK_TASK_SESSION_PURPOSE, ignoreCase = true)
@@ -1215,6 +1218,7 @@ data class ProjectSessionMessage(
     val toolCalls: ImmutableList<SessionToolCall> = persistentListOf(),
     val sideChatDelivery: SideChatDelivery? = null,
     val threadId: String? = null,
+    val contextHandoff: SessionContextHandoff? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

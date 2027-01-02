@@ -350,6 +350,39 @@ data class SideChatResponseDto(
 )
 
 @Serializable
+data class ContextHandoffHopDto(
+    val provider: String = "",
+    val model: String? = null,
+    val accountId: String? = null,
+    val accountDisplayName: String? = null,
+    val switchedAt: String? = null,
+)
+
+@Serializable
+data class ContextHandoffDto(
+    val seqIndex: Int = 0,
+    val sources: List<ContextHandoffHopDto> = emptyList(),
+    val target: ContextHandoffHopDto = ContextHandoffHopDto(),
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class ContextHandoffRequestDto(
+    val provider: String,
+    val model: String? = null,
+    val accountId: JsonElement? = null,
+    val effort: String? = null,
+    val note: String? = null,
+)
+
+@Serializable
+data class ContextHandoffResponseDto(
+    val session: SessionDto? = null,
+    val contextHandoff: ContextHandoffDto? = null,
+    val item: JsonElement? = null,
+)
+
+@Serializable
 data class SessionDto(
     val id: String,
     val projectId: String? = null,
@@ -376,6 +409,7 @@ data class SessionDto(
     val worktreeRemovedAt: String? = null,
     val parentSessionId: String? = null,
     val hostLoginInUse: JsonElement? = null,
+    val contextHandoff: ContextHandoffDto? = null,
 )
 
 @Serializable

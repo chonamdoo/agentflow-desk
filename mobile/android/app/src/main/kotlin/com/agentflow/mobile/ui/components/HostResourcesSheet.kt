@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionAgentsPage
 import com.agentflow.mobile.core.model.SessionOverviewData
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.SessionWorkItem
@@ -50,9 +51,11 @@ data class SessionOverviewBindings(
     val sessionStatusLabel: String? = null,
     val data: SessionOverviewData = SessionOverviewData(),
     val workItems: List<SessionWorkItem> = emptyList(),
-    val runningAgentsCount: Int = 0,
-    val totalAgentsCount: Int = 0,
-    val failedAgentsCount: Int = 0,
+    val sessionAgentsAvailable: Boolean = false,
+    val sessionAgentsPage: SessionAgentsPage? = null,
+    val sessionAgentsLoadedCount: Int = 0,
+    val sessionAgentsLoading: Boolean = false,
+    val sessionAgentsError: String? = null,
     val backgroundWorkSummary: String? = null,
     val liveSurfaceDeviceName: String? = null,
     val onSwitchHost: (() -> Unit)? = null,
@@ -185,11 +188,6 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
     } else {
         SessionOverviewFormatter.formatSchedulesSummary(data.schedules)
     }
-    val agentsTrailing = when {
-        overview.totalAgentsCount > 0 -> "${overview.runningAgentsCount}/${overview.totalAgentsCount}"
-        else -> "없음"
-    }
-    val agentsSubtitle = if (overview.failedAgentsCount > 0) "실패 ${overview.failedAgentsCount}건" else null
     val workItemsCount = SessionOverviewFormatter.formatWorkItemsCount(overview.workItems)
     val diffText = SessionOverviewFormatter.formatDiffSummary(data.diff)
     val artifactsCount = SessionOverviewFormatter.formatArtifactsCount(data.artifacts)
@@ -253,11 +251,20 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
         )
     }
 
-    if (overview.totalAgentsCount > 0 || overview.onOpenAgents != null) {
+    if (overview.sessionAgentsAvailable) {
+        val summaryTrailing = when {
+            overview.sessionAgentsPage != null -> SessionOverviewFormatter.formatAgentsSummary(
+                page = overview.sessionAgentsPage,
+                loadedItemsCount = overview.sessionAgentsLoadedCount,
+            )
+            !overview.sessionAgentsError.isNullOrBlank() -> "확인할 수 없음"
+            overview.sessionAgentsLoading -> "확인 중…"
+            else -> "확인할 수 없음"
+        }
         NaraRow(
-            title = "실행 중인 에이전트",
-            subtitle = agentsSubtitle,
-            trailing = agentsTrailing,
+            title = "에이전트",
+            subtitle = overview.sessionAgentsPage?.formatSummarySubtitle(overview.sessionAgentsLoadedCount),
+            trailing = summaryTrailing,
             leading = {
                 Icon(
                     imageVector = DsIcons.Agents,
@@ -266,7 +273,7 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
                     modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                 )
             },
-            onClick = if (overview.totalAgentsCount > 0) overview.onOpenAgents else null,
+            onClick = overview.onOpenAgents,
             modifier = Modifier.testTag("overview-agents-row"),
         )
     }

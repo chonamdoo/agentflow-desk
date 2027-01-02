@@ -14,15 +14,20 @@ import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.ContextHandoffException
+import com.agentflow.mobile.core.model.ContextHandoffRequest
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionDetailFetchException
 import com.agentflow.mobile.ui.screens.NaraInboxSiftPolicy
 import com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
@@ -198,6 +203,82 @@ class NaraChatInboxServerTest : WiringServerCase() {
         assertTrue(confirmIds.contains("inbox:qa-inbox-approval-1"))
         assertTrue(confirmIds.contains("inbox:qa-inbox-pr-1"))
         assertEquals(1, BoardProjection.project(confirmSnapshot.boardCards, BoardFilter.APPROVAL).attention.count { it.id == "inbox:qa-inbox-approval-1" })
+
+        assertTrue(confirmSnapshot.sessionsAgentsAvailable)
+        assertTrue(confirmSnapshot.sessionsHandoffAvailable)
+        val handoffSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"agent","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Nara Handoff Chat"}""",
+        ).text("sessionId")
+        val readonlyToken = pairedToken(MobileScope.MOBILE_READONLY)
+        val readonlyDevice = Device(readonlyToken, MobileScope.MOBILE_READONLY.wire)
+        val staleReadonly = Device(readonlyToken, MobileScope.MOBILE_STANDARD.wire)
+        val roAgents = runBlocking {
+            readonlyDevice.overview.loadSessionAgents(readonlyDevice.host, handoffSessionId, SessionAgentsScope.ACTIVE).getOrThrow()
+        }
+        assertEquals(handoffSessionId, roAgents.sessionId)
+        val disabledAgentsDevice = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val disabledOverviewVm = SessionOverviewViewModel(disabledAgentsDevice.overview)
+        disabledOverviewVm.bindSession(
+            host = disabledAgentsDevice.host,
+            sessionId = handoffSessionId,
+            sessionsAgentsAvailable = false,
+        )
+        disabledOverviewVm.openAgentsSheet()
+        assertTrue(disabledAgentsDevice.answered.none { it.contains("/agents") })
+
+        val handoffDetail = runBlocking { device.sessions.loadSession(handoffSessionId).getOrThrow() }
+        val provider = requireNotNull(handoffDetail.session.provider)
+        call(
+            "PATCH",
+            "/api/settings",
+            """{"providers":{"allowlist":[{"provider":"$provider","model":"model-b","account":"default"},{"provider":"$provider","model":"model-c","account":"default"}]}}""",
+        )
+        val roServerErr = runBlocking {
+            staleReadonly.overview.contextHandoff(
+                staleReadonly.host,
+                handoffSessionId,
+                ContextHandoffRequest(provider = provider, model = "model-b"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(403, roServerErr.httpStatus)
+        assertTrue(roServerErr.errorCode in setOf("readonly_forbidden", "forbidden"))
+
+        val secretToken = listOf("sk", "ant", "api03", "NaraChatSecretValue1234567890abcdef").joinToString("-")
+        val secretErr = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                handoffSessionId,
+                ContextHandoffRequest(provider = provider, model = "model-b", note = "key=$secretToken"),
+            )
+        }.exceptionOrNull() as ContextHandoffException
+        assertEquals(400, secretErr.httpStatus)
+        assertEquals("secret_detected", secretErr.errorCode)
+
+        val firstHop = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                handoffSessionId,
+                ContextHandoffRequest(provider = provider, model = "model-b", note = "채팅 인계 1"),
+            ).getOrThrow()
+        }
+        val secondHop = runBlocking {
+            device.overview.contextHandoff(
+                device.host,
+                handoffSessionId,
+                ContextHandoffRequest(provider = provider, model = "model-c"),
+            ).getOrThrow()
+        }
+        assertEquals(1, firstHop.contextHandoff.seqIndex)
+        assertEquals(2, secondHop.contextHandoff.seqIndex)
+        assertEquals(3, secondHop.contextHandoff.chain.size)
+        val afterHandoffDetail = runBlocking { device.sessions.loadSession(handoffSessionId).getOrThrow() }
+        assertTrue(
+            afterHandoffDetail.messages.any {
+                it.noticeCode == SESSION_CONTEXT_HANDOFF_NOTICE_CODE && it.contextHandoff?.seqIndex == 2
+            },
+        )
         assertEquals(1, BoardProjection.project(confirmSnapshot.boardCards, BoardFilter.MERGE).attention.count { it.id == "inbox:qa-inbox-pr-1" })
     }
 }

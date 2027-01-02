@@ -1,9 +1,17 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
+import com.agentflow.mobile.core.model.ContextHandoffException
+import com.agentflow.mobile.core.model.ContextHandoffRequest
+import com.agentflow.mobile.core.model.ContextHandoffResult
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.SessionAgentsException
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
+import com.agentflow.mobile.core.model.SessionContextHandoffParser
 import com.agentflow.mobile.core.model.SessionDiffSummary
 import com.agentflow.mobile.core.model.SessionFlowSnapshot
 import com.agentflow.mobile.core.model.SessionGithubLinks
@@ -18,11 +26,13 @@ import com.agentflow.mobile.core.model.SessionScheduleMutationResult
 import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.dto.ContextHandoffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
 import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -41,6 +51,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -718,6 +730,170 @@ class SessionOverviewRepositoryImpl internal constructor(
         if (decision != "rejected" && decision != "held" && decision != "skipped") return null
         val reason = (runObj["reason"] as? JsonPrimitive)?.contentOrNull?.trim()
         return SessionOverviewFormatter.formatScheduleRunRejectionReason(reason)
+    }
+
+    override suspend fun loadSessionAgents(
+        host: HostProfile,
+        sessionId: String,
+        scope: SessionAgentsScope,
+        limit: Int,
+        cursor: String?,
+    ): Result<SessionAgentsPage> = runSuspendCatching {
+        val cleanId = sessionId.trim()
+        if (cleanId.isEmpty()) throw IOException("세션 정보가 비어 있어요.")
+        val endpoint = requireMatchingEndpoint(host)
+        val safeLimit = limit.coerceIn(1, 100)
+        val cleanCursor = cursor?.trim()?.takeIf { it.isNotEmpty() }
+        withContext(ioDispatcher) {
+            val response = api.getSessionAgents(
+                host = endpoint.binding,
+                sessionId = cleanId,
+                scope = scope.wire,
+                limit = safeLimit,
+                cursor = cleanCursor,
+            )
+            try {
+                if (response.code() == 401) {
+                    if (registry.snapshot() === endpoint &&
+                        host.sameHostIdentity(hostRepository.activeProfile.value)
+                    ) {
+                        sessionExpiry.expire(host)
+                    }
+                    throw UnauthorizedSessionException()
+                }
+                ensureEndpointUnchanged(endpoint, host)
+                if (!response.isSuccessful) {
+                    val detail = parseApiError(response.errorBody()?.string())
+                    val code = detail?.code?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    val message = when {
+                        response.code() == 409 && code == "agents_cursor_stale" ->
+                            "목록이 바뀌어 처음부터 다시 불러와야 해요."
+                        response.code() == 400 && code == "invalid_cursor" ->
+                            "이전 페이지 위치가 만료되었어요. 처음부터 다시 불러와 주세요."
+                        response.code() == 503 && code == "capability_unavailable" ->
+                            "이 서버에서는 에이전트 목록을 지원하지 않아요."
+                        response.code() == 404 ->
+                            "대화를 찾지 못했어요."
+                        else -> detail?.message?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: "에이전트 목록을 불러오지 못했어요 (HTTP ${response.code()})."
+                    }
+                    throw SessionAgentsException(
+                        httpStatus = response.code(),
+                        errorCode = code,
+                        message = message,
+                    )
+                }
+                val body = response.body() ?: throw SessionAgentsException(
+                    httpStatus = response.code(),
+                    errorCode = "empty_response",
+                    message = "에이전트 목록 응답이 비어 있어요.",
+                )
+                SessionOverviewMapper.mapSessionAgents(body)
+            } finally {
+                response.errorBody()?.close()
+            }
+        }
+    }
+
+    override suspend fun contextHandoff(
+        host: HostProfile,
+        sessionId: String,
+        request: ContextHandoffRequest,
+    ): Result<ContextHandoffResult> = runSuspendCatching {
+        val cleanId = sessionId.trim()
+        val cleanProvider = request.provider.trim()
+        if (cleanId.isEmpty() || cleanProvider.isEmpty()) {
+            throw ContextHandoffException(
+                httpStatus = 400,
+                errorCode = "invalid_request",
+                message = "전환할 대화 또는 프로바이더 정보가 비어 있어요.",
+            )
+        }
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            throw ContextHandoffException(
+                httpStatus = 403,
+                errorCode = "readonly_forbidden",
+                message = SessionContextHandoffParser.errorMessageKo(403, "readonly_forbidden"),
+            )
+        }
+        val endpoint = requireMatchingEndpoint(host)
+        val cleanAccountId = request.accountId?.trim()?.takeIf { it.isNotEmpty() }
+        val accountIdJson: JsonElement? = when {
+            cleanAccountId != null -> JsonPrimitive(cleanAccountId)
+            request.clearAccount -> JsonNull
+            else -> null
+        }
+        val dto = ContextHandoffRequestDto(
+            provider = cleanProvider,
+            model = request.model?.trim()?.takeIf { it.isNotEmpty() },
+            accountId = accountIdJson,
+            effort = request.effort?.trim()?.takeIf { it.isNotEmpty() },
+            note = request.note?.takeIf { it.isNotBlank() },
+        )
+        withContext(ioDispatcher) {
+            val response = api.contextHandoffSession(
+                host = endpoint.binding,
+                sessionId = cleanId,
+                request = dto,
+            )
+            try {
+                if (response.code() == 401) {
+                    if (registry.snapshot() === endpoint &&
+                        host.sameHostIdentity(hostRepository.activeProfile.value)
+                    ) {
+                        sessionExpiry.expire(host)
+                    }
+                    throw UnauthorizedSessionException()
+                }
+                ensureEndpointUnchanged(endpoint, host)
+                if (!response.isSuccessful) {
+                    val detail = parseApiError(response.errorBody()?.string())
+                    val code = detail?.code?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    throw ContextHandoffException(
+                        httpStatus = response.code(),
+                        errorCode = code,
+                        message = SessionContextHandoffParser.errorMessageKo(
+                            httpStatus = response.code(),
+                            errorCode = code,
+                            serverMessage = detail?.message,
+                        ),
+                    )
+                }
+                val body = response.body() ?: throw ContextHandoffException(
+                    httpStatus = response.code(),
+                    errorCode = "empty_response",
+                    message = "컨텍스트 인계 응답이 비어 있어요.",
+                )
+                val mappedHandoff = DeskMappers.mapContextHandoff(body.contextHandoff)
+                    ?: DeskMappers.mapContextHandoff(body.session?.contextHandoff)
+                    ?: throw ContextHandoffException(
+                        httpStatus = response.code(),
+                        errorCode = "invalid_response",
+                        message = "컨텍스트 인계 결과를 해석하지 못했어요.",
+                    )
+                val mappedSession = body.session?.let { DeskMappers.mapProjectSession(it) }
+                    ?.let { session ->
+                        if (session.contextHandoff == null) session.copy(contextHandoff = mappedHandoff) else session
+                    }
+                    ?: throw ContextHandoffException(
+                        httpStatus = response.code(),
+                        errorCode = "invalid_response",
+                        message = "갱신된 대화 정보를 받지 못했어요.",
+                    )
+                val mappedNotice = DeskMappers.mapContextHandoffNoticeItem(
+                    element = body.item,
+                    fallbackSessionId = cleanId,
+                    fallbackHandoff = mappedHandoff,
+                )
+                ContextHandoffResult(
+                    session = mappedSession,
+                    contextHandoff = mappedHandoff,
+                    noticeMessage = mappedNotice,
+                )
+            } finally {
+                response.errorBody()?.close()
+            }
+        }
     }
 
     private suspend fun mutateSchedule(

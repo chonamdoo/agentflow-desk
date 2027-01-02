@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SecretRequestStatus
+import com.agentflow.mobile.core.model.SessionContextHandoffParser
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
@@ -305,6 +306,8 @@ object DeskRealtimeEventParser {
                     val eventHostLoginInUse = eventAccountMissing &&
                         eventProvider != null &&
                         matchedSessionObj.strictTrueBoolean("hostLoginInUse")
+                    val eventContextHandoff = matchedSessionObj?.get("contextHandoff")
+                        ?.let(SessionContextHandoffParser::parseJson)
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
@@ -320,6 +323,7 @@ object DeskRealtimeEventParser {
                         accountId = eventAccountId,
                         hasAccountIdField = hasAccountIdField,
                         hostLoginInUse = eventHostLoginInUse,
+                        contextHandoff = eventContextHandoff,
                     )
                 }
             }
@@ -387,6 +391,22 @@ object DeskRealtimeEventParser {
                 revision = payload.optionalString("revision"),
                 timestampEpochMs = timestampMs,
             )
+
+            "session_agents" -> {
+                val sid = payload.optionalString("sessionId") ?: envelopeSessionId
+                if (sid.isNullOrBlank()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionAgentsUpdated(
+                        action = payload.optionalString("action"),
+                        projectId = payload.optionalString("projectId"),
+                        sessionId = sid,
+                        revision = payload.optionalString("revision"),
+                        at = payload.optionalString("at"),
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
 
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),

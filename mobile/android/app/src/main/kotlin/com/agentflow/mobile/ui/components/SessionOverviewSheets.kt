@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlowStep
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
@@ -58,6 +59,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionAgentItem
+import com.agentflow.mobile.core.model.SessionAgentTarget
+import com.agentflow.mobile.core.model.SessionAgentsPage
+import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionFlowStep
@@ -806,6 +811,373 @@ fun SessionSchedulesSheet(
             }
         }
     }
+}
+
+@Composable
+fun SessionAgentsSheet(
+    scope: SessionAgentsScope,
+    page: SessionAgentsPage?,
+    items: List<SessionAgentItem>,
+    isLoading: Boolean,
+    isLoadingMore: Boolean,
+    errorMessage: String?,
+    staleReloadNotice: String?,
+    onSelectScope: (SessionAgentsScope) -> Unit,
+    onLoadMore: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenTarget: ((SessionAgentTarget) -> Unit)?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
+) {
+    NaraSheet(
+        title = "에이전트",
+        sheetId = "overview-agents-sheet",
+        onDismiss = onDismiss,
+        modifier = modifier,
+    ) {
+        SessionAgentsSheetBody(
+            scope = scope,
+            page = page,
+            items = items,
+            isLoading = isLoading,
+            isLoadingMore = isLoadingMore,
+            errorMessage = errorMessage,
+            staleReloadNotice = staleReloadNotice,
+            onSelectScope = onSelectScope,
+            onLoadMore = onLoadMore,
+            onRetry = onRetry,
+            onOpenTarget = onOpenTarget,
+            isOffline = isOffline,
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = AgentFlowSpacing.s2u),
+        )
+    }
+}
+
+@Composable
+internal fun SessionAgentsSheetBody(
+    scope: SessionAgentsScope,
+    page: SessionAgentsPage?,
+    items: List<SessionAgentItem>,
+    isLoading: Boolean,
+    isLoadingMore: Boolean,
+    errorMessage: String?,
+    staleReloadNotice: String?,
+    onSelectScope: (SessionAgentsScope) -> Unit,
+    onLoadMore: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenTarget: ((SessionAgentTarget) -> Unit)?,
+    modifier: Modifier = Modifier,
+    isOffline: Boolean = false,
+) {
+    val tokens = AgentFlowTokens.colors
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+    val tabShape = RoundedCornerShape(AgentFlowRadius.md)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("overview-agents-sheet"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+    ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(tabShape)
+                        .background(tokens.s1, tabShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, tabShape)
+                        .padding(AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    SessionAgentsScope.entries.forEach { tabScope ->
+                        val selected = scope == tabScope
+                        val badge = page?.formatScopeCountBadge(
+                            tabScope = tabScope,
+                            loadedItemsCount = items.size,
+                        ).orEmpty()
+                        val countSuffix = if (badge.isNotEmpty()) " $badge" else ""
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = NaraTouchMetrics.touchTarget)
+                                .clip(tabShape)
+                                .background(if (selected) tokens.s2 else tokens.s1, tabShape)
+                                .clickable(role = Role.Tab) { onSelectScope(tabScope) }
+                                .padding(horizontal = AgentFlowSpacing.s2u)
+                                .testTag("session-agents-tab-${tabScope.wire}"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "${tabScope.tabLabelKo}$countSuffix",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = if (selected) tokens.fg else tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.touchTarget)
+                        .clip(tabShape)
+                        .background(tokens.s1, tabShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, tabShape)
+                        .clickable(enabled = !isOffline && !isLoading && !isLoadingMore, role = Role.Button, onClick = onRetry)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u)
+                        .testTag("session-agents-refresh"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "새로고침",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isOffline || isLoading || isLoadingMore) tokens.fg4 else tokens.fg2,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            val summaryCounts = page?.counts
+            if (page != null && !page.isCountUnobservable && summaryCounts != null && summaryCounts.total > 0) {
+                val summaryParts = buildList {
+                    add("전체 ${summaryCounts.total}")
+                    if (summaryCounts.running > 0) add("작업 중 ${summaryCounts.running}")
+                    if (summaryCounts.waiting > 0) add("대기 ${summaryCounts.waiting}")
+                    if (summaryCounts.blocked > 0) add("막힘 ${summaryCounts.blocked}")
+                    if (summaryCounts.done > 0) add("완료 ${summaryCounts.done}")
+                    if (summaryCounts.failed > 0) add("실패 ${summaryCounts.failed}")
+                    if (summaryCounts.cancelled > 0) add("취소 ${summaryCounts.cancelled}")
+                    if (summaryCounts.unconfirmed > 0) add("미확인 ${summaryCounts.unconfirmed}")
+                }
+                Text(
+                    text = summaryParts.joinToString(" · "),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s1u)
+                        .testTag("session-agents-summary-counts"),
+                )
+            }
+
+            if (page != null && page.isCountUnobservable) {
+                val taskSummary = page.taskCounts?.let { tc ->
+                    "작업 기록: 작업 중 ${tc.active} · 이전 ${tc.past} · 전체 ${tc.total}"
+                }
+                val reason = listOfNotNull(
+                    page.unobservableBannerReasonKo(),
+                    taskSummary,
+                ).joinToString("\n").ifBlank { null }
+                NaraNote(
+                    title = "확인할 수 없음",
+                    reason = reason,
+                    isError = false,
+                    modifier = Modifier.testTag("session-agents-unobservable-note"),
+                )
+            }
+
+            if (!staleReloadNotice.isNullOrBlank()) {
+                NaraNote(
+                    title = staleReloadNotice,
+                    isError = false,
+                    modifier = Modifier.testTag("session-agents-stale-notice"),
+                )
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                NaraNote(
+                    title = "에이전트 목록을 불러오지 못했어요",
+                    reason = errorMessage,
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                    isError = true,
+                    modifier = Modifier.testTag("session-agents-error"),
+                )
+            }
+
+            if (isLoading && items.isEmpty()) {
+                NaraRow(
+                    title = "에이전트 상태를 확인하는 중…",
+                    state = NaraLoadState.LOADING,
+                    modifier = Modifier.testTag("session-agents-loading"),
+                )
+            } else if ((page == null || page.scope != scope) && items.isEmpty() && errorMessage.isNullOrBlank()) {
+                val reason = if (isOffline) {
+                    "연결이 끊겨 에이전트 상태를 확인하지 못했어요. 다시 연결되면 새로고침해 주세요."
+                } else {
+                    "아직 에이전트 상태를 확인하지 못했어요. 새로고침해서 다시 확인해 주세요."
+                }
+                NaraNote(
+                    title = "확인할 수 없음",
+                    reason = reason,
+                    actionLabel = if (isOffline) null else "새로고침",
+                    onAction = if (isOffline) null else onRetry,
+                    isError = false,
+                    modifier = Modifier.testTag("session-agents-unqueried-note"),
+                )
+            } else if (items.isEmpty() && errorMessage.isNullOrBlank()) {
+                val emptyText = when {
+                    page?.isCountUnobservable == true -> "표시할 에이전트를 확인할 수 없어요."
+                    scope == SessionAgentsScope.ACTIVE -> "작업 중인 에이전트가 없어요."
+                    else -> "이전 실행 기록이 없어요."
+                }
+                NaraRow(
+                    title = emptyText,
+                    state = NaraLoadState.EMPTY,
+                    modifier = Modifier.testTag("session-agents-empty"),
+                )
+            } else {
+                val itemTitleByKey = remember(items) { items.associate { it.key to it.title } }
+                items.forEach { item ->
+                    val navigableTarget = item.target?.takeIf { it.isNavigable }
+                    val clickAction = if (navigableTarget != null && onOpenTarget != null) {
+                        { onOpenTarget(navigableTarget) }
+                    } else {
+                        null
+                    }
+                    val parentLabel = SessionOverviewFormatter.formatAgentParentLabel(
+                        parentKey = item.parentKey,
+                        parentTitle = item.parentKey?.let(itemTitleByKey::get),
+                    )
+                    val timeLine = SessionOverviewFormatter.formatAgentTimeRange(
+                        startedAt = item.startedAt,
+                        endedAt = item.endedAt,
+                    )
+                    val metaLine = listOfNotNull(
+                        item.kind.labelKo,
+                        item.role?.takeIf { it.isNotBlank() },
+                        item.attempt?.let { "${it}차 시도" },
+                        item.provider.takeIf { it.isNotBlank() },
+                        item.model?.takeIf { it.isNotBlank() },
+                        item.accountLabel?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                    val detailLine = listOfNotNull(
+                        item.reasonLabelKo(),
+                        item.detail?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = if (parentLabel != null) AgentFlowSpacing.s3u else 0.dp)
+                            .clip(cardShape)
+                            .background(tokens.s1, cardShape)
+                            .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+                            .then(
+                                if (clickAction != null) {
+                                    Modifier.clickable(role = Role.Button, onClick = clickAction)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(AgentFlowSpacing.s3u)
+                            .testTag("session-agent-item-${item.key}"),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        if (parentLabel != null) {
+                            Text(
+                                text = parentLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("session-agent-parent-${item.key}"),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = tokens.fg,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatusPill(
+                                text = item.status.labelKo,
+                                tone = item.status.tone,
+                            )
+                            if (clickAction != null) {
+                                Icon(
+                                    imageVector = DsIcons.Chevron,
+                                    contentDescription = "열기",
+                                    tint = tokens.fg3,
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                )
+                            }
+                        }
+                        if (metaLine.isNotEmpty()) {
+                            Text(
+                                text = metaLine,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (timeLine != null) {
+                            Text(
+                                text = timeLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("session-agent-time-${item.key}"),
+                            )
+                        }
+                        if (detailLine.isNotEmpty()) {
+                            Text(
+                                text = detailLine,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg2,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (item.hasUnobservedChildren) {
+                            Text(
+                                text = "팀원 확인할 수 없음",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.fg3,
+                                modifier = Modifier.testTag("session-agent-unobserved-${item.key}"),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (page != null && page.scope == scope && page.nextCursor != null) {
+                if (items.isNotEmpty()) {
+                    Text(
+                        text = "${items.size}+건 표시 중 · 다음 페이지가 더 있어요",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = AgentFlowSpacing.s1u)
+                            .testTag("session-agents-pagination-count"),
+                    )
+                }
+                NaraRow(
+                    title = if (isLoadingMore) "더 불러오는 중…" else "더 보기",
+                    onClick = if (isLoadingMore) null else onLoadMore,
+                    modifier = Modifier.testTag("session-agents-load-more"),
+                )
+            }
+        }
 }
 
 @Composable

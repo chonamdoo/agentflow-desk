@@ -127,12 +127,15 @@ import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.HillClimbRunsResponseDto
 import com.agentflow.mobile.core.network.dto.OncallReproPlanEnvelopeDto
 import com.agentflow.mobile.core.network.dto.OncallReproRunsResponseDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffRequestDto
+import com.agentflow.mobile.core.network.dto.ContextHandoffResponseDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
 import com.agentflow.mobile.core.network.dto.QaNodesResponseDto
 import com.agentflow.mobile.core.network.dto.QaRequestDto
 import com.agentflow.mobile.core.network.dto.QaRequestsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
+import com.agentflow.mobile.core.network.dto.SessionAgentsResponseDto
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
@@ -340,6 +343,18 @@ open class StubApiService : AgentFlowApiService {
         scheduleId: String,
         request: SessionScheduleActionRequestDto,
     ): Response<JsonObject> = unused()
+    override suspend fun getSessionAgents(
+        host: HostBinding?,
+        sessionId: String,
+        scope: String,
+        limit: Int,
+        cursor: String?,
+    ): Response<SessionAgentsResponseDto> = unused()
+    override suspend fun contextHandoffSession(
+        host: HostBinding?,
+        sessionId: String,
+        request: ContextHandoffRequestDto,
+    ): Response<ContextHandoffResponseDto> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }
