@@ -104,13 +104,29 @@ pub fn check_task_provider(
     } else {
         session_provider.unwrap_or(task.slice.pinned_provider.as_str())
     };
-    check_provider(data_dir, effective_provider, uses_checks, settings)
+    check_provider_for_kind(
+        data_dir,
+        effective_provider,
+        uses_checks,
+        task.is_team_command(),
+        settings,
+    )
 }
 
 pub(super) fn check_provider(
     data_dir: &Path,
     effective_provider: &str,
     uses_checks: bool,
+    settings: &Value,
+) -> Result<crate::providers::SupportedProvider, TaskProviderError> {
+    check_provider_for_kind(data_dir, effective_provider, uses_checks, false, settings)
+}
+
+fn check_provider_for_kind(
+    data_dir: &Path,
+    effective_provider: &str,
+    uses_checks: bool,
+    is_team_command: bool,
     settings: &Value,
 ) -> Result<crate::providers::SupportedProvider, TaskProviderError> {
     let resolved_id =
@@ -135,7 +151,7 @@ pub(super) fn check_provider(
         })
     })?;
     if !uses_checks
-        && (!provider.supports_session_work_tools_mcp()
+        && ((!is_team_command && !provider.supports_session_work_tools_mcp())
             || !crate::providers::read_only_supported(Some(data_dir), provider))
     {
         return Err(TaskProviderError::McpUnsupported);
@@ -933,6 +949,7 @@ impl WorkSupervisor {
         };
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
+        let log_task_id = task_id.clone();
         let task_project_id = task.slice.project_id.clone();
         let checks_enabled = crate::completion_checks::is_feature_enabled(&self.state);
         let data_dir = self.data_dir.clone();
@@ -959,7 +976,10 @@ impl WorkSupervisor {
                 self.deliver_next(&started).await;
                 true
             }
-            Err(_) => false,
+            Err(err) => {
+                eprintln!("pm_work: starting work session for task {log_task_id} failed: {err}");
+                false
+            }
         };
         slot.release().await;
         moved
@@ -1238,6 +1258,9 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
 }
 
 fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Option<String> {
+    if task.is_team_command() {
+        return Some(work.to_string());
+    }
     let finish = match task.completion {
         WorkCompletion::HumanChoice => {
             "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk_session_work_submit_result`의 `options`로 내요."

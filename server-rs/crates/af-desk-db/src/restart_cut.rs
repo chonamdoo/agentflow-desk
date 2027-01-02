@@ -15,4 +15,12 @@ impl DeskDb {
     pub fn session_cut_by_restart(&self, session_id: &str) -> Result<bool, DbError> {
         SessionsDb(&self.handle).session_cut_by_restart(session_id)
     }
+
+    pub fn session_restart_cut_turn_ids(
+        &self,
+        session_id: &str,
+        exclude_turn_id: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).session_restart_cut_turn_ids(session_id, exclude_turn_id)
+    }
 }

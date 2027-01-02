@@ -15,6 +15,130 @@ impl DeskDb {
         SessionsDb(&self.handle).create_pm_work_plan(input, super::validate_pinned_provider)
     }
 
+    pub fn create_pm_team_command_task(
+        &self,
+        input: &PmWorkPlanInput<'_>,
+        auto_approve: bool,
+        role_guard: Option<&super::RoleTurnGuard>,
+        request_body: &serde_json::Value,
+        sender_device: Option<&crate::held_queue::VerifiedSenderDevice>,
+    ) -> Result<(Option<PmWorkTask>, serde_json::Value), DbError> {
+        let verbatim_prompt = crate::write_sessions::extract_message_text(request_body);
+        let client_message_id = crate::write_sessions::extract_client_message_id(request_body)?;
+        let sid = input.parent_session_id;
+        SessionsDb(&self.handle).create_pm_team_command_task(
+            input,
+            auto_approve,
+            super::validate_pinned_provider,
+            |tx| {
+                let Some(cid) = client_message_id.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(existing) =
+                    crate::write_sessions::find_turn_by_client_message_id_on_conn(tx, sid, cid)?
+                else {
+                    return Ok(None);
+                };
+                crate::conversation_recall::check_client_message_idempotency(
+                    &existing.data_raw,
+                    &verbatim_prompt,
+                    request_body,
+                )?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&existing.data_raw)?;
+                let task_id = parsed
+                    .get("teamCommandTaskId")
+                    .and_then(serde_json::Value::as_str);
+                let mut val = serde_json::json!({
+                    "sessionId": sid,
+                    "threadId": existing.thread_id,
+                    "turnId": existing.turn_id,
+                    "itemId": existing.item_id,
+                    "status": existing.status,
+                    "duplicate": true,
+                    "pmModelCalls": 0,
+                });
+                if let Some(tid) = task_id {
+                    val["taskId"] = serde_json::Value::String(tid.to_string());
+                    val["teamCommand"] = serde_json::Value::Bool(true);
+                }
+                Ok(Some(val))
+            },
+            |tx, task| {
+                af_desk_db_sessions::worktree_claims::ensure_session_worktree_available_on_conn(tx, sid)?;
+                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
+                super::guard_role_turn_on_conn(tx, sid, "pm", role_guard)?;
+                let session = af_desk_db_sessions::session_read::get_session_on_conn(tx, sid)?;
+                let thread_id = session.root_thread_id.as_deref().unwrap_or(sid);
+                let turn_id = crate::write::new_uuid();
+                let item_id = crate::write::new_uuid();
+                let now = af_desk_db_core::now_iso();
+                let next_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM items WHERE session_id = ?1",
+                    [sid],
+                    |r| r.get(0),
+                )?;
+                let (device_id, device_name) = match sender_device {
+                    Some(dev) => (Some(dev.device_id.as_str()), dev.device_name.as_deref()),
+                    None => (None, None),
+                };
+                tx.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind, sender_device_id, sender_device_name) \
+                     VALUES (?1, ?2, ?3, 'completed', ?4, ?4, 'pm_team_command', ?5, ?6)",
+                    rusqlite::params![sid, turn_id, thread_id, now, device_id, device_name],
+                )?;
+                let mut item_json = serde_json::json!({
+                    "id": item_id,
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "kind": "user_message",
+                    "status": "completed",
+                    "input": { "text": verbatim_prompt, "origin": "owner" },
+                    "teamCommandTaskId": task.slice.slice_id,
+                });
+                if let Some(cid) = client_message_id.as_deref() {
+                    item_json["clientMessageId"] = serde_json::Value::String(cid.to_string());
+                }
+                tx.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7, ?7)",
+                    rusqlite::params![
+                        sid,
+                        item_id,
+                        thread_id,
+                        turn_id,
+                        next_pos,
+                        serde_json::to_string(&item_json)?,
+                        now
+                    ],
+                )?;
+                crate::write_sessions::upsert_item_search_on_conn(
+                    tx,
+                    sid,
+                    &item_id,
+                    "user_message",
+                    &item_json,
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                    rusqlite::params![sid, now],
+                )?;
+                Ok(serde_json::json!({
+                    "sessionId": sid,
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": item_id,
+                    "status": "completed",
+                    "taskId": task.slice.slice_id,
+                    "planId": task.slice.plan_id,
+                    "approved": auto_approve,
+                    "teamCommand": true,
+                    "pmModelCalls": 0,
+                }))
+            },
+        )
+    }
+
     pub fn revise_pm_work_plan(
         &self,
         input: &PmWorkPlanInput<'_>,

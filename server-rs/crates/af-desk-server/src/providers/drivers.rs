@@ -873,12 +873,79 @@ where
     .await
 }
 
+#[derive(Clone, Copy)]
+pub enum TurnPromptPayload<'a> {
+    Framed,
+    VerbatimTeamCommand(&'a str),
+}
+
+impl TurnPromptPayload<'_> {
+    pub fn for_launch<'a>(&'a self, effective: &'a str) -> &'a str {
+        match self {
+            Self::Framed => effective,
+            Self::VerbatimTeamCommand(raw) => raw,
+        }
+    }
+}
+
+pub struct SessionTurnInput<'a> {
+    pub prompt: TurnPromptPayload<'a>,
+    pub team_turn_dir: Option<std::path::PathBuf>,
+}
+
+pub async fn run_session_turn<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
+    input: SessionTurnInput<'_>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_with_input(
+        cli,
+        transport,
+        handles,
+        exec_control,
+        process_agy_auth_records(),
+        Some(input),
+        on_progress,
+    )
+    .await
+}
+
 pub async fn run_turn_with_auth_records<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
     handles: TurnHandles<'_>,
     exec_control: TurnExecutionControl,
     auth_records: &AgyProvenanceUsageCache,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_with_input(
+        cli,
+        transport,
+        handles,
+        exec_control,
+        auth_records,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+async fn run_with_input<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
+    auth_records: &AgyProvenanceUsageCache,
+    input: Option<SessionTurnInput<'_>>,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -1013,6 +1080,7 @@ where
                     disabled_providers: handles.disabled_providers,
                 },
                 handles.activity_sink,
+                input,
                 on_progress,
             ))
             .await
@@ -5231,8 +5299,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             run.stdout
         );
         assert!(
-            run.stdout
-                .contains("ANTHROPIC_BASE_URL=https://example.invalid\n"),
+            run.stdout.contains("ANTHROPIC_BASE_URL=__UNSET__\n"),
             "{}",
             run.stdout
         );

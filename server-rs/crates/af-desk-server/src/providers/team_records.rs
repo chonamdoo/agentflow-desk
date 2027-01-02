@@ -430,12 +430,16 @@ impl TeamRecordSpec {
 #[derive(Debug, Clone, Copy)]
 pub struct TeamSpec {
     pub command: Option<&'static str>,
+    pub per_turn_private_dir: bool,
+    pub read_only_file_hint: Option<&'static str>,
     pub records: Option<TeamRecordSpec>,
 }
 
 impl TeamSpec {
     pub const NONE: Self = Self {
         command: None,
+        per_turn_private_dir: false,
+        read_only_file_hint: None,
         records: None,
     };
 

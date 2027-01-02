@@ -1430,6 +1430,147 @@ async fn dispatch_session_turn_action_locked(
     .map(|(val, _)| val)
 }
 
+fn pm_team_command_text(
+    session: &SessionRecord,
+    provider: &str,
+    body: &Value,
+    data_dir: &Path,
+) -> Option<String> {
+    if session.role != "pm" || session.project_id.is_none() {
+        return None;
+    }
+    let spec = crate::providers::SupportedProvider::from_id(provider)
+        .ok()?
+        .descriptor()
+        .team;
+    let text = af_desk_db::write_sessions::extract_message_text(body);
+    (spec.is_command(&text)
+        && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)))
+    .then_some(text)
+}
+
+fn reject_unsupported_team_command_extras(body: &Value) -> Result<(), DbError> {
+    for fields in [body, &body["input"]] {
+        let supplied = |key: &str| {
+            let value = &fields[key];
+            !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+        };
+        if supplied("attachments") {
+            return Err(DbError::InvalidInput {
+                code: "team_command_attachments_unsupported",
+                message: "Attachments are not supported with team commands".to_string(),
+            });
+        }
+        if supplied("quoteRefs")
+            || supplied("excludeMemoryIds")
+            || !fields[MATERIAL_REF_KEY].is_null()
+        {
+            return Err(DbError::InvalidInput {
+                code: "team_command_extra_context_unsupported",
+                message:
+                    "Team commands do not support quotes, memory exclusions or project material"
+                        .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+struct PmTeamCommand {
+    project_id: String,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    account: Option<String>,
+    text: String,
+}
+
+impl PmTeamCommand {
+    fn record(
+        self,
+        db: &DeskDb,
+        sid: &str,
+        body: &Value,
+        auto_approve: bool,
+        role_guard: Option<&RoleTurnGuard>,
+        sender: Option<&af_desk_db::held_queue::VerifiedSenderDevice>,
+    ) -> Result<Value, DbError> {
+        let Self {
+            project_id,
+            provider,
+            model,
+            effort,
+            account,
+            text,
+        } = self;
+        let plan_id = format!("team-{}", new_uuid());
+        let slice_id = format!("slice-{plan_id}");
+        let request_id = af_desk_db::plan_slice_request_id(&plan_id, "team", 1);
+        let title: String = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("팀 작업")
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        let body_json = json!({
+            "baseOid": "team",
+            "slices": [{
+                "ref": "team",
+                "task": text,
+                "ownedPaths": [],
+                "acceptanceCommand": "",
+                "provider": provider,
+                "model": model,
+                "effort": effort,
+                "accountId": account,
+                "composition": null,
+                "completion": "human_approval",
+                "kind": af_desk_db::TEAM_COMMAND_TASK_KIND,
+                "title": title,
+                "dependsOn": [],
+            }]
+        })
+        .to_string();
+        let plan_sha = raw_message_sha256(&body_json);
+        let (_, _, estop_epoch) = db.get_estop_state()?;
+        let task = af_desk_db::NewPmWorkTask {
+            slice: af_desk_db::NewPmSwarmSlice {
+                slice_id,
+                project_id: project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.clone()),
+                plan_sha: Some(plan_sha.clone()),
+                authorized_estop_epoch: estop_epoch,
+                request_id,
+                pinned_provider: provider,
+                pinned_model: model,
+                pinned_effort: effort,
+            },
+            completion: af_desk_db::WorkCompletion::HumanApproval,
+            kind: Some(af_desk_db::TEAM_COMMAND_TASK_KIND.to_string()),
+            title: Some(title),
+            depends_on: Vec::new(),
+        };
+        let tasks = [task];
+        let plan_input = af_desk_db::PmWorkPlanInput {
+            parent_session_id: sid,
+            project_id: &project_id,
+            plan_id: &plan_id,
+            plan_sha: &plan_sha,
+            body_json: &body_json,
+            tasks: &tasks,
+        };
+        let (_, val) =
+            db.create_pm_team_command_task(&plan_input, auto_approve, role_guard, body, sender)?;
+
+        Ok(val)
+    }
+}
+
 async fn dispatch_session_turn_action_locked_inner(
     env: &TurnDispatchEnv<'_>,
     sid: String,
@@ -1500,6 +1641,7 @@ async fn dispatch_session_turn_action_locked_inner(
             Vec::new()
         };
         let mut pending_rotation_commit: Option<(String, i64, bool)> = None;
+        let mut team_command = None;
         let (role_guard, turn_grant) = if is_control {
             (None, None)
         } else {
@@ -1815,7 +1957,7 @@ async fn dispatch_session_turn_action_locked_inner(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-            match granted {
+            let grants = match granted {
                 Some(grant) => (Some(grant.turn_guard()), Some(grant)),
                 None => ungranted_role_turn(
                     db,
@@ -1824,7 +1966,39 @@ async fn dispatch_session_turn_action_locked_inner(
                     current.project_id.as_deref(),
                     mint_user_grant,
                 )?,
+            };
+            if act == "messages"
+                && send_now_mid_for_db.is_none()
+                && side_chat_delivery_for_db.is_none()
+                && let Some(project_id) = current.project_id.as_ref()
+                && (origin == TurnOrigin::Owner || grants.1.as_ref().is_some_and(|g| g.provenance() == WakeProvenance::User))
+                && let Some(text) = pm_team_command_text(&current, req_provider, &body, &data_dir_for_db)
+            {
+                reject_unsupported_team_command_extras(&body)?;
+                let effort = match selection.as_ref() {
+                    Some(sel) => sel.effort.clone().or_else(|| {
+                        current.effort.clone().filter(|_| !sel.clear_effort
+                            && current.provider == sel.provider && current.model.as_ref() == Some(&sel.model))
+                    }),
+                    None => match &effort_patch {
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged => current.effort.clone(),
+                        af_desk_db::write_sessions::TurnEffortPatch::Clear => None,
+                        af_desk_db::write_sessions::TurnEffortPatch::Set(eff) => Some(eff.clone()),
+                    },
+                };
+                team_command = Some(PmTeamCommand {
+                    project_id: project_id.clone(),
+                    provider: req_provider.to_owned(),
+                    model: req_model.filter(|m| !m.trim().is_empty()).unwrap_or("default").to_owned(),
+                    effort,
+                    account: fallback_req_account.or(effective_account),
+                    text,
+                });
+                if db.session_has_client_message(&sid_c, &body)? {
+                    pending_rotation_commit = None;
+                }
             }
+            grants
         };
         let pending_recall_audit = if !is_control {
             match crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
@@ -1864,6 +2038,15 @@ async fn dispatch_session_turn_action_locked_inner(
                     message: "Session account changed concurrently".to_string(),
                 });
             }
+        }
+        if let Some(command) = team_command {
+            let auto_approve = is_owner
+                || actor_for_db == crate::http_primitives::SCOPE_MOBILE_STANDARD
+                || turn_grant.as_ref().is_some_and(WakeGrant::may_start_sessions);
+            let val = command.record(
+                db, &sid_c, &body, auto_approve, role_guard.as_ref(), sender_device_for_db.as_ref(),
+            )?;
+            return Ok(Ok((val, None, Vec::new(), None)));
         }
         let calls_bot = !is_control
             && selection.is_some()
@@ -2282,6 +2465,15 @@ async fn dispatch_session_turn_action_locked_inner(
         }
     } else if claimed_queued.is_some() {
         sync_db_events_and_notify(env.db, env.realtime).await;
+    }
+    if action == "messages" && val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        let team_command = val.get("teamCommand").and_then(Value::as_bool) == Some(true);
+        if team_command || origin == TurnOrigin::Owner {
+            crate::session_runner::clear_idle_team_turn_dirs(env.state, env.data_dir, &sid);
+        }
+        if team_command && let Some(host) = env.state.work_tasks_host.get() {
+            host.nudge();
+        }
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -5179,6 +5371,29 @@ pub async fn handle(
                 if action == "interrupt" && body.get("checkOnly") == Some(&Value::Bool(true)) {
                     return Some(handle_stop_check(ctx, &sid, &b1).await);
                 }
+                if action == "messages"
+                    && let Err(extra) = reject_unsupported_team_command_extras(&body)
+                    && let Some(text) = message_text(&body)
+                    && crate::providers::SupportedProvider::ALL
+                        .iter()
+                        .any(|p| p.descriptor().team.is_command(text))
+                {
+                    let key = sid.clone();
+                    let session = match run_db(ctx.db, move |db| db.get_session(&key)).await {
+                        Ok(session) => session,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let selection = match ctx.chat_model_selection(&body).await {
+                        Ok(selection) => selection,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let provider = selection
+                        .as_ref()
+                        .map_or(session.provider.as_str(), |sel| &sel.provider);
+                    if pm_team_command_text(&session, provider, &body, ctx.data_dir).is_some() {
+                        return Some(db_error_response(extra, &b1));
+                    }
+                }
                 if matches!(action, "messages" | "steer") {
                     if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
@@ -5312,6 +5527,11 @@ pub async fn handle(
                     if archive {
                         cancel_active_turn(&state_task.session, &sid_task);
                         realtime_task.pty_sessions.kill_for_session(&sid_task).await;
+                        crate::session_runner::clear_idle_team_turn_dirs(
+                            &state_task.session,
+                            &data_dir_archive,
+                            &sid_task,
+                        );
                         let db_sr = Arc::clone(&db_task);
                         let sid_sr = sid_task.clone();
                         let vault_sr = state_task.vault();
