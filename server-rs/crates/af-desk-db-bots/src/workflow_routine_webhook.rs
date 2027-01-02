@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::BotsDb;
 pub use crate::bot_workflows::MAX_HANDED_INPUT_BYTES;
 use crate::bot_workflows::{
-    RunState, cap_value, check_estop, check_run_policy_pins, effective_policy_epoch, pinned_steps,
-    server_step, step_taints_model_output,
+    RunState, cap_value, check_estop, check_run_policy_pins, effective_policy_epoch, parallel,
+    pinned_steps, server_step, step_taints_model_output,
 };
 use crate::bot_workflows::{
     execute_steps, jstr, latest_handoff_generation_on_conn, load_pinned_workflow_steps_on_conn,
@@ -1098,7 +1098,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                 let verdict_str = input.verdict.map(ModelHandoffReviewVerdict::as_str);
                 let step_kind = jstr(&steps[rs.cur], "kind");
                 let link_step = matches!(step_kind, "code" | "bounded_repair");
-                let mut capped_output = if link_step {
+                let mut capped_output = if step_kind=="parallel" { input.output.clone() } else if link_step {
                     let size = if step_kind == "bounded_repair" {
                         input.output.as_str().map_or(usize::MAX, str::len)
                     } else {
@@ -1126,7 +1126,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     "output": capped_output,
                 });
                 let mut envelope_json = serde_json::to_string(&envelope)?;
-                if !link_step && envelope_json.len() > MAX_HANDED_INPUT_BYTES {
+                if !link_step && step_kind!="parallel" && envelope_json.len() > MAX_HANDED_INPUT_BYTES {
                     let overhead = envelope_json
                         .len()
                         .saturating_sub(serde_json::to_string(&envelope["output"])?.len());
@@ -1165,13 +1165,25 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     .filter(|s| !s.is_empty());
                 let handoff_input_sha =
                     crate::bot_workflows::compute_goal_json_input_sha256(&goal_json);
-                rs.state
-                    .insert("lastHandoffOutput".to_string(), envelope.clone());
+                let calls=if step_kind=="parallel" {
+                    let mut cap=3;
+                    for child in parallel::children(step).filter(|s|s["kind"]=="bot_turn") {
+                        let assigned=get_bot_on_conn(tx,jstr(child,"assigneeBotId"))?;
+                        cap=cap.min(assigned["autonomyLevel"].as_i64().unwrap_or(0));
+                    }
+                    if step_taints_model_output(step,&steps) {
+                        cap=cap.min(get_bot_on_conn(tx,&rs.bot_id)?["autonomyLevel"].as_i64().unwrap_or(0));
+                    }
+                    parallel::join(step,&envelope["output"],&mut rs.state,&mut rs.taint,&mut rs.ceil,cap)?
+                } else {
+                    rs.state.insert("lastHandoffOutput".to_string(), envelope.clone());
+                    i64::from(!link_step)
+                };
                 if let Some(ok) = output_key {
                     let result = if server_step(step) { &envelope["output"] } else { &envelope };
                     rs.state.insert(ok.to_string(), result.clone());
                 }
-                if step_taints_model_output(step_kind, &steps) {
+                if step_kind!="parallel" && step_taints_model_output(step, &steps) {
                     let owner = get_bot_on_conn(tx, &rs.bot_id)?;
                     rs.restrict_model_output(&owner);
                     if step_kind == "bot_turn" {
@@ -1251,7 +1263,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     "succeeded",
                     &handoff_input_sha,
                     &step_out,
-                    (i64::from(!link_step), claim.claimed_at, completed_at),
+                    (calls, claim.claimed_at, completed_at),
                 )?;
                 let next_cur = rs.cur + 1;
                 let next_comp = (rs.comp + 1).min(steps.len());
