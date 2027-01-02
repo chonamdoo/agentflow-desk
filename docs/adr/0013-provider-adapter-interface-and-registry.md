@@ -169,7 +169,6 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
-| `config_dir_override` | `false`. 별도 설정 폴더를 지정해도 CLI가 읽지 않는다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
 
@@ -190,6 +189,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `display_only_text` | `text_only_one_shot`을 구현하는 값이다(화면 표시 전용 짧은 글의 추론 강도). 닫힘 여부는 `text_only_one_shot`으로 본다 |
 | `teammate_approval_limit` | CLI가 팀원의 승인을 기다리는 시간이다. 승인 기능이 있는지를 뜻하지 않는다. 값이 없으면 Desk의 승인 기한만 쓴다(`#5056`) |
 | `boxing_decision` | `visual_decision`의 게임 연속 동작 도구 방식이다. 닫힘 여부는 `visual_decision`으로 본다(`#5005`) |
+| `config_dir_override` | CLI가 설정 파일만 따로 옮기는 수단을 제공하는지에 따라 결정되는 실행 성질이다(`#5091`). `agy 1.6.7` 실측 결과: ① `AGY_HOME` 무시(`HOME/.gemini/{config,antigravity-cli}`만 생성). ② 최상위·하위 명령이 플래그 거부(`agy --gemini-dir ... --version` exit `2` `flags provided but not defined: -gemini-dir`, `agy --app-data-dir ... --version` exit `2`, `agy mcp list --gemini-dir ...` exit `1`, `agy conversations list --gemini-dir ...` exit `1`, `agy acp --settings '{}'` exit `1`). ③ `agy acp --stdio --process-per-session --gemini-dir <gdir> --app-data-dir <rel>`는 `settings.json`만 옮기지 않고 `conversation_summaries.db`, `conversations/`, `brain/`, `implicit/`, `media_cas/`, `daemon/`, `jetski_state.pbtxt`, `installation_id`, `crashes/`, `log/`, `builtin/`, `config/{mcp_config.json,.migrated,config.json,projects}` 전체를 옮긴다(로그: `Migration marker <gdir>/config/.migrated does not exist. Attempting migration from AppDataDir <gdir>/<rel>.`, `Failed to load CLI settings, using defaults: malformed settings json: unexpected end of JSON input`). 기존 대화(이어 하기)와 전역 MCP 설정이 분리되고, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`에서는 `Silent sign-in failed; session requests fail with auth_required until the client signs in.`(JSON-RPC `-32000 Authentication required`)로 로그인이 끊긴다(토큰 복사·읽기는 금지). ④ `--app-data-dir <abs>`는 JSON-RPC `-32603` `must not be absolute`로 실패하고, `--cli_dir_name <abs>`는 `app_data_dir` 아래 `tmp/...`로 합쳐져 `<abs>/settings.json`을 읽지 않는다. ⑤ 승인·격리 턴(`server-rs/crates/af-desk-server/src/agy_acp.rs:6323`)이 이미 `--gemini-dir`·`--app-data-dir`을 `agy-gated` 격리에 사용한다. `[미확인]`: `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 및 `HOME` 재정의 없는 기본 OS 키체인 동작은 호스트 키체인 보호를 위해 미실측. 따라서 `agy`는 `config_dir_override: false`를 유지한다 |
 | `handoff_on_resume`, `sdk_required`, 그 밖의 이름·로그인·격리·전송 값 | CLI를 다루는 방법을 적은 값이다 |
 
 `OfficialVersionSource::CliCheckJson { argv }`(`#5014`)는 공식 공개 HTTP 릴리스 API 대신 CLI 자체의 `--check --json` 명령이 채널별 `latestVersion`을 반환할 때 사용한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 항상 `Unavailable`과 `new_version_available: None`으로 닫는다.
