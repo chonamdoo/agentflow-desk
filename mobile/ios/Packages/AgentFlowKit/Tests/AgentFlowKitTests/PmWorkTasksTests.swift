@@ -50,6 +50,31 @@ private final class StubPmWorkTasksRepo: PmWorkTasksRepository, @unchecked Senda
     }
 }
 
+private final class StubSessionAgentsRepo: SessionAgentsRepository, @unchecked Sendable {
+    var calls: [(sessionId: String, scope: SessionAgentsScope, limit: Int, cursor: String?)] = []
+    var handlers: [(String, SessionAgentsScope, Int, String?) async throws -> SessionAgentsPage] = []
+
+    func fetchSessionAgents(
+        sessionId: String,
+        scope: SessionAgentsScope,
+        limit: Int,
+        cursor: String?
+    ) async throws -> SessionAgentsPage {
+        calls.append((sessionId, scope, limit, cursor))
+        if !handlers.isEmpty {
+            let next = handlers.count > 1 ? handlers.removeFirst() : handlers[0]
+            return try await next(sessionId, scope, limit, cursor)
+        }
+        return SessionAgentsPage(
+            sessionId: sessionId,
+            scope: scope,
+            revision: "rev-default",
+            observation: .observed,
+            counts: SessionAgentCounts()
+        )
+    }
+}
+
 final class PmWorkTasksTests: XCTestCase {
     private func fixtureRoot() throws -> [String: Any] {
         var url = URL(fileURLWithPath: #filePath)
@@ -518,6 +543,285 @@ final class PmWorkTasksTests: XCTestCase {
             "상태를 확인하지 못해 자동 재시도를 잠갔습니다."
         )
         XCTAssertFalse(SwarmPlanViewModel.canMutate(scope: .standard, estopActive: false, hostMode: .normal, isOffline: false, isArchived: true))
+
+        let generalAgentsEvent = Data(#"{"type":"session_agents","action":"updated","projectId":null,"sessionId":"s-gen","revision":"rev-2","at":"2027-01-02T05:00:00Z"}"#.utf8)
+        let parsedAgentsEvents = DeskRealtimeFrameParser.parseSessionAgentsEvents(from: generalAgentsEvent)
+        XCTAssertEqual(parsedAgentsEvents.count, 1)
+        XCTAssertNil(parsedAgentsEvents[0].projectId)
+        XCTAssertEqual(parsedAgentsEvents[0].sessionId, "s-gen")
+        XCTAssertEqual(parsedAgentsEvents[0].revision, "rev-2")
+        XCTAssertTrue(DeskRealtimeFrameParser.parseSessionAgentsEvents(from: Data(#"{"type":"session_agents","action":"deleted","sessionId":"s-gen","revision":"rev-2","at":"2027-01-02T05:00:00Z"}"#.utf8)).isEmpty)
+
+        let agentsPageData = Data("""
+        {
+          "schema": "desk-session-agents/1",
+          "sessionId": "s-pm",
+          "projectId": "p-1",
+          "scope": "active",
+          "revision": "0123456789abcdef",
+          "observation": "unobservable",
+          "unobserved": ["children"],
+          "counts": null,
+          "taskCounts": { "running": 1, "waiting": 0, "blocked": 0, "done": 1, "failed": 0, "cancelled": 0, "unconfirmed": 0, "active": 1, "past": 1, "total": 2 },
+          "items": [
+            {
+              "key": "task:s-pm:slice-1:1",
+              "parentKey": null,
+              "kind": "task",
+              "status": "running",
+              "title": "자료 정리",
+              "role": null,
+              "provider": "claude",
+              "model": "claude-sonnet",
+              "reason": "slot",
+              "detail": null,
+              "attempt": 1,
+              "startedAt": "2027-01-02T05:00:00Z",
+              "endedAt": null,
+              "unobserved": ["children"],
+              "target": { "type": "task", "sessionId": "s-pm", "taskId": "slice-1" }
+            },
+            {
+              "key": "thread:s-pm:child-1",
+              "parentKey": "task:s-pm:slice-1:1",
+              "kind": "teammate",
+              "status": "unconfirmed",
+              "title": "",
+              "role": "검수자",
+              "provider": "codex",
+              "model": null,
+              "reason": null,
+              "detail": null,
+              "attempt": null,
+              "startedAt": "2027-01-02T14:00:00+09:00",
+              "endedAt": "2027-01-02T14:35:00+09:00",
+              "unobserved": [],
+              "target": { "type": "run", "runId": "run-123" }
+            },
+            {
+              "key": "task:s-pm:raw-secret-key:2",
+              "parentKey": "task:s-pm:missing-parent:1",
+              "kind": "task",
+              "status": "done",
+              "title": "   ",
+              "role": null,
+              "provider": "claude",
+              "target": { "type": "teammate", "sessionId": "s-pm", "threadId": "", "itemId": "" }
+            }
+          ],
+          "nextCursor": "cursor-2"
+        }
+        """.utf8)
+        let agentsPage = try JSONDecoder().decode(SessionAgentsPage.self, from: agentsPageData)
+        XCTAssertTrue(agentsPage.isCountUnobservable)
+        XCTAssertNil(agentsPage.counts)
+        XCTAssertEqual(agentsPage.trailingSummaryKo, "작업 1/2 · 확인할 수 없음")
+        XCTAssertEqual(agentsPage.scopeCountBadge(for: .active, loadedItemsCount: 50), "50+")
+        XCTAssertEqual(agentsPage.items.count, 3)
+        XCTAssertEqual(agentsPage.items[0].reasonLabelKo, "실행 자리 대기")
+        XCTAssertEqual(agentsPage.items[0].target?.isNavigable, true)
+        XCTAssertEqual(agentsPage.items[1].title, "검수자")
+        XCTAssertFalse(agentsPage.items[1].title.contains("thread:"))
+        XCTAssertEqual(agentsPage.items[1].target?.isNavigable, false)
+        XCTAssertEqual(agentsPage.items[1].parentLabelKo(parentTitle: "자료 정리"), "상위 · 자료 정리")
+        XCTAssertEqual(agentsPage.items[2].title, "작업")
+        XCTAssertFalse(agentsPage.items[2].title.contains("raw-secret-key"))
+        XCTAssertEqual(agentsPage.items[2].parentLabelKo(parentTitle: nil), "상위 작업 소속")
+        XCTAssertEqual(agentsPage.items[2].target?.isNavigable, false)
+
+        let utcDate = try XCTUnwrap(SessionAgentTimeFormatter.parseRFC3339("2027-01-02T05:00:00Z"))
+        let kstDate = try XCTUnwrap(SessionAgentTimeFormatter.parseRFC3339("2027-01-02T14:00:00+09:00"))
+        let fracDate = try XCTUnwrap(SessionAgentTimeFormatter.parseRFC3339("2027-01-02T05:00:00.000000Z"))
+        XCTAssertEqual(utcDate.timeIntervalSince1970, kstDate.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(utcDate.timeIntervalSince1970, fracDate.timeIntervalSince1970, accuracy: 0.001)
+        let seoulTz = try XCTUnwrap(TimeZone(secondsFromGMT: 9 * 3600))
+        XCTAssertEqual(
+            SessionAgentTimeFormatter.formatTimeRange(
+                startedAt: "2027-01-02T14:00:00+09:00",
+                endedAt: "2027-01-02T14:35:00+09:00",
+                timeZone: seoulTz
+            ),
+            "시작 01/02 14:00 · 종료 14:35"
+        )
+
+        let multiTurnSubagents = [
+            SessionObservedSubagent(id: "item-turn-1", turnId: "t1", childThreadId: "child-shared", status: .completed),
+            SessionObservedSubagent(id: "item-turn-2", turnId: "t2", childThreadId: "child-shared", status: .completed)
+        ]
+        XCTAssertEqual(
+            SessionAgentTargetResolver.resolveTeammateSubagentId(
+                targetItemId: "item-turn-1",
+                targetThreadId: "child-shared",
+                in: multiTurnSubagents
+            ),
+            "item-turn-1"
+        )
+        XCTAssertEqual(
+            SessionAgentTargetResolver.resolveTeammateSubagentId(
+                targetItemId: "missing-item",
+                targetThreadId: "child-shared",
+                in: multiTurnSubagents
+            ),
+            "item-turn-2"
+        )
+
+        let handoffDetailJSON = Data("""
+        {
+          "session": {
+            "id": "s-handoff",
+            "projectId": "p-1",
+            "title": "인계 테스트",
+            "status": "idle",
+            "provider": "grok",
+            "model": "grok-4",
+            "contextHandoff": {
+              "seqIndex": 3,
+              "sources": [
+                { "provider": "claude", "model": "claude-opus", "accountId": "acct-raw-secret-1", "switchedAt": "2027-01-02T04:00:00Z" },
+                { "provider": "codex", "model": "gpt-5.4", "accountId": "acct-raw-secret-2", "accountDisplayName": "업무", "switchedAt": "2027-01-02T04:10:00Z" },
+                { "provider": "agy", "model": "gemini-3", "accountId": "acct-raw-secret-3", "accountDisplayName": "acct-raw-secret-3", "switchedAt": "2027-01-02T04:20:00Z" }
+              ],
+              "target": { "provider": "grok", "model": "grok-4", "switchedAt": "2027-01-02T04:30:00Z" },
+              "updatedAt": "2027-01-02T04:30:00Z"
+            }
+          },
+          "items": [
+            {
+              "sessionId": "s-handoff",
+              "turnId": "context-handoff:3",
+              "position": 1,
+              "item": {
+                "id": "notice-ch-3",
+                "kind": "notice",
+                "status": "completed",
+                "level": "info",
+                "code": "context_handoff",
+                "message": "컨텍스트 인계",
+                "data": {
+                  "seqIndex": 3,
+                  "sources": [
+                    { "provider": "claude", "model": "claude-opus" },
+                    { "provider": "codex", "model": "gpt-5.4" },
+                    { "provider": "agy", "model": "gemini-3" }
+                  ],
+                  "target": { "provider": "grok", "model": "grok-4" }
+                }
+              }
+            }
+          ]
+        }
+        """.utf8)
+        let handoffDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: handoffDetailJSON)
+        let handoffDetail = DtoMapper.mapSessionDetail(handoffDto, fallbackSessionId: "s-handoff")
+        let sessionHandoff = try XCTUnwrap(handoffDetail.session.contextHandoff)
+        XCTAssertEqual(sessionHandoff.seqIndex, 3)
+        let chain = sessionHandoff.toModelHandoffChain(providers: ProviderDirectory())
+        XCTAssertEqual(chain.steps.map(\.label), ["claude-opus", "gpt-5.4", "gemini-3", "grok-4"])
+        XCTAssertNil(chain.steps[0].accountBadge)
+        XCTAssertNotNil(chain.steps[1].accountBadge)
+        XCTAssertNil(chain.steps[2].accountBadge)
+        XCTAssertTrue(chain.steps.allSatisfy { !($0.accountBadge?.contains("acct-raw") ?? false) && !$0.label.contains("acct-raw") })
+        let handoffNotice = try XCTUnwrap(handoffDetail.messages.first)
+        XCTAssertTrue(handoffNotice.isNotice)
+        XCTAssertEqual(handoffNotice.noticeCode, "context_handoff")
+        XCTAssertEqual(handoffNotice.contextHandoff?.allHops.count, 4)
+
+        let omitJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .omit))) as? [String: Any]
+        XCTAssertFalse(omitJson?.keys.contains("accountId") == true)
+        let explicitNullJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .explicitNull))) as? [String: Any]
+        XCTAssertTrue(explicitNullJson?.keys.contains("accountId") == true)
+        XCTAssertTrue(explicitNullJson?["accountId"] is NSNull)
+        let accountJson = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(ContextHandoffRequest(provider: "claude", model: "m1", accountPatch: .account("acc-2")))) as? [String: Any]
+        XCTAssertEqual(accountJson?["accountId"] as? String, "acc-2")
+
+        XCTAssertTrue(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: false, activeRegisteredAccountCountForTargetProvider: 2))
+        XCTAssertTrue(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: true, activeRegisteredAccountCountForTargetProvider: 0))
+        XCTAssertFalse(SessionContextHandoffPolicy.canRevertToHostDefault(multiAccountLoginAvailable: true, activeRegisteredAccountCountForTargetProvider: 1))
+        XCTAssertEqual(
+            SessionContextHandoffPolicy.resolveAccountPatch(
+                targetRawAccountId: "host:claude",
+                currentAccountId: "acc-1",
+                sameProvider: true,
+                multiAccountLoginAvailable: true,
+                activeRegisteredAccountCountForTargetProvider: 0
+            ),
+            .patch(.explicitNull)
+        )
+        XCTAssertEqual(
+            SessionContextHandoffPolicy.resolveAccountPatch(
+                targetRawAccountId: "host:claude",
+                currentAccountId: "acc-1",
+                sameProvider: true,
+                multiAccountLoginAvailable: true,
+                activeRegisteredAccountCountForTargetProvider: 1
+            ),
+            .hostDefaultRevertUnavailable
+        )
+
+        let baseSession = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "T", status: "idle", provider: "claude", accountId: "acc-1", model: "claude-opus")
+        XCTAssertTrue(SessionContextHandoffPolicy.isNoChange(targetProvider: "claude", targetModel: "claude-opus", accountPatch: .account("acc-1"), session: baseSession))
+        XCTAssertFalse(SessionContextHandoffPolicy.isNoChange(targetProvider: "claude", targetModel: "claude-opus", accountPatch: .explicitNull, session: baseSession))
+        XCTAssertTrue(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession).allowed)
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: false, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession).allowed)
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: false, requiresRepair: false, scope: .standard, session: baseSession).allowed)
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .readonly, session: baseSession).allowed)
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isPmPastAttemptReadOnly: true).allowed)
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: baseSession, isInFlight: true).allowed)
+        for blockingStatus in ["queued", "starting", "running", "waiting"] {
+            let busySession = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "T", status: blockingStatus, provider: "claude", model: "claude-opus")
+            XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: busySession).allowed, blockingStatus)
+        }
+        let afSession = ProjectSessionSummary(id: "s-af", projectId: "p-1", title: "AF", status: "idle", provider: "claude", afRun: "run-1")
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: afSession).allowed)
+        let archivedSession = ProjectSessionSummary(id: "s-arc", projectId: "p-1", title: "Arc", status: "archived", provider: "claude")
+        XCTAssertFalse(SessionContextHandoffPolicy.evaluate(sessionsHandoffAvailable: true, isConnected: true, requiresRepair: false, scope: .standard, session: archivedSession).allowed)
+
+        let retryFailure = ContextHandoffFailureState(
+            targetLabel: "claude-opus",
+            detail: "일시 오류",
+            request: ContextHandoffRequest(provider: "claude", model: "claude-opus", accountPatch: .explicitNull)
+        )
+        XCTAssertEqual(retryFailure.request.accountPatch, .explicitNull)
+        XCTAssertEqual(
+            ContextHandoffErrorCopy.messageKo(DomainError.serverRefused(code: "secret_detected", message: "")),
+            "인계 메모에 민감한 정보가 포함돼 있어 전달할 수 없어요."
+        )
+        XCTAssertEqual(
+            ContextHandoffErrorCopy.messageKo(DomainError.unauthorized),
+            "기기 인증이 만료됐어요. 다시 연결한 뒤 시도해 주세요."
+        )
+
+        let sessionReducer = ProjectSessionReducer()
+        var sessionState = ProjectSessionState(sessionId: "s-1", session: baseSession, composerText: "안녕")
+        sessionState = sessionReducer.reduce(state: sessionState, intent: .setContextHandoffInFlight(true)).state
+        XCTAssertTrue(sessionState.isSendBusy)
+        let blockedSend = sessionReducer.reduce(state: sessionState, intent: .sendMessage)
+        XCTAssertTrue(blockedSend.effects.isEmpty)
+        XCTAssertFalse(blockedSend.state.isSending)
+
+        let connReducer = ConnectionReducer()
+        let hostA = RemoteHostProfile(id: "h-a", label: "A", baseURL: URL(string: "http://127.0.0.1:4100")!, scope: .standard)
+        let hostB = RemoteHostProfile(id: "h-b", label: "B", baseURL: URL(string: "http://127.0.0.1:4200")!, scope: .standard)
+        var connState = ConnectionState(profiles: [hostA, hostB], activeProfileId: hostA.id)
+        let tokenBeforeSwitch = ContextHandoffGuardToken(
+            sessionId: "s-1",
+            hostId: hostA.id,
+            connectionGeneration: connState.connectionGeneration,
+            authContextKey: "k1",
+            handoffGeneration: 1
+        )
+        connState = connReducer.reduce(state: connState, intent: .selectProfile(hostB.id)).state
+        connState = connReducer.reduce(state: connState, intent: .profileSelected(hostB.id)).state
+        XCTAssertGreaterThan(connState.connectionGeneration, tokenBeforeSwitch.connectionGeneration)
+        XCTAssertFalse(
+            tokenBeforeSwitch.matches(
+                sessionId: "s-1",
+                hostId: connState.activeProfileId,
+                connectionGeneration: connState.connectionGeneration,
+                authContextKey: "k1",
+                handoffGeneration: 1
+            )
+        )
     }
 
     func testCapabilitiesAndLegacyServerCompatibility() throws {
@@ -531,12 +835,23 @@ final class PmWorkTasksTests: XCTestCase {
 
         let missingCaps = PhaseBServerCapabilities.resolve(schema: 1, items: [:])
         XCTAssertFalse(missingCaps.supportsPmWorkTasks)
+        XCTAssertFalse(missingCaps.supportsSessionHandoff)
+        XCTAssertFalse(missingCaps.supportsSessionAgents)
+        XCTAssertFalse(missingCaps.supportsMultiAccountLogin)
 
         let onCaps = PhaseBServerCapabilities.resolve(
             schema: 1,
-            items: [PhaseBCapabilityContract.sessionsPmWorkTasks: .available]
+            items: [
+                PhaseBCapabilityContract.sessionsPmWorkTasks: .available,
+                PhaseBCapabilityContract.sessionsHandoff: .available,
+                PhaseBCapabilityContract.sessionsAgents: .available,
+                PhaseBCapabilityContract.providersMultiAccountLogin: .available,
+            ]
         )
         XCTAssertTrue(onCaps.supportsPmWorkTasks)
+        XCTAssertTrue(onCaps.supportsSessionHandoff)
+        XCTAssertTrue(onCaps.supportsSessionAgents)
+        XCTAssertTrue(onCaps.supportsMultiAccountLogin)
 
         let oldDetailJSON = Data(#"{"session":{"id":"s-pm","projectId":"p-1","title":"PM","status":"idle","role":"pm"},"items":[]}"#.utf8)
         let oldDetailDto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: oldDetailJSON)
@@ -938,5 +1253,208 @@ final class PmWorkTasksTests: XCTestCase {
         await vm.continuePmTeam(canMutate: true, repository: repo)
         await firstContinue
         XCTAssertEqual(repo.continueCalls, ["s-pm"])
+
+        let agentsVm = SessionAgentsViewModel()
+        let agentsRepo = StubSessionAgentsRepo()
+        await agentsVm.loadInitial(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { false },
+            repository: agentsRepo
+        )
+        XCTAssertTrue(agentsRepo.calls.isEmpty)
+        XCTAssertEqual(agentsVm.trailingSummaryKo(supportsSessionAgents: false), "확인할 수 없음")
+
+        agentsRepo.handlers = [
+            { sid, scope, _, _ in
+                SessionAgentsPage(
+                    sessionId: sid,
+                    scope: scope,
+                    revision: "rev-1",
+                    observation: .observed,
+                    counts: SessionAgentCounts(running: 1, active: 1, past: 2, total: 3),
+                    items: [SessionAgentItem(key: "task:s-ag:1:1", kind: "task", status: "running", title: "작업 1")],
+                    nextCursor: "cur-active-2"
+                )
+            }
+        ]
+        await agentsVm.loadInitial(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertEqual(agentsVm.items.count, 1)
+        XCTAssertEqual(agentsVm.currentNextCursor, "cur-active-2")
+
+        await agentsVm.selectScope(
+            .past,
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            isOffline: true,
+            repository: agentsRepo
+        )
+        XCTAssertNil(agentsVm.page)
+        XCTAssertTrue(agentsVm.items.isEmpty)
+        XCTAssertNil(agentsVm.currentNextCursor)
+        XCTAssertTrue(agentsVm.isUnqueriedForCurrentScope)
+        let callsBeforeBlockedMore = agentsRepo.calls.count
+        await agentsVm.loadMore(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            isOffline: false,
+            repository: agentsRepo
+        )
+        XCTAssertEqual(agentsRepo.calls.count, callsBeforeBlockedMore)
+
+        agentsRepo.handlers = [
+            { sid, scope, _, _ in
+                SessionAgentsPage(
+                    sessionId: sid,
+                    scope: scope,
+                    revision: "rev-p1",
+                    observation: .observed,
+                    counts: SessionAgentCounts(done: 2, past: 2, total: 2),
+                    items: [SessionAgentItem(key: "task:s-ag:p1:1", kind: "task", status: "done", title: "이전 1")],
+                    nextCursor: "stale-cursor"
+                )
+            },
+            { _, _, _, _ in
+                throw DomainError.serverRefused(code: "agents_cursor_stale", message: "stale")
+            },
+            { sid, scope, _, _ in
+                SessionAgentsPage(
+                    sessionId: sid,
+                    scope: scope,
+                    revision: "rev-p2",
+                    observation: .observed,
+                    counts: SessionAgentCounts(done: 2, past: 2, total: 2),
+                    items: [SessionAgentItem(key: "task:s-ag:p2:1", kind: "task", status: "done", title: "최신 1")],
+                    nextCursor: nil
+                )
+            }
+        ]
+        await agentsVm.loadInitial(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            scope: .past,
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        await agentsVm.loadMore(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertEqual(agentsVm.lastRevision, "rev-p2")
+        XCTAssertEqual(agentsVm.items.first?.title, "최신 1")
+        XCTAssertNotNil(agentsVm.staleReloadNotice)
+
+        let callsBeforeSameRevWs = agentsRepo.calls.count
+        await agentsVm.handleRealtimeEvent(
+            .updated(SessionAgentsRealtimeEvent(action: "updated", sessionId: "s-ag", revision: "rev-p2", at: "2027-01-02T05:00:00Z")),
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertEqual(agentsRepo.calls.count, callsBeforeSameRevWs)
+
+        agentsRepo.handlers = [
+            { _, _, _, _ in
+                throw DomainError.serverRefused(code: "capability_unavailable", message: "off")
+            }
+        ]
+        var capOffNotified = false
+        await agentsVm.handleRealtimeEvent(
+            .updated(SessionAgentsRealtimeEvent(action: "updated", sessionId: "s-ag", revision: "rev-p3", at: "2027-01-02T05:01:00Z")),
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo,
+            onCapabilityUnavailable: { capOffNotified = true }
+        )
+        XCTAssertTrue(capOffNotified)
+        XCTAssertTrue(agentsVm.isCapabilityUnavailable)
+        XCTAssertNotNil(agentsVm.errorMessage)
+        let callsAfterCapOff = agentsRepo.calls.count
+        await agentsVm.loadInitial(
+            sessionId: "s-ag",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: agentsRepo
+        )
+        XCTAssertEqual(agentsRepo.calls.count, callsAfterCapOff)
+
+        let unauthVm = SessionAgentsViewModel()
+        let unauthRepo = StubSessionAgentsRepo()
+        unauthRepo.handlers = [{ _, _, _, _ in throw DomainError.unauthorized }]
+        var unauthNotified = false
+        await unauthVm.loadInitial(
+            sessionId: "s-unauth",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: unauthRepo,
+            onUnauthorized: { unauthNotified = true }
+        )
+        XCTAssertTrue(unauthNotified)
+        XCTAssertTrue(unauthVm.isUnauthorized)
+        XCTAssertNotNil(unauthVm.errorMessage)
+        let unauthCalls = unauthRepo.calls.count
+        await unauthVm.loadInitial(
+            sessionId: "s-unauth",
+            hostId: "h1",
+            authContextKey: "a1",
+            isAvailableNow: { true },
+            repository: unauthRepo
+        )
+        XCTAssertEqual(unauthRepo.calls.count, unauthCalls)
+
+        let previewTaskA = PmWorkTask(id: "slice-a", ref: "a", batchId: "b", title: "작업 A", status: .running, completion: .checks, attempt: 1, sessionId: "s-worker-a")
+        let previewTaskB = PmWorkTask(id: "slice-b", ref: "b", batchId: "b", title: "작업 B", status: .done, completion: .checks, attempt: 1, sessionId: "s-worker-b")
+        let previewDetailB = PmWorkTaskDetail(task: previewTaskB, request: nil, result: nil)
+        let previewList = PmWorkTasksView(sessionId: "s-pm-prev", projectId: "p-1", revision: "rev-prev", tasks: [previewTaskA])
+        let previewRepo = StubPmWorkTasksRepo(
+            views: [previewList],
+            detailsByTaskId: [
+                "slice-a": .success(PmWorkTaskDetail(task: previewTaskA, request: nil, result: nil)),
+                "slice-b": .success(previewDetailB)
+            ]
+        )
+        let previewVm = PmWorkTasksViewModel(seenStore: PmWorkTasksAnswerSeenStore())
+        previewVm.setInspectedTaskId("slice-b")
+        await previewVm.loadDetail(
+            taskId: "slice-b",
+            pmSessionIdOverride: "s-pm-prev",
+            hostIdOverride: "h1",
+            authContextKeyOverride: "a1",
+            currentSessionIdOverride: "s-worker-a",
+            repository: previewRepo
+        )
+        XCTAssertEqual(previewVm.selectedDetail?.task.id, "slice-b")
+        await previewVm.load(
+            hostId: "h1",
+            authContextKey: "a1",
+            expectedProjectId: "p-1",
+            pmSessionId: "s-pm-prev",
+            currentSessionId: "s-worker-a",
+            isWorkTaskSession: true,
+            repository: previewRepo,
+            allowLoad: true
+        )
+        XCTAssertEqual(previewVm.selectedDetail?.task.id, "slice-b")
     }
 }

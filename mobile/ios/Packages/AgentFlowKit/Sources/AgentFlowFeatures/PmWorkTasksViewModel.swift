@@ -538,6 +538,12 @@ public final class PmWorkTasksViewModel {
             || activeIsWorkTaskSession != isWorkTaskSession
 
         if switched {
+            let preservePreview = activePmSessionId == pmSessionId
+                && activeHostId == hostId
+                && inspectedTaskId != nil
+            let preservedTaskId = preservePreview ? inspectedTaskId : nil
+            let preservedDetail = preservePreview ? selectedDetail : nil
+            let preservedDetailError = preservePreview ? detailError : nil
             resetContext()
             activeHostId = hostId
             activeAuthContextKey = resolvedAuth
@@ -545,6 +551,11 @@ public final class PmWorkTasksViewModel {
             activePmSessionId = pmSessionId
             activeCurrentSessionId = currentSessionId
             activeIsWorkTaskSession = isWorkTaskSession
+            if let preservedTaskId {
+                inspectedTaskId = preservedTaskId
+                selectedDetail = preservedDetail
+                detailError = preservedDetailError
+            }
         }
 
         if isKnownPastAttempt {
@@ -636,18 +647,23 @@ public final class PmWorkTasksViewModel {
             loadErrorCode = nil
             connectionStale = false
             let activeScopeKeys = Set(fetched.tasks.map(\.scopeKey))
-            let previousOpenDetailId = inspectedTaskId ?? selectedDetail?.task.id
+            let activeInspectedTaskId = inspectedTaskId
+            let previousOpenDetailId = activeInspectedTaskId ?? selectedDetail?.task.id
+            let isPreviewingExternalTask = activeInspectedTaskId != nil
             if forceReloadDetail {
                 resultVerificationByScopeKey = [:]
                 skillEvidenceByScopeKey = [:]
                 skillEvidenceFailedScopeKeys = []
-                selectedDetail = nil
+                if !isPreviewingExternalTask {
+                    selectedDetail = nil
+                }
             } else {
                 resultVerificationByScopeKey = resultVerificationByScopeKey.filter { activeScopeKeys.contains($0.key) }
                 skillEvidenceByScopeKey = skillEvidenceByScopeKey.filter { activeScopeKeys.contains($0.key) }
                 skillEvidenceFailedScopeKeys = skillEvidenceFailedScopeKeys.filter { activeScopeKeys.contains($0) }
             }
             if let existingDetail = selectedDetail,
+               existingDetail.task.id != activeInspectedTaskId,
                !fetched.tasks.contains(where: { $0.id == existingDetail.task.id && $0.scopeKey == existingDetail.task.scopeKey }) {
                 selectedDetail = nil
             }
@@ -664,18 +680,25 @@ public final class PmWorkTasksViewModel {
             if isWorkTaskSession {
                 if let matched = fetched.tasks.first(where: { $0.sessionId == currentSessionId }) {
                     isUnlinkedWorkSession = false
-                    alreadyLoadedDetailTaskId = matched.id
-                    await loadDetailInternal(
-                        taskId: matched.id,
-                        hostId: hostId,
-                        authContextKey: resolvedAuth,
-                        pmSessionId: pmSessionId,
-                        currentSessionId: currentSessionId,
-                        repository: repository
-                    )
+                    if let openTaskId = activeInspectedTaskId, openTaskId != matched.id {
+                        alreadyLoadedDetailTaskId = openTaskId
+                        detailRefreshPendingAfterReconnect = false
+                    } else {
+                        alreadyLoadedDetailTaskId = matched.id
+                        await loadDetailInternal(
+                            taskId: matched.id,
+                            hostId: hostId,
+                            authContextKey: resolvedAuth,
+                            pmSessionId: pmSessionId,
+                            currentSessionId: currentSessionId,
+                            repository: repository
+                        )
+                    }
                 } else {
                     isUnlinkedWorkSession = true
-                    selectedDetail = nil
+                    if !isPreviewingExternalTask {
+                        selectedDetail = nil
+                    }
                     detailRefreshPendingAfterReconnect = false
                 }
             } else if forceReloadDetail,
@@ -859,21 +882,35 @@ public final class PmWorkTasksViewModel {
 
     public func loadDetail(
         taskId: String,
+        pmSessionIdOverride: String? = nil,
+        hostIdOverride: String? = nil,
+        authContextKeyOverride: String? = nil,
+        currentSessionIdOverride: String? = nil,
         repository: (any PmWorkTasksRepository)?
     ) async {
+        let resolvedPmSessionId = activePmSessionId
+            ?? pmSessionIdOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let repository,
-              let pmSessionId = activePmSessionId,
-              let authContextKey = activeAuthContextKey,
-              let currentSessionId = activeCurrentSessionId,
+              let pmSessionId = resolvedPmSessionId,
+              !pmSessionId.isEmpty,
               !isMismatchedOwner else {
             return
+        }
+        let resolvedHost = activeHostId ?? hostIdOverride
+        let resolvedAuth = activeAuthContextKey ?? authContextKeyOverride ?? "offline"
+        let resolvedCurrent = activeCurrentSessionId ?? currentSessionIdOverride ?? pmSessionId
+        if activePmSessionId == nil {
+            activeHostId = resolvedHost
+            activePmSessionId = pmSessionId
+            activeAuthContextKey = resolvedAuth
+            activeCurrentSessionId = resolvedCurrent
         }
         await loadDetailInternal(
             taskId: taskId,
             hostId: activeHostId,
-            authContextKey: authContextKey,
+            authContextKey: activeAuthContextKey ?? resolvedAuth,
             pmSessionId: pmSessionId,
-            currentSessionId: currentSessionId,
+            currentSessionId: activeCurrentSessionId ?? resolvedCurrent,
             repository: repository
         )
     }

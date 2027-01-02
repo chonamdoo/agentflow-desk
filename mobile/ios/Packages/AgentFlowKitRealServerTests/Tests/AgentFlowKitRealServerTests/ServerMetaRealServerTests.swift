@@ -89,7 +89,7 @@ final class ServerMetaRealServerTests: XCTestCase {
             let workspace = phone.repository().workspace(for: phone.profile)
 
             let providers = try await workspace.providerDirectory()
-            XCTAssertEqual(providers.entry("agy")?.liveSubagentStream, false)
+            XCTAssertEqual(providers.entry("agy")?.liveSubagentStream, true)
             XCTAssertEqual(providers.entry("agy")?.liveTodoStream, true)
             XCTAssertEqual(providers.entry("codex")?.liveSubagentStream, true)
 

@@ -42,9 +42,11 @@ public final class OverviewPanelModel {
     public private(set) var isLoading = false
     public private(set) var loadError: String?
     public let liveSurfaceModel = LiveSurfaceMirrorViewModel()
+    public let agentsViewModel = SessionAgentsViewModel()
 
     private var activeSessionId: String?
     private var activeHostId: String?
+    private var activeAuthContextKey: String?
     private var loadGeneration: UInt64 = 0
     private var schedulesGeneration: UInt64 = 0
     private var sectionErrors: [String: String] = [:]
@@ -60,11 +62,12 @@ public final class OverviewPanelModel {
         OverviewSummary.diffTotals(diffFiles)
     }
 
-    public func reset(sessionId: String?, hostId: String?) {
+    public func reset(sessionId: String?, hostId: String?, authContextKey: String? = nil) {
         loadGeneration &+= 1
         schedulesGeneration &+= 1
         activeSessionId = sessionId
         activeHostId = hostId
+        activeAuthContextKey = authContextKey
         flow = .empty(sessionId: sessionId ?? "")
         artifacts = []
         workItems = []
@@ -76,6 +79,7 @@ public final class OverviewPanelModel {
         loadError = nil
         isLoading = false
         liveSurfaceModel.close()
+        agentsViewModel.reset(sessionId: sessionId, hostId: hostId, authContextKey: authContextKey)
     }
 
     package func refresh(
@@ -86,13 +90,20 @@ public final class OverviewPanelModel {
         scope: MobileScope?,
         workspace: WorkspaceClient?,
         liveSurfaceCapabilities: LiveSurfaceCapabilities?,
-        schedulesSupported: Bool = true
+        schedulesSupported: Bool = true,
+        supportsSessionAgents: @MainActor () -> Bool = { false },
+        isOffline: Bool = false,
+        onAgentsUnauthorized: (@MainActor () -> Void)? = nil,
+        onAgentsCapabilityUnavailable: (@MainActor () -> Void)? = nil
     ) async {
-        if activeSessionId != sessionId || activeHostId != hostId {
-            reset(sessionId: sessionId, hostId: hostId)
+        if activeSessionId != sessionId || activeHostId != hostId || activeAuthContextKey != authContextKey {
+            reset(sessionId: sessionId, hostId: hostId, authContextKey: authContextKey)
         }
         guard let workspace, let hostId, !hostId.isEmpty else {
             isLoading = false
+            if isOffline {
+                agentsViewModel.markOffline()
+            }
             return
         }
 
@@ -124,8 +135,19 @@ public final class OverviewPanelModel {
             capabilities: liveSurfaceCapabilities,
             client: liveSurfaceClient
         )
+        async let agentsTask: Void = agentsViewModel.loadInitial(
+            sessionId: sessionId,
+            hostId: hostId,
+            authContextKey: authContextKey,
+            isAvailableNow: supportsSessionAgents,
+            isOffline: isOffline,
+            workspace: workspace,
+            onUnauthorized: onAgentsUnauthorized,
+            onCapabilityUnavailable: onAgentsCapabilityUnavailable
+        )
         await applyRefresh(sessionId: sessionId, hostId: hostId, generation: gen, fetchers: fetchers)
         await liveSurfaceTask
+        await agentsTask
     }
 
     package func refresh(
@@ -342,6 +364,7 @@ struct OverviewRightPanelView: View {
     let onClosePanel: () -> Void
     let onOpenHostSwitcher: () -> Void
     let onOpenProjectDiff: (String) -> Void
+    var onOpenAgentTarget: ((SessionAgentTarget) -> Void)? = nil
     var showCloseButton: Bool = false
 
     @State private var activeSheet: OverviewSheetDestination?
@@ -371,12 +394,34 @@ struct OverviewRightPanelView: View {
         stores.projects.state.serverCapabilities.supportsSessionSchedules
     }
 
+    private var supportsSessionAgents: Bool {
+        stores.projects.state.serverCapabilities.supportsSessionAgents
+    }
+
+    private var canDisplaySessionAgents: Bool {
+        model.agentsViewModel.canDisplay(supportsSessionAgents: supportsSessionAgents)
+    }
+
+    private var isAgentsOffline: Bool {
+        stores.hostResources.state.isOffline
+            || stores.connection.state.activeProfile == nil
+            || stores.connection.state.requiresRepair
+    }
+
     private var realtimeStreamTaskId: String {
         let hostId = stores.connection.state.activeProfile?.id ?? "offline"
         let sessionId = activeSession?.sessionId ?? "none"
         let gen = stores.connection.state.pairedGeneration
         let repair = stores.connection.state.requiresRepair ? 1 : 0
         return "\(hostId):\(gen):\(sessionId):\(repair)"
+    }
+
+    private var agentsRealtimeTaskId: String {
+        let hostId = stores.connection.state.activeProfile?.id ?? "offline"
+        let sessionId = activeSession?.sessionId ?? "none"
+        let gen = stores.connection.state.pairedGeneration
+        let repair = stores.connection.state.requiresRepair ? 1 : 0
+        return "\(hostId):\(gen):\(sessionId):\(repair):\(canDisplaySessionAgents ? 1 : 0)"
     }
 
     private var liveSessionRevisionKey: String {
@@ -392,7 +437,7 @@ struct OverviewRightPanelView: View {
         let sessionId = activeSession?.sessionId ?? "none"
         let gen = stores.connection.state.pairedGeneration
         let caps = stores.projects.state.serverCapabilities.liveSurface
-        let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0):\(supportsSessionSchedules ? 1 : 0)"
+        let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0):\(supportsSessionSchedules ? 1 : 0):\(supportsSessionAgents ? 1 : 0)"
         let matchedUpdatedMs = matchedSession?.updatedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0
         let matchedKey = "\(matchedSession?.status ?? ""):\(matchedSession?.isArchived == true ? 1 : 0):\(matchedUpdatedMs)"
         return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(matchedKey):\(realtimeRefreshNonce):\(refreshNonce)"
@@ -450,24 +495,13 @@ struct OverviewRightPanelView: View {
         let diffTotals = model.diffTotals
         let githubCount = model.githubLinks.linkedCount
         let liveDeviceName = model.liveSurfaceModel.activeDeviceName
-        let sessionMatchesActive = activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId
-        let subagents = sessionMatchesActive
-            ? stores.projectSession.state.observedSubagents
-            : []
-        let parentTurnActive = sessionMatchesActive && (
-            stores.projectSession.state.isTurnInFlight
-                || stores.projectSession.state.isSending
-                || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
+        let agentsTrailing = model.agentsViewModel.trailingSummaryKo(
+            supportsSessionAgents: supportsSessionAgents,
+            isOffline: isAgentsOffline
         )
-        let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
-        let failedSubagentCount = subagents.count { $0.status == .failed }
-        let agentsTrailing: String = {
-            if subagents.isEmpty { return "0명" }
-            if failedSubagentCount > 0 {
-                return "\(activeSubagentCount)/\(subagents.count) · 실패 \(failedSubagentCount)"
-            }
-            return "\(activeSubagentCount)/\(subagents.count)"
-        }()
+        let hasFailedAgents = model.agentsViewModel.hasFailedAgents(
+            supportsSessionAgents: supportsSessionAgents
+        )
         let completionChecks = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
             ? stores.projectSession.state.completionChecks
             : []
@@ -623,17 +657,19 @@ struct OverviewRightPanelView: View {
                                 .accessibilityIdentifier("overview-schedules-row")
                             }
 
-                            NaraRow(
-                                title: "실행 중인 에이전트",
-                                trailingText: agentsTrailing,
-                                state: failedSubagentCount > 0 ? .failed : .normal,
-                                action: { openSheet(.agents) }
-                            ) {
-                                Image(systemName: "person.2")
-                                    .foregroundStyle(palette.fg2)
-                                    .accessibilityHidden(true)
+                            if canDisplaySessionAgents {
+                                NaraRow(
+                                    title: "실행 중인 에이전트",
+                                    trailingText: agentsTrailing,
+                                    state: hasFailedAgents ? .failed : .normal,
+                                    action: { openSheet(.agents) }
+                                ) {
+                                    Image(systemName: "person.2")
+                                        .foregroundStyle(palette.fg2)
+                                        .accessibilityHidden(true)
+                                }
+                                .accessibilityIdentifier("overview-agents-row")
                             }
-                            .accessibilityIdentifier("overview-agents-row")
 
                             NaraRow(
                                 title: "실행 중인 서버",
@@ -790,9 +826,49 @@ struct OverviewRightPanelView: View {
                 }
             }
         }
+        .onChange(of: supportsSessionAgents) { _, available in
+            model.agentsViewModel.syncCapability(available: available)
+            if !available && activeSheet == .agents {
+                closeSheet(.agents)
+            }
+        }
+        .onChange(of: isAgentsOffline) { _, offline in
+            if offline {
+                model.agentsViewModel.markOffline()
+            }
+        }
+        .task(id: agentsRealtimeTaskId) {
+            guard let activeSession,
+                  !stores.connection.state.requiresRepair,
+                  canDisplaySessionAgents else {
+                return
+            }
+            for await event in stores.roomRealtimeClient.streamSessionAgentsEvents(sessionId: activeSession.sessionId) {
+                if Task.isCancelled { break }
+                await model.agentsViewModel.handleRealtimeEvent(
+                    event,
+                    sessionId: activeSession.sessionId,
+                    hostId: stores.connection.state.activeProfile?.id,
+                    authContextKey: authContextKey,
+                    isAvailableNow: { stores.projects.state.serverCapabilities.supportsSessionAgents },
+                    isOffline: isAgentsOffline,
+                    workspace: stores.connection.state.workspace,
+                    onUnauthorized: { stores.connection.send(.sessionUnauthorized) },
+                    onCapabilityUnavailable: {
+                        if activeSheet == .agents {
+                            closeSheet(.agents)
+                        }
+                    }
+                )
+            }
+        }
         .task(id: refreshTaskId) {
             guard let activeSession else {
-                model.reset(sessionId: nil, hostId: stores.connection.state.activeProfile?.id)
+                model.reset(
+                    sessionId: nil,
+                    hostId: stores.connection.state.activeProfile?.id,
+                    authContextKey: authContextKey
+                )
                 return
             }
             await model.refresh(
@@ -803,7 +879,15 @@ struct OverviewRightPanelView: View {
                 scope: stores.connection.state.activeProfile?.scope,
                 workspace: stores.connection.state.workspace,
                 liveSurfaceCapabilities: reportedLiveSurfaceCapabilities,
-                schedulesSupported: supportsSessionSchedules
+                schedulesSupported: supportsSessionSchedules,
+                supportsSessionAgents: { stores.projects.state.serverCapabilities.supportsSessionAgents },
+                isOffline: isAgentsOffline,
+                onAgentsUnauthorized: { stores.connection.send(.sessionUnauthorized) },
+                onAgentsCapabilityUnavailable: {
+                    if activeSheet == .agents {
+                        closeSheet(.agents)
+                    }
+                }
             )
         }
         .sheet(
@@ -881,20 +965,27 @@ struct OverviewRightPanelView: View {
                 onClose: { closeSheet(.schedules) }
             )
         case .agents:
-            let sessionMatchesActive = activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId
-            let observed = sessionMatchesActive
-                ? stores.projectSession.state.observedSubagents
-                : []
-            let parentTurnActive = sessionMatchesActive && (
-                stores.projectSession.state.isTurnInFlight
-                    || stores.projectSession.state.isSending
-                    || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
-            )
-            OverviewAgentsSheet(
-                subagents: observed,
-                parentTurnActive: parentTurnActive,
-                onClose: { closeSheet(.agents) }
-            )
+            if canDisplaySessionAgents, let activeSession {
+                OverviewAgentsSheet(
+                    agentsModel: model.agentsViewModel,
+                    isAvailableNow: { stores.projects.state.serverCapabilities.supportsSessionAgents },
+                    isOffline: isAgentsOffline,
+                    sessionId: activeSession.sessionId,
+                    hostId: stores.connection.state.activeProfile?.id,
+                    authContextKey: authContextKey,
+                    workspace: stores.connection.state.workspace,
+                    onUnauthorized: { stores.connection.send(.sessionUnauthorized) },
+                    onCapabilityUnavailable: { closeSheet(.agents) },
+                    onSelectTarget: { target in
+                        guard target.isNavigable else { return }
+                        closeSheet(.agents)
+                        onOpenAgentTarget?(target)
+                    },
+                    onClose: { closeSheet(.agents) }
+                )
+            } else {
+                EmptyView()
+            }
         case .servers:
             OverviewServersSheet(
                 servers: stores.hostResources.state.servers,
@@ -1860,79 +1951,343 @@ struct OverviewSchedulesSheet: View {
 }
 
 struct OverviewAgentsSheet: View {
-    private enum Filter: String, CaseIterable, Identifiable {
-        case active = "활성"
-        case past = "이전"
-        var id: String { rawValue }
-    }
-
     @Environment(\.colorScheme) private var colorScheme
-    let subagents: [SessionObservedSubagent]
-    var parentTurnActive: Bool = true
+    let agentsModel: SessionAgentsViewModel
+    let isAvailableNow: @MainActor () -> Bool
+    let isOffline: Bool
+    let sessionId: String
+    let hostId: String?
+    let authContextKey: String?
+    let workspace: WorkspaceClient?
+    var onUnauthorized: (@MainActor () -> Void)? = nil
+    var onCapabilityUnavailable: (@MainActor () -> Void)? = nil
+    var onSelectTarget: ((SessionAgentTarget) -> Void)? = nil
     let onClose: () -> Void
-    @State private var filter: Filter = .active
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let activeItems = subagents.filter { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
-        let pastItems = subagents.filter { !$0.isActivelyRunning(parentTurnActive: parentTurnActive) }
-        let shown = filter == .active ? activeItems : pastItems
+        let matchingPage = agentsModel.matchingPage
+        let items = agentsModel.items
+        let titleByKey = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0.title) })
+        let activeBadge = matchingPage?.scopeCountBadge(for: .active, loadedItemsCount: items.count)
+        let pastBadge = matchingPage?.scopeCountBadge(for: .past, loadedItemsCount: items.count)
+        let activeLabel = activeBadge.map { "작업 중 (\($0))" } ?? "작업 중"
+        let pastLabel = pastBadge.map { "이전 실행 (\($0))" } ?? "이전 실행"
+        let canRefresh = isAvailableNow()
+            && !agentsModel.isCapabilityUnavailable
+            && !agentsModel.isUnauthorized
+            && !isOffline
+            && !agentsModel.isLoading
+            && !agentsModel.isLoadingMore
+
         NaraSheet(title: "작업 중인 에이전트", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Picker("에이전트 상태", selection: $filter) {
-                    ForEach(Filter.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("overview-agents-filter")
-
-                if shown.isEmpty {
-                    EmptyStateCard(
-                        title: filter == .active ? "실행 중인 에이전트가 없어요" : "이전 에이전트 기록이 없어요",
-                        detail: "이 대화에서 하위 에이전트가 실행되면 여기에 모여요."
-                    )
-                } else {
-                    ForEach(shown) { agent in
-                        let title = agent.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                            ? agent.description!
-                            : (agent.agentType ?? "에이전트")
-                        let detailParts = [
-                            agent.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-                            agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        ].compactMap { $0 }.filter { !$0.isEmpty }
-                        let detail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
-                        let isUnconfirmed = agent.isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive)
-                        let statusLabel = agent.effectiveStatusLabelKo(parentTurnActive: parentTurnActive)
-                        let botState: BotCharacterState = {
-                            if isUnconfirmed { return .idle }
-                            switch agent.status {
-                            case .running, .queued: return .working
-                            case .failed: return .blocked
-                            case .stopped, .interrupted: return .cancelled
-                            default: return .idle
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Picker(
+                        "에이전트 상태",
+                        selection: Binding(
+                            get: { agentsModel.selectedScope },
+                            set: { nextScope in
+                                Task {
+                                    await agentsModel.selectScope(
+                                        nextScope,
+                                        sessionId: sessionId,
+                                        hostId: hostId,
+                                        authContextKey: authContextKey,
+                                        isAvailableNow: isAvailableNow,
+                                        isOffline: isOffline,
+                                        workspace: workspace,
+                                        onUnauthorized: onUnauthorized,
+                                        onCapabilityUnavailable: onCapabilityUnavailable
+                                    )
+                                }
                             }
-                        }()
-                        NaraRow(
-                            title: title,
-                            subtitle: detail,
-                            trailingText: statusLabel,
-                            state: agent.status == .failed ? .failed : (!isUnconfirmed && agent.status == .completed ? .done : .normal)
-                        ) {
-                            BotCharacterView(
-                                seed: agent.id,
-                                state: botState,
-                                size: 28,
-                                groundColor: palette.s1
+                        )
+                    ) {
+                        Text(activeLabel).tag(SessionAgentsScope.active)
+                        Text(pastLabel).tag(SessionAgentsScope.past)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("overview-agents-filter")
+
+                    Button("새로고침") {
+                        Task {
+                            await agentsModel.loadInitial(
+                                sessionId: sessionId,
+                                hostId: hostId,
+                                authContextKey: authContextKey,
+                                scope: agentsModel.selectedScope,
+                                isAvailableNow: isAvailableNow,
+                                isOffline: isOffline,
+                                workspace: workspace,
+                                onUnauthorized: onUnauthorized,
+                                onCapabilityUnavailable: onCapabilityUnavailable
                             )
                         }
-                        .accessibilityIdentifier("overview-agent-\(agent.id)")
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                    .disabled(!canRefresh)
+                    .accessibilityIdentifier("overview-agents-refresh")
+                }
+
+                if let summaryLine = matchingPage?.summaryCountsLineKo {
+                    Text(verbatim: summaryLine)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("overview-agents-summary-counts")
+                }
+
+                if let matchingPage, matchingPage.isCountUnobservable {
+                    NaraNote(
+                        message: "확인할 수 없음",
+                        reason: matchingPage.unobservableBannerReasonKo,
+                        tone: .neutral
+                    )
+                    .accessibilityIdentifier("overview-agents-unobservable-note")
+                }
+
+                if let staleNotice = agentsModel.staleReloadNotice, !staleNotice.isEmpty {
+                    NaraNote(
+                        message: staleNotice,
+                        tone: .neutral
+                    )
+                    .accessibilityIdentifier("overview-agents-stale-notice")
+                }
+
+                if let errorMessage = agentsModel.errorMessage {
+                    let allowRetry = !agentsModel.isCapabilityUnavailable
+                        && !agentsModel.isUnauthorized
+                        && isAvailableNow()
+                        && !isOffline
+                    NaraNote(
+                        message: "에이전트 목록을 불러오지 못했어요",
+                        reason: errorMessage,
+                        tone: .failed,
+                        actionTitle: allowRetry ? NaraCopy.retryAction : nil,
+                        actionIdentifier: allowRetry ? "overview-agents-retry" : nil,
+                        onAction: allowRetry ? {
+                            Task {
+                                await agentsModel.loadInitial(
+                                    sessionId: sessionId,
+                                    hostId: hostId,
+                                    authContextKey: authContextKey,
+                                    scope: agentsModel.selectedScope,
+                                    isAvailableNow: isAvailableNow,
+                                    isOffline: isOffline,
+                                    workspace: workspace,
+                                    onUnauthorized: onUnauthorized,
+                                    onCapabilityUnavailable: onCapabilityUnavailable
+                                )
+                            }
+                        } : nil
+                    )
+                    .accessibilityIdentifier("overview-agents-error")
+                }
+
+                if agentsModel.isLoading && items.isEmpty {
+                    ProgressView("에이전트 상태를 확인하는 중…")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("overview-agents-loading")
+                } else if agentsModel.isUnqueriedForCurrentScope {
+                    let reason = isOffline
+                        ? "연결이 끊겨 에이전트 상태를 확인하지 못했어요. 다시 연결되면 새로고침해 주세요."
+                        : "아직 에이전트 상태를 확인하지 못했어요. 새로고침해서 다시 확인해 주세요."
+                    NaraNote(
+                        message: "확인할 수 없음",
+                        reason: reason,
+                        tone: .neutral,
+                        actionTitle: canRefresh ? "새로고침" : nil,
+                        actionIdentifier: canRefresh ? "overview-agents-unqueried-refresh" : nil,
+                        onAction: canRefresh ? {
+                            Task {
+                                await agentsModel.loadInitial(
+                                    sessionId: sessionId,
+                                    hostId: hostId,
+                                    authContextKey: authContextKey,
+                                    scope: agentsModel.selectedScope,
+                                    isAvailableNow: isAvailableNow,
+                                    isOffline: isOffline,
+                                    workspace: workspace,
+                                    onUnauthorized: onUnauthorized,
+                                    onCapabilityUnavailable: onCapabilityUnavailable
+                                )
+                            }
+                        } : nil
+                    )
+                    .accessibilityIdentifier("overview-agents-unqueried-note")
+                } else if items.isEmpty && agentsModel.errorMessage == nil {
+                    if matchingPage?.isCountUnobservable == true {
+                        NaraNote(
+                            message: "확인할 수 없음",
+                            reason: "표시할 에이전트를 확인할 수 없어요.",
+                            tone: .neutral
+                        )
+                        .accessibilityIdentifier("overview-agents-unobservable-empty")
+                    } else {
+                        EmptyStateCard(
+                            title: agentsModel.selectedScope == .active
+                                ? "작업 중인 에이전트가 없어요"
+                                : "이전 실행 기록이 없어요",
+                            detail: "이 대화에서 에이전트가 실행되면 여기에 모여요."
+                        )
+                        .accessibilityIdentifier("overview-agents-empty")
+                    }
+                } else {
+                    ForEach(items) { item in
+                        serverAgentRow(
+                            item,
+                            parentTitle: item.parentKey.flatMap { titleByKey[$0] },
+                            palette: palette
+                        )
+                    }
+                    if let nextCursor = agentsModel.currentNextCursor, !nextCursor.isEmpty {
+                        if !items.isEmpty {
+                            Text(verbatim: "\(items.count)+건 표시 중 · 다음 페이지가 더 있어요")
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(palette.fg3)
+                                .accessibilityIdentifier("overview-agents-pagination-count")
+                        }
+                        Button(agentsModel.isLoadingMore ? "불러오는 중…" : "더 보기") {
+                            Task {
+                                await agentsModel.loadMore(
+                                    sessionId: sessionId,
+                                    hostId: hostId,
+                                    authContextKey: authContextKey,
+                                    isAvailableNow: isAvailableNow,
+                                    isOffline: isOffline,
+                                    workspace: workspace,
+                                    onUnauthorized: onUnauthorized,
+                                    onCapabilityUnavailable: onCapabilityUnavailable
+                                )
+                            }
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(agentsModel.isLoadingMore || isOffline || !isAvailableNow())
+                        .accessibilityIdentifier("overview-agents-load-more")
                     }
                 }
             }
             .padding(.top, AgentFlowSpace.u2)
         }
+        .task(id: "\(sessionId)|\(hostId ?? "offline")|\(authContextKey ?? "none")") {
+            if agentsModel.matchingPage == nil && !agentsModel.isLoading {
+                await agentsModel.loadInitial(
+                    sessionId: sessionId,
+                    hostId: hostId,
+                    authContextKey: authContextKey,
+                    scope: agentsModel.selectedScope,
+                    isAvailableNow: isAvailableNow,
+                    isOffline: isOffline,
+                    workspace: workspace,
+                    onUnauthorized: onUnauthorized,
+                    onCapabilityUnavailable: onCapabilityUnavailable
+                )
+            }
+        }
         .accessibilityIdentifier("overview-agents-sheet")
+    }
+
+    @ViewBuilder
+    private func serverAgentRow(
+        _ item: SessionAgentItem,
+        parentTitle: String?,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let parentLabel = item.parentLabelKo(parentTitle: parentTitle)
+        let timeRange = item.formattedTimeRange()
+        let conciseMeta: String? = {
+            var parts: [String] = [item.kindLabelKo]
+            if let role = item.role { parts.append(role) }
+            if let attempt = item.attempt { parts.append("\(attempt)차 시도") }
+            if let model = item.model {
+                parts.append(model)
+            } else if let provider = item.provider {
+                parts.append(provider)
+            }
+            if let accountLabel = item.accountLabel, AccountNameRules.isSafeDisplayName(accountLabel) {
+                parts.append(accountLabel)
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
+        let detailLine: String? = {
+            let parts = [item.reasonLabelKo, item.detail].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
+        let rowState: NaraRowState = {
+            switch item.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "failed": return .failed
+            case "done": return .done
+            case "waiting", "blocked", "unconfirmed": return .waiting
+            default: return .normal
+            }
+        }()
+        let botState: BotCharacterState = {
+            switch item.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "running", "waiting": return .working
+            case "failed", "blocked": return .blocked
+            case "cancelled", "canceled": return .cancelled
+            default: return .idle
+            }
+        }()
+        let action: (() -> Void)? = {
+            guard let target = item.target, target.isNavigable, let onSelectTarget else {
+                return nil
+            }
+            return { onSelectTarget(target) }
+        }()
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            if let parentLabel {
+                Text(verbatim: parentLabel)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
+                    .padding(.horizontal, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("overview-agent-parent-\(item.key)")
+            }
+            NaraRow(
+                title: item.title,
+                subtitle: conciseMeta,
+                trailingText: item.statusLabelKo,
+                state: rowState,
+                action: action
+            ) {
+                BotCharacterView(
+                    seed: item.key,
+                    state: botState,
+                    size: AgentFlowComponentSize.iconLg + AgentFlowSpace.u2,
+                    groundColor: palette.s1
+                )
+            }
+            if timeRange != nil || detailLine != nil || item.isUnobservedChildren {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    if let timeRange {
+                        Text(verbatim: timeRange)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("overview-agent-time-\(item.key)")
+                    }
+                    if let detailLine {
+                        Text(verbatim: detailLine)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if item.isUnobservedChildren {
+                        Text("팀원 확인할 수 없음")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .accessibilityIdentifier("overview-agent-unobserved-\(item.key)")
+                    }
+                }
+                .padding(.leading, AgentFlowSpace.u9)
+                .padding(.trailing, AgentFlowSpace.u2)
+            }
+        }
+        .padding(.leading, parentLabel != nil ? AgentFlowSpace.u4 : 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("overview-agent-\(item.key)")
     }
 }
 

@@ -13,6 +13,9 @@ public enum PhaseBCapabilityContract {
     public static let sessionsCheckpoints = "sessions.checkpoints"
     public static let sessionsPmWorkTasks = "sessions.pm_work_tasks"
     public static let sessionsSchedules = "sessions.schedules"
+    public static let sessionsHandoff = "sessions.handoff"
+    public static let sessionsAgents = "sessions.agents"
+    public static let providersMultiAccountLogin = "providers.multi_account_login"
 }
 
 public enum ServerCapabilityAvailability: Sendable, Equatable, Hashable {
@@ -37,6 +40,9 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
     public let sessionsCheckpoints: ServerCapabilityAvailability
     public let sessionsPmWorkTasks: ServerCapabilityAvailability
     public let sessionsSchedules: ServerCapabilityAvailability
+    public let sessionsHandoff: ServerCapabilityAvailability
+    public let sessionsAgents: ServerCapabilityAvailability
+    public let providersMultiAccountLogin: ServerCapabilityAvailability
     public let liveSurface: LiveSurfaceCapabilities
 
     public init(
@@ -52,6 +58,9 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsCheckpoints: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsPmWorkTasks: ServerCapabilityAvailability = .unavailable(reason: nil),
         sessionsSchedules: ServerCapabilityAvailability = .unavailable(reason: nil),
+        sessionsHandoff: ServerCapabilityAvailability = .unavailable(reason: nil),
+        sessionsAgents: ServerCapabilityAvailability = .unavailable(reason: nil),
+        providersMultiAccountLogin: ServerCapabilityAvailability = .unavailable(reason: nil),
         liveSurface: LiveSurfaceCapabilities = LiveSurfaceCapabilities()
     ) {
         self.schema = schema
@@ -66,6 +75,9 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         self.sessionsCheckpoints = sessionsCheckpoints
         self.sessionsPmWorkTasks = sessionsPmWorkTasks
         self.sessionsSchedules = sessionsSchedules
+        self.sessionsHandoff = sessionsHandoff
+        self.sessionsAgents = sessionsAgents
+        self.providersMultiAccountLogin = providersMultiAccountLogin
         self.liveSurface = liveSurface
     }
 
@@ -83,7 +95,10 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         sessionsPromote: .available,
         sessionsCheckpoints: .available,
         sessionsPmWorkTasks: .available,
-        sessionsSchedules: .available
+        sessionsSchedules: .available,
+        sessionsHandoff: .available,
+        sessionsAgents: .available,
+        providersMultiAccountLogin: .available
     )
 
     public var supportsProjectsModes: Bool {
@@ -130,6 +145,18 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
         schema == PhaseBCapabilityContract.schemaVersion && sessionsSchedules.isAvailable
     }
 
+    public var supportsSessionHandoff: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && sessionsHandoff.isAvailable
+    }
+
+    public var supportsSessionAgents: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && sessionsAgents.isAvailable
+    }
+
+    public var supportsMultiAccountLogin: Bool {
+        schema == PhaseBCapabilityContract.schemaVersion && providersMultiAccountLogin.isAvailable
+    }
+
     public static func resolve(
         schema: Int?,
         items: [String: ServerCapabilityAvailability]
@@ -150,6 +177,9 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             sessionsCheckpoints: items[PhaseBCapabilityContract.sessionsCheckpoints] ?? .unavailable(reason: nil),
             sessionsPmWorkTasks: items[PhaseBCapabilityContract.sessionsPmWorkTasks] ?? .unavailable(reason: nil),
             sessionsSchedules: items[PhaseBCapabilityContract.sessionsSchedules] ?? .unavailable(reason: nil),
+            sessionsHandoff: items[PhaseBCapabilityContract.sessionsHandoff] ?? .unavailable(reason: nil),
+            sessionsAgents: items[PhaseBCapabilityContract.sessionsAgents] ?? .unavailable(reason: nil),
+            providersMultiAccountLogin: items[PhaseBCapabilityContract.providersMultiAccountLogin] ?? .unavailable(reason: nil),
             liveSurface: LiveSurfaceCapabilities.from(schema: schema, items: items)
         )
     }
