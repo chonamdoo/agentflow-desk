@@ -337,17 +337,6 @@ impl SessionAgents {
             rows,
         })
     }
-
-    fn updated_frame(&self) -> Value {
-        json!({
-            "type": "session_agents",
-            "action": "updated",
-            "projectId": self.project_id,
-            "sessionId": self.session_id,
-            "revision": self.revision,
-            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        })
-    }
 }
 
 pub struct AgentPage<'a> {
@@ -893,7 +882,16 @@ impl WorkSupervisor {
             let notices = &self.work_tasks.agent_notices;
             match loaded {
                 Ok(agents) if notices.is_new(&agents) => {
-                    self.realtime.publish_frame(agents.updated_frame());
+                    let at =
+                        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                    self.realtime.publish_frame(json!({
+                        "type": "session_agents",
+                        "action": "updated",
+                        "projectId": agents.project_id,
+                        "sessionId": agents.session_id,
+                        "revision": agents.revision,
+                        "at": at,
+                    }));
                 }
                 Ok(_) => {}
                 Err(DbError::NotFound { .. }) => notices.forget(&session_id),
