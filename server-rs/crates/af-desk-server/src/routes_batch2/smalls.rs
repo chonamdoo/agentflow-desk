@@ -1283,6 +1283,14 @@ fn handle_claude_sdk_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 }
 
 fn handle_claude_sdk_install(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return b2_err(
+            ctx,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Setup actions require host owner access.",
+        );
+    }
     if !ctx.body.is_empty() {
         let body = match parse_json_body(ctx.body, ctx) {
             Ok(v) => v,

@@ -1206,6 +1206,8 @@ struct RequestDedupKey {
     owner_session: String,
     account_id: String,
     auth_generation: u64,
+    provider_id: String,
+    profile_dir: Option<PathBuf>,
     request_id: String,
 }
 
@@ -1583,6 +1585,33 @@ impl ProviderLoginSessionManager {
         Ok(())
     }
 
+    pub async fn cancel_stale_for_relay(
+        &self,
+        attempt_id: &str,
+        owner_session: &str,
+        reason: &str,
+        message: &str,
+    ) {
+        let reap_target = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.attempts.get(attempt_id) {
+                Some(rec) if rec.owner_session == owner_session && !rec.state.is_terminal() => {
+                    inner.mark_terminal(
+                        attempt_id,
+                        ProviderLoginAttemptState::Cancelled,
+                        Some(reason.to_owned()),
+                        Some(message.to_owned()),
+                        Some(true),
+                    )
+                }
+                _ => None,
+            }
+        };
+        if let Some(handle) = reap_target {
+            self.wait_single_reap(handle).await;
+        }
+    }
+
     pub async fn start(
         &self,
         ctx: ProviderLoginStartContext,
@@ -1627,6 +1656,8 @@ impl ProviderLoginSessionManager {
                     owner_session: ctx.owner_session.clone(),
                     account_id: ctx.account_id.clone(),
                     auth_generation: ctx.auth_generation,
+                    provider_id: ctx.spec.provider_id.clone(),
+                    profile_dir: ctx.profile_dir.clone(),
                     request_id: request_id.clone(),
                 };
                 if let Some(existing_id) = inner.by_request_id.get(&dedup_key).cloned()
@@ -1645,15 +1676,26 @@ impl ProviderLoginSessionManager {
                         && let Some(active) = inner.attempts.get(&active_id)
                         && !active.state.is_terminal()
                     {
-                        if active.auth_generation != ctx.auth_generation {
+                        if active.auth_generation != ctx.auth_generation
+                            || active.provider_id != ctx.spec.provider_id
+                            || active.profile_dir != ctx.profile_dir
+                        {
+                            let (reason, msg) = if active.auth_generation != ctx.auth_generation {
+                                (
+                                    "auth_generation_changed",
+                                    "Previous login attempt was superseded by a new auth generation.",
+                                )
+                            } else {
+                                (
+                                    "profile_dir_changed",
+                                    "Previous login attempt was superseded by an account binding change.",
+                                )
+                            };
                             stale_to_reap = inner.mark_terminal(
                                 &active_id,
                                 ProviderLoginAttemptState::Cancelled,
-                                Some("auth_generation_changed".to_owned()),
-                                Some(
-                                    "Previous login attempt was superseded by a new auth generation."
-                                        .to_owned(),
-                                ),
+                                Some(reason.to_owned()),
+                                Some(msg.to_owned()),
                                 Some(true),
                             );
                         } else if active.owner_session != ctx.owner_session {
@@ -4145,5 +4187,54 @@ mod tests {
             .await
             .expect_err("changed provider_id must be stale");
         assert_eq!(err_provider, ProviderLoginError::StaleAttempt);
+
+        let mut ctx3 = make_ctx("acc-bind-3", "desktop_owner:local-human", 1, true);
+        ctx3.profile_dir = Some(original_dir.clone());
+        let started3 = mgr
+            .start(ctx3, "req-bind-3".to_owned(), None)
+            .await
+            .expect("start third");
+
+        let mut ctx3_changed = make_ctx("acc-bind-3", "desktop_owner:local-human", 1, true);
+        ctx3_changed.profile_dir = Some(changed_dir.clone());
+        let superseded = mgr
+            .start(ctx3_changed, "req-bind-3".to_owned(), None)
+            .await
+            .expect("changed binding starts fresh attempt instead of reusing stale");
+        assert_ne!(superseded.attempt_id, started3.attempt_id);
+        assert_eq!(superseded.deduplicated, Some(false));
+
+        let old3 = mgr
+            .status(
+                "acc-bind-3",
+                &started3.attempt_id,
+                "desktop_owner:local-human",
+                1,
+            )
+            .await
+            .expect("old superseded attempt");
+        assert_eq!(old3.state, ProviderLoginAttemptState::Cancelled);
+        assert_eq!(old3.reason_code.as_deref(), Some("profile_dir_changed"));
+
+        mgr.cancel_stale_for_relay(
+            &superseded.attempt_id,
+            "desktop_owner:local-human",
+            "profile_dir_changed",
+            "Cancelled on relay binding drift.",
+        )
+        .await;
+        let relayed_cancelled = mgr
+            .status(
+                "acc-bind-3",
+                &superseded.attempt_id,
+                "desktop_owner:local-human",
+                1,
+            )
+            .await
+            .expect("relay cancelled attempt");
+        assert_eq!(
+            relayed_cancelled.state,
+            ProviderLoginAttemptState::Cancelled
+        );
     }
 }

@@ -1776,7 +1776,12 @@ impl SetupProbe for GrokAdapter {
             check.fix = Some(login);
         } else if let Some(status) = parse_grok_whoami_json(&run.stdout) {
             check.account = status.email.clone();
-            if status.api_key_auth {
+            if !status.authenticated {
+                check.state = "missing".to_string();
+                check.logged_in = Some(false);
+                check.message = "Grok Build 로그인이 필요합니다".to_string();
+                check.fix = Some(login);
+            } else if status.api_key_auth {
                 check.state = "warning".to_string();
                 check.logged_in = Some(false);
                 check.auth_method = Some("api_key".to_string());
@@ -1784,11 +1789,6 @@ impl SetupProbe for GrokAdapter {
                     "{} 구독 로그인 대신 API 키 또는 다른 인증 경로가 감지되었습니다",
                     desc.setup.label
                 );
-                check.fix = Some(login);
-            } else if !status.authenticated {
-                check.state = "missing".to_string();
-                check.logged_in = Some(false);
-                check.message = "Grok Build 로그인이 필요합니다".to_string();
                 check.fix = Some(login);
             } else {
                 check.state = "ok".to_string();
@@ -2300,7 +2300,7 @@ mod tests {
         assert_eq!(warn_check.state, "warning");
         assert_eq!(warn_check.version, None);
         let detail = warn_check.detail.expect("detail");
-        assert!(detail.contains("`grok whoami` 종료 코드: 2"));
+        assert!(detail.contains("`grok whoami --format json` 종료 코드: 2"));
         assert!(!detail.contains("sk-secret1234567890"));
         let stderr_line = detail.lines().nth(1).expect("stderr line");
         assert!(stderr_line.len() <= 320);

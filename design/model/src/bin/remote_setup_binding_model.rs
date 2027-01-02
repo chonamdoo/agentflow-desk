@@ -8,11 +8,12 @@ enum Guard {
     FetchErrorDistinction,
     IsolatedProfileAuth,
     DisabledProvider,
-    CallbackTuple,
+    CallbackHostGen,
+    CallbackProfileDir,
     CallbackReplay,
     HostMode,
-    NoCliInstall,
     SetupWriteScope,
+    SettingsSetupScope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,10 +37,10 @@ enum Event {
     DeliverSetupCompleted,
     DeliverSetupError,
     CompleteSetup,
+    PatchSettingsSetup,
     StartLogin,
     EditProfileDir,
     SendCallback,
-    AttemptCliInstall,
 }
 
 const EVENTS: [Event; 23] = [
@@ -62,10 +63,10 @@ const EVENTS: [Event; 23] = [
     DeliverSetupCompleted,
     DeliverSetupError,
     CompleteSetup,
+    PatchSettingsSetup,
     StartLogin,
     EditProfileDir,
     SendCallback,
-    AttemptCliInstall,
 ];
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -134,7 +135,7 @@ struct State {
     ui_state: Class7,
     auto_entered_setup: bool,
     setup_writes: u8,
-    cli_install_invoked: bool,
+    settings_setup_writes: u8,
 }
 
 fn classify_ui(s: &State, omit: Guard) -> Class7 {
@@ -278,12 +279,24 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
             s.committed_setup_gen = s.host_gen;
             s.setup_writes = s.setup_writes.saturating_add(1).min(2);
         }
+        PatchSettingsSetup
+            if s.host != HostId::None
+                && s.online
+                && s.setup_completed != SetupFlag::Completed
+                && (s.host_mode == HostModeKind::Normal || omit == Guard::HostMode)
+                && (s.scope == Scope::Owner || omit == Guard::SettingsSetupScope) =>
+        {
+            s.setup_fetch_err = false;
+            s.setup_completed = SetupFlag::Completed;
+            s.committed_setup_gen = s.host_gen;
+            s.settings_setup_writes = s.settings_setup_writes.saturating_add(1).min(2);
+        }
         StartLogin
             if s.host != HostId::None
                 && s.online
                 && s.cli_installed
                 && !s.provider_disabled
-                && s.login_gen == 0
+                && s.login_gen != s.host_gen
                 && !s.profile_authed
                 && (s.host_mode == HostModeKind::Normal || omit == Guard::HostMode) =>
         {
@@ -293,26 +306,19 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
         }
         EditProfileDir if s.login_gen != 0 && s.profile_dir_gen == 0 => {
             s.profile_dir_gen = 1;
+            if s.isolated_profile {
+                s.profile_authed = false;
+            }
         }
         SendCallback
             if s.login_gen != 0
                 && (s.host_mode == HostModeKind::Normal || omit == Guard::HostMode)
-                && ((s.online
-                    && s.login_gen == s.host_gen
-                    && s.login_dir_gen == s.profile_dir_gen)
-                    || omit == Guard::CallbackTuple)
+                && ((s.online && s.login_gen == s.host_gen) || omit == Guard::CallbackHostGen)
+                && (s.login_dir_gen == s.profile_dir_gen || omit == Guard::CallbackProfileDir)
                 && (s.relay_count == 0 || omit == Guard::CallbackReplay) =>
         {
             s.relay_count = s.relay_count.saturating_add(1).min(2);
             s.profile_authed = true;
-        }
-        AttemptCliInstall
-            if s.host != HostId::None
-                && s.online
-                && !s.cli_installed
-                && omit == Guard::NoCliInstall =>
-        {
-            s.cli_install_invoked = true;
         }
         _ => {}
     }
@@ -321,9 +327,7 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
 }
 
 fn violation(old: State, new: State) -> Option<&'static str> {
-    if new.cli_install_invoked {
-        Some("cli_install_invoked")
-    } else if new.committed_setup_gen != 0 && new.committed_setup_gen != new.host_gen {
+    if new.committed_setup_gen != 0 && new.committed_setup_gen != new.host_gen {
         Some("stale_setup_committed")
     } else if new.setup_fetch_err
         && (new.ui_state == Class7::SetupIncomplete || new.auto_entered_setup)
@@ -331,20 +335,21 @@ fn violation(old: State, new: State) -> Option<&'static str> {
         Some("fetch_error_treated_as_incomplete")
     } else if old.host_mode != HostModeKind::Normal
         && (new.setup_writes > old.setup_writes
+            || new.settings_setup_writes > old.settings_setup_writes
             || new.login_gen != old.login_gen
             || new.relay_count > old.relay_count)
     {
         Some("non_normal_host_mode_mutation")
     } else if old.scope == Scope::Mobile && new.setup_writes > old.setup_writes {
         Some("mobile_setup_write_bypass")
+    } else if old.scope == Scope::Mobile && new.settings_setup_writes > old.settings_setup_writes {
+        Some("mobile_settings_setup_bypass")
     } else if new.relay_count > 1 {
         Some("duplicate_callback_relay")
-    } else if new.relay_count > old.relay_count
-        && (!old.online
-            || old.login_gen != old.host_gen
-            || old.login_dir_gen != old.profile_dir_gen)
-    {
+    } else if new.relay_count > old.relay_count && (!old.online || old.login_gen != old.host_gen) {
         Some("stale_or_cross_host_callback_accepted")
+    } else if new.relay_count > old.relay_count && old.login_dir_gen != old.profile_dir_gen {
+        Some("profile_dir_drift_callback_accepted")
     } else if new.ui_state == Class7::Ready && new.provider_disabled {
         Some("disabled_provider_ready")
     } else if new.ui_state == Class7::Ready && new.isolated_profile && !new.profile_authed {
@@ -407,13 +412,17 @@ fn verify() -> bool {
         ),
         (Guard::DisabledProvider, "disabled_provider_ready"),
         (
-            Guard::CallbackTuple,
+            Guard::CallbackHostGen,
             "stale_or_cross_host_callback_accepted",
+        ),
+        (
+            Guard::CallbackProfileDir,
+            "profile_dir_drift_callback_accepted",
         ),
         (Guard::CallbackReplay, "duplicate_callback_relay"),
         (Guard::HostMode, "non_normal_host_mode_mutation"),
-        (Guard::NoCliInstall, "cli_install_invoked"),
         (Guard::SetupWriteScope, "mobile_setup_write_bypass"),
+        (Guard::SettingsSetupScope, "mobile_settings_setup_bypass"),
     ] {
         ok &= check(guard, Some(expected));
     }
@@ -438,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn happy_path_reaches_ready_through_isolated_profile_login() {
+    fn happy_path_reaches_ready_through_isolated_profile_login_and_host_b_relogin() {
         let mut s = State::default();
         for event in [
             RegisterHostA,
@@ -463,6 +472,16 @@ mod tests {
 
         let replayed = transition(s, SendCallback, Guard::All);
         assert_eq!(replayed.relay_count, 1);
+
+        let dir_changed = transition(s, EditProfileDir, Guard::All);
+        assert_eq!(dir_changed.ui_state, Class7::ProfileUnauthed);
+
+        let mut host_b = transition(s, SwitchHostB, Guard::All);
+        for event in [CompleteSetup, StartLogin, SendCallback] {
+            host_b = transition(host_b, event, Guard::All);
+        }
+        assert_eq!(host_b.host, HostId::B);
+        assert_eq!(host_b.ui_state, Class7::Ready);
     }
 
     #[test]
@@ -503,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_error_and_mobile_scope_never_bypass_setup_guards() {
+    fn fetch_error_and_mobile_scope_never_bypass_setup_or_settings_guards() {
         let mut s = State::default();
         for event in [RegisterHostA, StartSetupRead, DeliverSetupError] {
             s = transition(s, event, Guard::All);
@@ -516,11 +535,12 @@ mod tests {
             RegisterHostA,
             UseMobileScope,
             CompleteSetup,
-            AttemptCliInstall,
+            PatchSettingsSetup,
         ] {
             mobile = transition(mobile, event, Guard::All);
         }
         assert_ne!(mobile.setup_completed, SetupFlag::Completed);
-        assert!(!mobile.cli_install_invoked);
+        assert_eq!(mobile.setup_writes, 0);
+        assert_eq!(mobile.settings_setup_writes, 0);
     }
 }

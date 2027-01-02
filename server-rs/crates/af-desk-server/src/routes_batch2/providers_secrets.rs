@@ -6293,7 +6293,11 @@ fn build_post_login_verify_hook(
                     message: Some("Account is archived.".to_owned()),
                 };
             }
-            if latest_acc.get("providerKind").and_then(Value::as_str) != Some(provider.id()) {
+            let live_provider = latest_acc
+                .get("providerKind")
+                .and_then(Value::as_str)
+                .and_then(|raw| SupportedProvider::from_id(raw).ok());
+            if live_provider != Some(provider) {
                 return crate::provider_login_sessions::ProviderLoginVerificationResult {
                     verified: false,
                     verification_state:
@@ -6566,19 +6570,26 @@ async fn handle_provider_login_session(
             ctx.skip_csp,
         ),
         ProviderLoginCommandRequest::Status { attempt_id } => {
+            let canonical_provider = SupportedProvider::from_id(&kind)
+                .ok()
+                .map(SupportedProvider::id);
             let live_profile_dir = account_opt
                 .as_ref()
                 .map(|acc| normalized_profile_dir_for_binding(ctx.data_dir, acc));
-            let binding = match &live_profile_dir {
-                Some(Ok(dir)) => crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
-                    provider_id: &kind,
-                    profile_dir: dir.as_deref(),
-                },
-                Some(Err(_)) => crate::provider_login_sessions::LoginAttemptBindingCheck::Invalid,
-                None => crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
-                    provider_id: &kind,
-                    profile_dir: None,
-                },
+            let binding = match (canonical_provider, &live_profile_dir) {
+                (Some(provider_id), Some(Ok(dir))) => {
+                    crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
+                        provider_id,
+                        profile_dir: dir.as_deref(),
+                    }
+                }
+                (Some(provider_id), None) => {
+                    crate::provider_login_sessions::LoginAttemptBindingCheck::Valid {
+                        provider_id,
+                        profile_dir: None,
+                    }
+                }
+                _ => crate::provider_login_sessions::LoginAttemptBindingCheck::Invalid,
             };
             match ctx
                 .state

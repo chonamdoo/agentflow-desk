@@ -1071,7 +1071,6 @@ pub(crate) async fn run_cli_command(
     cmd.env_remove(crate::config::TOKEN_ENV_VAR);
     for provider in SupportedProvider::ALL {
         let account_env = provider.descriptor().account_env;
-        cmd.env_remove(account_env.profile_dir.env_var_name());
         for key in account_env.subscription_removals(false) {
             cmd.env_remove(key);
         }
@@ -2173,24 +2172,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_cli_command_strips_provider_profile_and_api_key_envs_without_isolated_mode() {
+    async fn run_cli_command_strips_provider_api_key_envs_and_keeps_host_home_env() {
         if std::env::var_os("AFDESK_SETUP_HOST_HYGIENE_CHILD").is_none() {
             let exe = std::env::current_exe().expect("current_exe");
             let mut child = std::process::Command::new(exe);
             child
                 .args([
                     "--exact",
-                    "setup_status::tests::run_cli_command_strips_provider_profile_and_api_key_envs_without_isolated_mode",
+                    "setup_status::tests::run_cli_command_strips_provider_api_key_envs_and_keeps_host_home_env",
                     "--nocapture",
                 ])
                 .env("AFDESK_SETUP_HOST_HYGIENE_CHILD", "1")
                 .env_remove(crate::providers::drivers::AFDESK_ISOLATED_BIN_DIR_ENV_VAR);
             for provider in SupportedProvider::ALL {
                 let account_env = provider.descriptor().account_env;
-                child.env(
-                    account_env.profile_dir.env_var_name(),
-                    "/tmp/leaked-profile",
-                );
+                child.env(account_env.profile_dir.env_var_name(), "/tmp/host-profile");
                 for key in account_env.subscription_removals(false) {
                     child.env(key, "leaked-key");
                 }
@@ -2228,8 +2224,8 @@ mod tests {
             let account_env = provider.descriptor().account_env;
             let profile_key = account_env.profile_dir.env_var_name();
             assert!(
-                !keys.contains(&profile_key),
-                "run_cli_command leaked {profile_key}: {keys:?}"
+                keys.contains(&profile_key),
+                "run_cli_command must preserve inherited host {profile_key}: {keys:?}"
             );
             for api_key in account_env.subscription_removals(false) {
                 assert!(
