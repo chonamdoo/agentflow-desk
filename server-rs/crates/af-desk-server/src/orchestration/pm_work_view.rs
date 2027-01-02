@@ -92,6 +92,7 @@ pub struct WorkTeams {
 }
 
 pub struct WorkSnapshot {
+    pub parent_archived: bool,
     pub session_id: String,
     pub project_id: String,
     pub tasks: Vec<PmWorkTask>,
@@ -260,6 +261,7 @@ impl WorkSnapshot {
         estop_epoch: i64,
     ) -> Self {
         Self {
+            parent_archived: false,
             session_id: String::new(),
             project_id: String::new(),
             tasks,
@@ -294,6 +296,7 @@ impl WorkSnapshot {
             notes.insert(session_id.clone(), known.clone());
         }
         Self {
+            parent_archived: self.parent_archived,
             session_id: self.session_id.clone(),
             project_id: self.project_id.clone(),
             tasks: vec![task],
@@ -476,7 +479,8 @@ impl WorkSnapshot {
     }
 
     fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
-        !self.provider_refusals.contains_key(&task.slice.slice_id)
+        !self.parent_archived
+            && !self.provider_refusals.contains_key(&task.slice.slice_id)
             && !self.is_mcp_unsupported(task)
             && !self.lacks_session_mcp(task)
             && !self.run(task).is_some_and(|run| run.status.is_blocked())

@@ -27,6 +27,14 @@ impl DeskDb {
         )
     }
 
+    pub fn pm_work_task_ids(
+        &self,
+        parent: &str,
+        task_id: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).pm_work_task_ids(parent, task_id)
+    }
+
     pub fn list_pm_work_tasks(&self, parent_session_id: &str) -> Result<Vec<PmWorkTask>, DbError> {
         SessionsDb(&self.handle).list_pm_work_tasks(parent_session_id)
     }
@@ -255,6 +263,10 @@ impl DeskDb {
 
     pub fn list_open_pm_conversations(&self, project_id: &str) -> Result<Vec<String>, DbError> {
         SessionsDb(&self.handle).list_open_pm_conversations(project_id)
+    }
+
+    pub fn check_pm_work_task_delivery(&self, task_id: &str) -> Result<(), DbError> {
+        SessionsDb(&self.handle).check_pm_work_task_delivery(task_id)
     }
 
     pub fn check_pm_work_task_resumable(&self, task_id: &str) -> Result<(), DbError> {

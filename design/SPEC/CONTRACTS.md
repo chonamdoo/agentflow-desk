@@ -5450,6 +5450,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   4. 리더는 팀원이 멈춘 것을 모르고 계속 기다린다. 서버가 `turn/steer`로 리더에게 한 번 알린다. 그 말이 기다림을 바로 푸는지는 `[미확인]`이다.
 - **`stop`의 범위.** 작업 세션 하나를 보관하면 그 작업만 멈춘다. 부모 대화 보관, PM 새로 시작, 프로젝트 제거는 부모 대화의 도는 턴도 멈춘다. 작업이 0개여도 도는 턴이 있으면 대상이다(`#4989`). 멈추지 못한 대화가 있으면 같은 `409 work_tasks_not_stopped`에 `openConversations`(대화 수)를 더한다. `openCount`의 뜻은 바뀌지 않는다.
 - 보관된 작업 세션의 작업은 `resume`이 `409 work_session_archived`다. 보관을 풀면 이어 간다. 제거된 프로젝트의 작업은 시작하지 않고 `resume`은 `409 project_archived`다. 이 거절들은 `af resume`을 부르기 전에 한다.
+- 보관된 부모 대화의 작업은 `canResume`이 `false`이며 `resume`은 `409 work_task_not_resumable`이다. 재개 중 부모 보관이 먼저 확정되면 호출한 `af resume`을 `af pause`로 되돌린다.
 - 부모 대화를 보관해도 작업의 요청은 `확인`(INBOX)에 그대로 열려 있고 답할 수 있다. 요청의 행은 작업 세션의 것이라 부모 대화의 보관과 관계없다.
 - 부모 대화가 보관된 동안 작업의 상태가 바뀌어도 PM의 턴을 시작하지 않는다. 바뀐 상태는 그 대화의 작업 목록(§54.8)에 남고, 사람을 기다리는 일과 새로 생긴 실패(§20.3 `run_failed`)는 `확인`(INBOX)에 남는다. 완료됐고 PR이 열려 있는 것은 작업 목록에만 남는다. 보관을 풀면 지난 알림을 다시 보내지 않는다. PM은 다음 턴의 문맥에서 지금 상태를 받는다.
 - 휴대폰이 허용 프로젝트가 아닌 곳에 `pause`, `resume`, `"workTasks":"stop"`을 보내면 없는 대화나 프로젝트와 같은 답(`404 session_not_found`, `404 project_not_found`)이다. `POST /api/af/project-remove`만 `403 project_forbidden`이다. 보드를 읽기 전에 거절하고 아무것도 멈추지 않는다. `workTasks`가 없는 보관과 제거에는 이 절이 검사를 더하지 않는다.

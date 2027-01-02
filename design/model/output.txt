@@ -446,6 +446,7 @@ budget stop LateMark: 4 counterexamples
 budget stop SplitClose: 1 counterexamples
 budget stop: 0 counterexamples, 5/5 mutations
 budget stop / resume: 12 schedules
+work pause / resume: 108 schedules, 0 counterexamples, 3/3 mutations
 
 == #4989: 멈춤 기록, 다시 켜기, 다시 확인하기 모델 ==
 멈춤 확인 모델  상태 181  전이 404  반례 0  순환 0

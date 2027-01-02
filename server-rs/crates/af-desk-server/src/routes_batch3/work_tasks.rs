@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::session_cli_processes::{
@@ -13,10 +15,10 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
-use super::Batch3Context;
 use super::sessions_inbox_orch::interrupt_work_session;
+use super::{Batch3Context, Batch3State};
 use crate::batch1_context::db_error_response;
-use crate::event_hub::sync_db_events_and_notify;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::non_empty_body_str;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{SCOPE_MOBILE_STANDARD, is_owner_approval_actor, run_db};
@@ -31,8 +33,6 @@ mod attempts;
 mod skill_evidence;
 
 type Reply = Response<Full<Bytes>>;
-
-const RESUME_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) fn may_answer(actor: &str) -> bool {
     is_owner_approval_actor(actor) || actor == SCOPE_MOBILE_STANDARD
@@ -95,16 +95,6 @@ fn not_resumable(ctx: &Batch3Context<'_>) -> Reply {
     )
 }
 
-async fn lock_for_resume(
-    ctx: &Batch3Context<'_>,
-    task_id: &str,
-) -> Result<OwnedMutexGuard<()>, Box<Reply>> {
-    let task_lock = ctx.state.work_tasks().pause_lock(task_id);
-    tokio::time::timeout(RESUME_LOCK_WAIT, task_lock.lock_owned())
-        .await
-        .map_err(|_| Box::new(not_resumable(ctx)))
-}
-
 pub(crate) async fn handle_work_tasks(
     method: &Method,
     session_id: &str,
@@ -125,14 +115,28 @@ pub(crate) async fn handle_work_tasks(
         Ok(false) => return Some(no_session(ctx, session_id)),
         Err(reply) => return Some(*reply),
     }
-    let resume_guard = match task_action {
-        Some((task_id, Some(false))) if may_answer(ctx.actor) => {
-            match lock_for_resume(ctx, task_id).await {
-                Ok(guard) => Some(guard),
-                Err(reply) => return Some(*reply),
+    let guard = if let Some((task_id, Some(_))) = task_action {
+        let parent = session_id.to_owned();
+        let id = task_id.to_owned();
+        match run_db(ctx.db, move |db| db.pm_work_task_ids(&parent, Some(&id))).await {
+            Ok(ids) if ids.is_empty() => {
+                return Some(not_found(ctx, "work_task_not_found", "Work task not found"));
             }
+            Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            Ok(_) => {}
         }
-        _ => None,
+        if !may_answer(ctx.actor) {
+            return Some(owner_required(ctx));
+        }
+        Some(
+            ctx.state
+                .work_tasks()
+                .pause_lock(task_id)
+                .lock_owned()
+                .await,
+        )
+    } else {
+        None
     };
     let max_age = if *method == Method::GET {
         READ_BOARD_MAX_AGE
@@ -165,12 +169,9 @@ pub(crate) async fn handle_work_tasks(
     else {
         return Some(not_found(ctx, "work_task_not_found", "Work task not found"));
     };
-    let Some(pause) = action else {
+    let (Some(pause), Some(guard)) = (action, guard) else {
         return Some(task_detail(ctx, &snapshot, task).await);
     };
-    if !may_answer(ctx.actor) {
-        return Some(owner_required(ctx));
-    }
     if !snapshot.is_unfinished(task) {
         let (code, message) = if snapshot.is_done(task) {
             ("task_already_done", "The work task is already complete")
@@ -206,15 +207,22 @@ pub(crate) async fn handle_work_tasks(
             return Some(not_resumable(ctx));
         }
     }
-    let changed = match resume_guard {
-        Some(_guard) => change_locked_pause(ctx, task, pause).await,
-        None => change_pause(ctx, task, pause).await,
-    };
-    if let Err(err) = changed {
+    let change = PauseContext::from(ctx);
+    let id = task_id.to_owned();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    ctx.state.work_tasks().track(async move {
+        let changed = change_locked_pause(&change, &id, pause).await;
+        sync_db_events_and_notify(&change.db, &change.realtime).await;
+        change.state.work_tasks().nudge();
+        drop(guard);
+        let _ = reply.send(changed);
+    });
+    if let Err(err) = result
+        .await
+        .unwrap_or_else(|err| Err(DbError::Io(std::io::Error::other(err))))
+    {
         return Some(db_error_response(err, &ctx.as_batch1()));
     }
-    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-    ctx.state.work_tasks().nudge();
     Some(match load_snapshot(ctx, session_id, max_age).await {
         Ok(Some(changed)) => json_response_opts(
             StatusCode::OK,
@@ -295,35 +303,46 @@ fn may_rollback_pause_to_live(
     let Some(task) = db.get_pm_work_task(task_id)? else {
         return Ok(false);
     };
-    Ok(!task.is_accepted()
+    let parent = db.get_session(&task.parent_session_id)?;
+    Ok(parent.archived_at.is_none()
+        && parent.status != "archived"
+        && !task.is_accepted()
         && task.slice.state != SliceState::Withdrawn
         && !task.is_paused_by_user())
 }
 
-pub(crate) async fn change_pause(
-    ctx: &Batch3Context<'_>,
-    task: &PmWorkTask,
-    pause: bool,
-) -> Result<(), DbError> {
-    let task_lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
-    let _task_guard = task_lock.lock().await;
-    change_locked_pause(ctx, task, pause).await
+struct PauseContext {
+    db: Arc<DeskDb>,
+    state: Arc<Batch3State>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+}
+
+impl From<&Batch3Context<'_>> for PauseContext {
+    fn from(ctx: &Batch3Context<'_>) -> Self {
+        Self {
+            db: Arc::clone(ctx.db),
+            state: Arc::clone(ctx.state),
+            realtime: Arc::clone(ctx.realtime),
+            data_dir: ctx.data_dir.to_owned(),
+        }
+    }
 }
 
 async fn change_locked_pause(
-    ctx: &Batch3Context<'_>,
-    task: &PmWorkTask,
+    ctx: &PauseContext,
+    task_id: &str,
     pause: bool,
 ) -> Result<(), DbError> {
-    let task_id = task.slice.slice_id.clone();
-    if ctx.state.work_tasks().is_run_done(&task_id) {
+    if ctx.state.work_tasks().is_run_done(task_id) {
         return Err(DbError::Conflict {
             code: "task_already_done",
             message: "The work task is already complete".to_string(),
         });
     }
+    let task_id = task_id.to_owned();
     let data_dir = ctx.data_dir.to_path_buf();
-    let current = run_db(ctx.db, move |db| {
+    let current = run_db(&ctx.db, move |db| {
         let current = db
             .get_pm_work_task(&task_id)?
             .ok_or_else(|| DbError::NotFound {
@@ -364,7 +383,8 @@ async fn change_locked_pause(
     .await?;
 
     let ran_af = !current.runs_in_session() && current.slice.state != SliceState::Approved;
-    if ran_af && let Err(err) = change_run_pause(ctx.db, ctx.data_dir, &current, pause, true).await
+    if ran_af
+        && let Err(err) = change_run_pause(&ctx.db, &ctx.data_dir, &current, pause, true).await
     {
         ctx.state
             .work_tasks()
@@ -374,7 +394,7 @@ async fn change_locked_pause(
     }
 
     let task_id = current.slice.slice_id.clone();
-    let db_res = run_db(ctx.db, move |db| {
+    let db_res = run_db(&ctx.db, move |db| {
         if pause {
             db.pause_pm_work_task(&task_id)
         } else {
@@ -399,8 +419,10 @@ async fn change_locked_pause(
                         let pid = current.slice.project_id.clone();
                         let tid = current.slice.slice_id.clone();
                         matches!(
-                            run_db(ctx.db, move |db| may_rollback_pause_to_live(db, &pid, &tid))
-                                .await,
+                            run_db(&ctx.db, move |db| may_rollback_pause_to_live(
+                                db, &pid, &tid
+                            ))
+                            .await,
                             Ok(true)
                         )
                     } else {
@@ -408,7 +430,7 @@ async fn change_locked_pause(
                     };
                     if allow_rollback {
                         let _ =
-                            change_run_pause(ctx.db, ctx.data_dir, &current, !pause, false).await;
+                            change_run_pause(&ctx.db, &ctx.data_dir, &current, !pause, false).await;
                     }
                 }
                 ctx.state
@@ -426,7 +448,7 @@ async fn change_locked_pause(
 }
 
 async fn stop_conversation(
-    ctx: &Batch3Context<'_>,
+    ctx: &PauseContext,
     session_id: &str,
     has_active_turn: bool,
 ) -> Result<(), DbError> {
@@ -435,11 +457,17 @@ async fn stop_conversation(
         message,
     };
     let stop = if has_active_turn {
-        interrupt_work_session(ctx.db, ctx.state, ctx.realtime, ctx.data_dir, session_id)
-            .await
-            .map_err(|(_, message)| still_running(message))?
+        interrupt_work_session(
+            &ctx.db,
+            &ctx.state,
+            &ctx.realtime,
+            &ctx.data_dir,
+            session_id,
+        )
+        .await
+        .map_err(|(_, message)| still_running(message))?
     } else {
-        session_cli_process::finish_stop(ctx.db, session_id).await?
+        session_cli_process::finish_stop(&ctx.db, session_id).await?
     };
     match stop {
         StopState::Stopped => Ok(()),
@@ -450,9 +478,9 @@ async fn stop_conversation(
     }
 }
 
-async fn stop_parent(ctx: &Batch3Context<'_>, session_id: &str) -> Result<(), DbError> {
+async fn stop_parent(ctx: &PauseContext, session_id: &str) -> Result<(), DbError> {
     let lookup = session_id.to_string();
-    let has_active_turn = run_db(ctx.db, move |db| db.has_active_session_turn(&lookup)).await?;
+    let has_active_turn = run_db(&ctx.db, move |db| db.has_active_session_turn(&lookup)).await?;
     stop_conversation(ctx, session_id, has_active_turn).await
 }
 
@@ -471,6 +499,7 @@ pub(super) const NOT_STOPPED_CODE: &str = "work_tasks_not_stopped";
 
 #[derive(Clone, Default)]
 pub(super) struct Stopped {
+    _guards: Arc<Vec<OwnedMutexGuard<()>>>,
     conversations: Vec<String>,
     tasks: Vec<String>,
 }
@@ -735,6 +764,28 @@ where
             Ok(false) => return BeforeLeaving::Refused(unseen),
             Err(reply) => return BeforeLeaving::Refused(*reply),
         }
+    }
+    let scope = parents.clone();
+    let only = leaving.only_task.clone();
+    let ids = run_db(ctx.db, move |db| {
+        let mut ids = Vec::new();
+        for parent in scope {
+            ids.extend(db.pm_work_task_ids(&parent, only.as_deref())?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    })
+    .await;
+    let ids = match ids {
+        Ok(ids) => ids,
+        Err(err) => return db_reply(err),
+    };
+    let mut guards = Vec::new();
+    for id in &ids {
+        guards.push(ctx.state.work_tasks().pause_lock(id).lock_owned().await);
+    }
+    for session_id in &parents {
         match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),
             Ok(None) => {}
@@ -749,6 +800,7 @@ where
         .filter_map(|task| task.session_id.clone())
         .collect();
     let stopped = Stopped {
+        _guards: Arc::new(guards),
         conversations: if only_task.is_some() {
             Vec::new()
         } else {
@@ -764,6 +816,19 @@ where
             .filter(|id| only_task.is_none_or(|only| only == id))
             .collect(),
     };
+    if stopped
+        .tasks
+        .iter()
+        .any(|id| ids.binary_search(id).is_err())
+    {
+        return BeforeLeaving::Refused(tasks_not_stopped(
+            ctx,
+            &StillOpen {
+                tasks: stopped.tasks.len(),
+                ..StillOpen::default()
+            },
+        ));
+    }
     let stopping_sessions: HashSet<String> =
         match run_db(ctx.db, move |db| stopping_rows(db, &watched)).await {
             Ok(rows) => rows.into_iter().map(|row| row.session_id).collect(),
@@ -829,11 +894,6 @@ where
         return BeforeLeaving::Stopped(stopped);
     }
     open.sort_by(|a, b| a.slice.slice_id.cmp(&b.slice.slice_id));
-    let mut guards = Vec::new();
-    for task in &open {
-        let lock = ctx.state.work_tasks().pause_lock(&task.slice.slice_id);
-        guards.push(lock.lock_owned().await);
-    }
     let recorded_parents = stopped_parents.clone();
     let mut recorded = match run_db(ctx.db, move |db| {
         db.record_pm_work_stop(&recorded_parents, &stopped_tasks)
@@ -847,8 +907,9 @@ where
     let mut left_tasks = Vec::new();
     let mut left_conversations = Vec::new();
     let mut failed = None;
+    let change = PauseContext::from(ctx);
     for task in &open {
-        match change_locked_pause(ctx, task, true).await {
+        match change_locked_pause(&change, &task.slice.slice_id, true).await {
             Ok(()) => {
                 recorded
                     .runs
@@ -866,13 +927,12 @@ where
     {
         return db_reply(err);
     }
-    drop(guards);
     if let Some(err) = failed {
         return db_reply(err);
     }
     if still.tasks == 0 {
         for parent in &stopped_parents {
-            match stop_parent(ctx, parent).await {
+            match stop_parent(&change, parent).await {
                 Ok(()) => {}
                 Err(DbError::Conflict { .. }) => {
                     still.conversations += 1;
