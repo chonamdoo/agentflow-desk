@@ -1634,22 +1634,28 @@ struct RawPartEntry {
 }
 
 struct RawRegistry {
-    top_forbidden_suffixes: Vec<String>,
-    top_exclude_prefixes: Vec<String>,
     parts: BTreeMap<String, RawPartEntry>,
     duplicate_ids: Vec<String>,
 }
 
-fn read_opt_string_vec(obj: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
-    obj.get(key)
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn read_opt_string_vec(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("field `{key}` must be an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("field `{key}` must contain only strings"))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
@@ -1667,8 +1673,6 @@ fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
             "{DS_SHARED_PARTS_MANIFEST} `parts` must not be empty"
         ));
     }
-    let top_forbidden_suffixes = read_opt_string_vec(root_obj, "forbidden_suffixes");
-    let top_exclude_prefixes = read_opt_string_vec(root_obj, "exclude_prefixes");
     let mut parts = BTreeMap::new();
     let mut duplicate_ids = Vec::new();
     for entry in parts_arr {
@@ -1676,7 +1680,7 @@ fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
             .as_object()
             .ok_or_else(|| "each entry in `parts` must be an object".to_string())?;
         let id = parse_non_empty_str(obj, "id")?;
-        let forbidden_suffixes = read_opt_string_vec(obj, "forbidden_suffixes");
+        let forbidden_suffixes = read_opt_string_vec(obj, "forbidden_suffixes")?;
         let mut platforms = BTreeMap::new();
         if let Some(p_obj) = obj.get("platforms").and_then(Value::as_object) {
             for (platform, pval) in p_obj {
@@ -1693,8 +1697,8 @@ fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                        search_roots: read_opt_string_vec(sobj, "search_roots"),
-                        exclude_prefixes: read_opt_string_vec(sobj, "exclude_prefixes"),
+                        search_roots: read_opt_string_vec(sobj, "search_roots")?,
+                        exclude_prefixes: read_opt_string_vec(sobj, "exclude_prefixes")?,
                     },
                     None => RawPlatformSpec {
                         is_valid_object: false,
@@ -1720,25 +1724,39 @@ fn parse_raw_registry(raw: &str) -> Result<RawRegistry, String> {
         );
     }
     Ok(RawRegistry {
-        top_forbidden_suffixes,
-        top_exclude_prefixes,
         parts,
         duplicate_ids,
     })
 }
 
-fn exclude_prefix_is_subsumed(candidate: &str, base_prefixes: &[String]) -> bool {
-    let cand = candidate.trim_end_matches('/');
-    if cand.is_empty() || cand.trim() != cand || cand.split('/').any(|seg| seg == "..") {
+fn is_valid_registry_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && !raw.trim_end_matches('/').is_empty()
+        && !raw.split('/').any(|seg| seg == "..")
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('/');
+    let b = b.trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
         return false;
     }
-    base_prefixes.iter().any(|old| {
-        let old = old.trim_end_matches('/');
-        !old.is_empty()
-            && old.trim() == old
-            && !old.split('/').any(|seg| seg == "..")
-            && matches_prefix(cand, old)
-    })
+    matches_prefix(a, b) || matches_prefix(b, a)
+}
+
+fn exclude_prefix_is_subsumed(candidate: &str, base_prefixes: &[String]) -> bool {
+    if !is_valid_registry_path(candidate) {
+        return false;
+    }
+    base_prefixes
+        .iter()
+        .any(|old| is_valid_registry_path(old) && matches_prefix(candidate, old))
+}
+
+fn path_allowed_for_base_platform(path: &str, base_spec: &RawPlatformSpec) -> bool {
+    exclude_prefix_is_subsumed(path, &base_spec.exclude_prefixes)
+        || (is_valid_registry_path(&base_spec.canonical_path) && path == base_spec.canonical_path)
 }
 
 pub fn check_ds_shared_parts_manifest_diff(
@@ -1759,29 +1777,41 @@ pub fn check_ds_shared_parts_manifest_diff(
         )));
     }
     let Some(base_str) = base_raw else {
+        for (id, cur_part) in &current.parts {
+            for (platform, cur_spec) in &cur_part.platforms {
+                for prefix in &cur_spec.exclude_prefixes {
+                    if !is_valid_registry_path(prefix) {
+                        violations.push(manifest_violation(format!(
+                            "shared part `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                        )));
+                    }
+                }
+            }
+        }
         return;
     };
-    let Ok(base) = parse_raw_registry(base_str) else {
-        return;
+    let base = match parse_raw_registry(base_str) {
+        Ok(reg) => reg,
+        Err(err) => {
+            violations.push(manifest_violation(format!(
+                "failed to parse base {DS_SHARED_PARTS_MANIFEST}: {err} (ADR-0008)"
+            )));
+            return;
+        }
     };
 
-    let cur_top_suffixes: BTreeSet<&str> = current
-        .top_forbidden_suffixes
-        .iter()
-        .map(String::as_str)
-        .collect();
-    for suffix in &base.top_forbidden_suffixes {
-        if !cur_top_suffixes.contains(suffix.as_str()) {
-            violations.push(manifest_violation(format!(
-                "removed top-level `forbidden_suffixes` entry `{suffix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
-            )));
+    for (id, cur_part) in &current.parts {
+        if base.parts.contains_key(id) {
+            continue;
         }
-    }
-    for prefix in &current.top_exclude_prefixes {
-        if !exclude_prefix_is_subsumed(prefix, &base.top_exclude_prefixes) {
-            violations.push(manifest_violation(format!(
-                "expanded top-level `exclude_prefixes` with `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
-            )));
+        for (platform, cur_spec) in &cur_part.platforms {
+            for prefix in &cur_spec.exclude_prefixes {
+                if !is_valid_registry_path(prefix) {
+                    violations.push(manifest_violation(format!(
+                        "new shared part `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                }
+            }
         }
     }
 
@@ -1853,6 +1883,57 @@ pub fn check_ds_shared_parts_manifest_diff(
                     violations.push(manifest_violation(format!(
                         "shared part `{id}.{platform}` expanded `exclude_prefixes` with `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
                     )));
+                }
+            }
+        }
+        for (platform, cur_spec) in &cur_part.platforms {
+            if base_part.platforms.contains_key(platform) {
+                continue;
+            }
+            if !cur_spec.is_valid_object {
+                violations.push(manifest_violation(format!(
+                    "new platform `{platform}` mapping for shared part `{id}` must be a non-empty object in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                )));
+                continue;
+            }
+            if !is_valid_registry_path(&cur_spec.canonical_path) {
+                violations.push(manifest_violation(format!(
+                    "new platform `{platform}` for shared part `{id}` has invalid `canonical_path` `{}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                    cur_spec.canonical_path
+                )));
+            } else {
+                for (base_plat, base_spec) in &base_part.platforms {
+                    if base_spec
+                        .search_roots
+                        .iter()
+                        .any(|root| paths_overlap(&cur_spec.canonical_path, root))
+                        && !path_allowed_for_base_platform(&cur_spec.canonical_path, base_spec)
+                    {
+                        violations.push(manifest_violation(format!(
+                            "new platform `{id}.{platform}` `canonical_path` `{}` overlaps existing platform `{id}.{base_plat}` search_roots in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)",
+                            cur_spec.canonical_path
+                        )));
+                    }
+                }
+            }
+            for prefix in &cur_spec.exclude_prefixes {
+                if !is_valid_registry_path(prefix) {
+                    violations.push(manifest_violation(format!(
+                        "new platform `{id}.{platform}` has invalid `exclude_prefixes` entry `{prefix}` in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                    )));
+                    continue;
+                }
+                for (base_plat, base_spec) in &base_part.platforms {
+                    if base_spec
+                        .search_roots
+                        .iter()
+                        .any(|root| paths_overlap(prefix, root))
+                        && !path_allowed_for_base_platform(prefix, base_spec)
+                    {
+                        violations.push(manifest_violation(format!(
+                            "new platform `{id}.{platform}` `exclude_prefixes` entry `{prefix}` overlaps existing platform `{id}.{base_plat}` search_roots in {DS_SHARED_PARTS_MANIFEST} (ADR-0008)"
+                        )));
+                    }
                 }
             }
         }
@@ -1931,6 +2012,12 @@ pub fn check_ds_shared_parts_manifest_shrink_only(
     };
     let base_raw = load_git_batch_blobs_map_lossy(repo_root, &base_ref, &manifest_paths)
         .remove(DS_SHARED_PARTS_MANIFEST);
+    if manifest_diff.status != FileStatus::Added && base_raw.is_none() {
+        violations.push(manifest_violation(format!(
+            "failed to load base {DS_SHARED_PARTS_MANIFEST} from `{base_ref}` while DS shared-parts guard is enabled (ADR-0008)"
+        )));
+        return Ok(());
+    }
     check_ds_shared_parts_manifest_diff(base_raw.as_deref(), &cur_text, violations);
     Ok(())
 }

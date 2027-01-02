@@ -4304,8 +4304,6 @@ fn init_ds_registry_repo(prefix: &str, base_manifest: &str) -> TempDir {
 fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
     let base_manifest = r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4341,8 +4339,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "removed-id",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4365,8 +4361,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "duplicate-id",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4415,8 +4409,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "removed-platform",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4445,8 +4437,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "empty-platform-object",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4477,8 +4467,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "shrunk-suffixes",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4511,48 +4499,9 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "shared part `ask_card` removed `forbidden_suffixes` entry `ask_card`",
         ),
         (
-            "shrunk-top-suffixes",
-            r#"{
-  "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": [],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
-  "parts": [
-    {
-      "id": "brand_logo",
-      "label": "Brand Logo",
-      "forbidden_suffixes": ["BrandLogo"],
-      "platforms": {
-        "web": {
-          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
-          "symbol": "BrandLogo",
-          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
-          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
-        }
-      }
-    },
-    {
-      "id": "ask_card",
-      "label": "Ask Card",
-      "forbidden_suffixes": ["AskCard", "ask_card"],
-      "platforms": {
-        "web": {
-          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
-          "symbol": "AskCardSurface",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/nara"]
-        }
-      }
-    }
-  ]
-}"#,
-            "removed top-level `forbidden_suffixes` entry `GlobalSharedPart`",
-        ),
-        (
             "expanded-exclude-prefixes",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4585,11 +4534,79 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components`",
         ),
         (
+            "expanded-exclude-boundary",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara2"]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components/nara2`",
+        ),
+        (
+            "expanded-exclude-empty",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": [""]
+        }
+      }
+    }
+  ]
+}"#,
+            "shared part `ask_card.web` expanded `exclude_prefixes` with ``",
+        ),
+        (
             "expanded-exclude-traversal",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4622,11 +4639,132 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "shared part `ask_card.web` expanded `exclude_prefixes` with `app/apps/web/src/components/nara/../pages`",
         ),
         (
-            "expanded-top-exclude-prefixes",
+            "shadow-platform-exclude",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy", "app/apps/web/src/pages"],
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "web_shadow": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
+          "symbol": "brand_logo_with_ring",
+          "search_roots": ["experiments/desk-gpui/crates"],
+          "exclude_prefixes": ["app/apps/web/src/components/shell"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.web_shadow` `exclude_prefixes` entry `app/apps/web/src/components/shell` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "cross-platform-exclude",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/BrandLogoView.swift",
+          "symbol": "BrandLogoView",
+          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
+          "exclude_prefixes": ["app/apps/web/src/components/shell"]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.ios` `exclude_prefixes` entry `app/apps/web/src/components/shell` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "shadow-platform-canonical",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+        },
+        "web2": {
+          "canonical_path": "app/apps/web/src/components/shell/dup-logo.tsx",
+          "symbol": "DupBrandLogo",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": []
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "new platform `brand_logo.web2` `canonical_path` `app/apps/web/src/components/shell/dup-logo.tsx` overlaps existing platform `brand_logo.web` search_roots",
+        ),
+        (
+            "new-part-invalid-exclude",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
   "parts": [
     {
       "id": "brand_logo",
@@ -4653,17 +4791,68 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
           "exclude_prefixes": ["app/apps/web/src/components/nara"]
         }
       }
+    },
+    {
+      "id": "new_part",
+      "label": "New Part",
+      "forbidden_suffixes": ["NewPart"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/new-part.tsx",
+          "symbol": "NewPart",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/../pages"]
+        }
+      }
     }
   ]
 }"#,
-            "expanded top-level `exclude_prefixes` with `app/apps/web/src/pages`",
+            "new shared part `new_part.web` has invalid `exclude_prefixes` entry",
+        ),
+        (
+            "non-string-exclude-entry",
+            r#"{
+  "schema": "agentflow.design.shared-parts.v1",
+  "parts": [
+    {
+      "id": "brand_logo",
+      "label": "Brand Logo",
+      "forbidden_suffixes": ["BrandLogo"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
+          "symbol": "BrandLogo",
+          "search_roots": ["app/apps/web/src", "app/apps/web/shared"],
+          "exclude_prefixes": [123]
+        }
+      }
+    },
+    {
+      "id": "ask_card",
+      "label": "Ask Card",
+      "forbidden_suffixes": ["AskCard", "ask_card"],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
+          "symbol": "AskCardSurface",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+        }
+      }
+    }
+  ]
+}"#,
+            "field `exclude_prefixes` must contain only strings",
+        ),
+        (
+            "corrupt-current-json",
+            "{ broken",
+            "failed to parse design/tokens/shared-parts.json",
         ),
         (
             "changed-canonical-path",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4699,8 +4888,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "changed-symbol",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4736,8 +4923,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
             "removed-search-root",
             r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4823,6 +5008,93 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
         );
     }
 
+    let trailing_slash_base = base_manifest.replace(
+        "\"exclude_prefixes\": [\"app/apps/web/src/components/nara\"]",
+        "\"exclude_prefixes\": [\"app/apps/web/src/components/nara/\"]",
+    );
+    let ts_repo = init_ds_registry_repo("trailing-slash-expand", &trailing_slash_base);
+    ts_repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+    run_git_cmd(
+        ts_repo.path(),
+        &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let ts_staged = run_ds_registry_cli(ts_repo.path(), &["--staged"], &[]);
+    let ts_err = String::from_utf8_lossy(&ts_staged.stderr);
+    assert!(
+        !ts_staged.status.success()
+            && ts_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && ts_err
+                .contains("expanded `exclude_prefixes` with `app/apps/web/src/components/nara`"),
+        "trailing slash widening must fail:\n{ts_err}"
+    );
+    run_git_cmd(ts_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(ts_repo.path(), &["commit", "-q", "-m", "widen-slash"]);
+    let ts_base = run_ds_registry_cli(ts_repo.path(), &["--base", "main"], &[]);
+    let ts_base_err = String::from_utf8_lossy(&ts_base.stderr);
+    assert!(
+        !ts_base.status.success()
+            && ts_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && ts_base_err
+                .contains("expanded `exclude_prefixes` with `app/apps/web/src/components/nara`"),
+        "trailing slash widening on --base main must fail:\n{ts_base_err}"
+    );
+
+    let corrupt_base_repo = init_ds_registry_repo("corrupt-base", "{ broken");
+    corrupt_base_repo.write(af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST, base_manifest);
+    run_git_cmd(
+        corrupt_base_repo.path(),
+        &["add", af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST],
+    );
+    let cb_staged = run_ds_registry_cli(corrupt_base_repo.path(), &["--staged"], &[]);
+    let cb_err = String::from_utf8_lossy(&cb_staged.stderr);
+    assert!(
+        !cb_staged.status.success()
+            && cb_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && cb_err.contains("failed to parse base design/tokens/shared-parts.json"),
+        "corrupt base JSON must fail closed on --staged:\n{cb_err}"
+    );
+    run_git_cmd(corrupt_base_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(
+        corrupt_base_repo.path(),
+        &["commit", "-q", "-m", "fix-base"],
+    );
+    let cb_base = run_ds_registry_cli(corrupt_base_repo.path(), &["--base", "main"], &[]);
+    let cb_base_err = String::from_utf8_lossy(&cb_base.stderr);
+    assert!(
+        !cb_base.status.success()
+            && cb_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && cb_base_err.contains("failed to parse base design/tokens/shared-parts.json"),
+        "corrupt base JSON must fail closed on --base main:\n{cb_base_err}"
+    );
+
+    let mv_repo = init_ds_registry_repo("renamed-manifest", base_manifest);
+    run_git_cmd(
+        mv_repo.path(),
+        &[
+            "mv",
+            af_adr_lint::rules::DS_SHARED_PARTS_MANIFEST,
+            "design/tokens/shared-parts-renamed.json",
+        ],
+    );
+    let mv_out = run_ds_registry_cli(mv_repo.path(), &["--staged"], &[]);
+    let mv_err = String::from_utf8_lossy(&mv_out.stderr);
+    assert!(
+        !mv_out.status.success()
+            && mv_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && mv_err.contains("may not be deleted, renamed"),
+        "renaming manifest must fail:\n{mv_err}"
+    );
+    run_git_cmd(mv_repo.path(), &["checkout", "-q", "-b", "feat"]);
+    run_git_cmd(mv_repo.path(), &["commit", "-q", "-m", "rename"]);
+    let mv_base_out = run_ds_registry_cli(mv_repo.path(), &["--base", "main"], &[]);
+    let mv_base_err = String::from_utf8_lossy(&mv_base_out.stderr);
+    assert!(
+        !mv_base_out.status.success()
+            && mv_base_err.contains(af_adr_lint::rules::DS_SHARED_PARTS_RULE)
+            && mv_base_err.contains("may not be deleted, renamed"),
+        "renaming manifest on --base main must fail:\n{mv_base_err}"
+    );
+
     let del_repo = init_ds_registry_repo("deleted-manifest", base_manifest);
     run_git_cmd(
         del_repo.path(),
@@ -4852,8 +5124,6 @@ fn shared_parts_registry_rejects_weakening_on_staged_and_base() {
 fn shared_parts_registry_allows_growth_and_strengthening_on_staged_and_base() {
     let base_manifest = r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart"],
-  "exclude_prefixes": ["app/apps/web/src/components/legacy"],
   "parts": [
     {
       "id": "brand_logo",
@@ -4885,8 +5155,6 @@ fn shared_parts_registry_allows_growth_and_strengthening_on_staged_and_base() {
 }"#;
     let strengthened_manifest = r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart", "ExtraGlobalPart"],
-  "exclude_prefixes": [],
   "parts": [
     {
       "id": "ask_card",
@@ -4985,8 +5253,6 @@ fn shared_parts_registry_allows_growth_and_strengthening_on_staged_and_base() {
     let manifest_only_repo = init_ds_registry_repo("strengthened-manifest-only", base_manifest);
     let manifest_only_next = r#"{
   "schema": "agentflow.design.shared-parts.v1",
-  "forbidden_suffixes": ["GlobalSharedPart", "ExtraGlobalPart"],
-  "exclude_prefixes": [],
   "parts": [
     {
       "id": "ask_card",
