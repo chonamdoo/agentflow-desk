@@ -2267,6 +2267,19 @@ fn sanitize_core_tables(
         ctx.report.paused_routines += changed as u64;
     }
 
+    if tables.contains("session_schedules") {
+        let changed = conn
+            .execute(
+                "UPDATE session_schedules \
+                 SET state = 'paused', pause_reason = 'host_restored', \
+                     revision = lower(hex(randomblob(16))) \
+                 WHERE state != 'paused'",
+                [],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.paused_routines += changed as u64;
+    }
+
     for routine_table in ["bot_routines", "routines", "automations"] {
         if !tables.contains(routine_table) {
             continue;
@@ -2958,6 +2971,13 @@ fn verify_core_tables_read_only(
         "trigger_routine_state",
         "SELECT COUNT(*) FROM trigger_routine_state WHERE state != 'paused'",
         "Post-restore verification failed: unpaused trigger_routine_state remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "session_schedules",
+        "SELECT COUNT(*) FROM session_schedules WHERE state != 'paused'",
+        "Post-restore verification failed: active session_schedules remain",
     )?;
     for routine_table in ["bot_routines", "routines", "automations"] {
         if !tables.contains(routine_table) {

@@ -806,11 +806,12 @@ impl DeskDb {
             return Ok(Vec::new());
         }
         self.with_conn(|conn| {
+            let mut out = crate::session_schedules::running_schedule_autonomies_on_conn(conn)?;
+            out.retain(|(sid, _)| ids.contains(sid));
             if !crate::completion_checks::table_ready(conn)? {
-                return Ok(Vec::new());
+                return Ok(out);
             }
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
+            let mut seen: HashSet<String> = out.iter().map(|(sid, _)| sid.clone()).collect();
             for chunk in ids.chunks(500) {
                 let mut args: Vec<SqlValue> = Vec::with_capacity(chunk.len() + 1);
                 args.push(SqlValue::Text(

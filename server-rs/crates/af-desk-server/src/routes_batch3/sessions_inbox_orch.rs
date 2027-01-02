@@ -4977,6 +4977,13 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            if let Some(resp) = super::session_schedule_routes::handle_session_schedule_route(
+                method, &sid, action, ctx,
+            )
+            .await
+            {
+                return Some(resp);
+            }
             let vault_for_sr = ctx.state.vault();
             if let Some(resp) = crate::secret_requests::handle_session_secret_requests_route(
                 method,

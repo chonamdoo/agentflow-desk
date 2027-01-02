@@ -252,3 +252,14 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 | **G5014-1** | Grok ACP 모델별 추론 강도 수집 및 실행 옵션 일치 | `providers/grok.rs` (`discover_grok_acp_models`, `parse_grok_acp_models_response`) → `model_discovery.rs` → `session_runner.rs` → `agy_acp/grok_session.rs` | `grok` ACP `session/new`의 `models.availableModels[]._meta.reasoningEfforts`를 모델 호출 0회로 수집하며 `description: null`을 허용하고 미상 기본값은 `null`로 둔다. 선택 강도는 `session/set_config_option` (`reasoning_effort`)으로 전달되고 무효·미적용 값은 `invalid_effort` / `unsupported_effort`로 거절된다. ACP 실패 또는 `AFDESK_B_OFF=1`·`AF_B_OFF=1` 시 `grok models` 폴백(`efforts: []`, `defaultEffort: null`)으로 안전하게 떨어진다. |
 | **G5014-2** | Grok 공통 지침 동기화(`cli_sync`) 보안 경계 | `GrokAdapter::DESCRIPTOR.cli_sync` → `agent_instructions::sync_managed_instructions_to_installed_clis` → `routes_batch2/network_mobile_config.rs` | `.grok/AGENTS.md`에 원자적 쓰기·`0600` 권한으로 동기화되고 `.grok` 디렉터리·`AGENTS.md` 심볼릭 링크는 거부(`error`)한다. `project_legacy_file: None`으로 `codex`의 `AGENTS.md` 프로젝트 항목과 중복되지 않으며 어댑터 밖 제공자 이름 분기 0건이다. |
 | **G5014-3** | `agy`·Grok 새 버전 확인(오프라인·시간 초과 닫힘) | `OfficialVersionSource::{GithubReleases,CliCheckJson}` → `providers/{agy,grok}.rs` → `provider_update/{registry,lookup}.rs` → `agy_account.rs` | `agy`는 공식 `google-antigravity/antigravity-cli` GitHub Releases(`tag_prefixes: &["v", ""]`), `grok`은 `grok update --check --json`으로 모델 호출 0회로 최신 버전을 확인한다. 시간 초과·비정상 종료·손상 JSON·누락 필드는 `Unavailable`과 `new_version_available: None`으로 닫혀 `UpdateAvailable`로 오표시하지 않는다. `tools/provider-capability-gaps.txt`에서 `agy latest_version_check`, `grok cli_sync`, `grok latest_version_check` 3행이 제거된다. |
+
+## 15. 대화 예약 연관 경로 회귀 (#5230)
+
+| ID | 점검 항목 | 호출자·공유 경로 | 합격 기준 |
+|---|---|---|---|
+| **G5230-1** | 확인 전 실행 0회와 회차당 턴 1개 | `propose_schedule`·`POST .../schedule-drafts` → `confirm` → `session_schedules.rs` 5초 틱 → `append_host_turn_if_idle` | 제안만으로는 예약이 0개다. 같은 확인을 두 번 보내도 예약은 1개다. 재시작한 뒤 같은 회차가 다시 와도 턴은 늘지 않는다. 놓친 회차는 `missed`로 적고 실행하지 않는다. |
+| **G5230-2** | 권한과 겹침 | `running_auto_turn_origin_autonomy` → `policy_shadow.rs`, `limit_resume.rs`, `restart_continue.rs`, `workspace_isolation.rs` | 확인한 뒤 대화 권한을 넓혀도 예약 턴은 확인 때 권한으로 돈다. 다른 턴이 돌면 정기 회차는 `skipped`, 지금 실행은 `rejected`다. `automations.enabled=false`면 `automations_paused`로 쉰다. |
+| **G5230-3** | 보관·삭제·복원 | `sessions`·`projects`의 `archived_at` 트리거, `session_delete.rs`, `host_adopt.rs` | 보관하면 멈추고 보관을 풀어도 켜지지 않는다. 켜진 예약이 있는 대화 삭제는 `409`이고, 확인한 `schedulesRevision`이 맞을 때만 함께 지운다. 실행 기록과 `automations`는 남는다. 백업을 되돌리면 `host_restored`로 멈춘다. |
+| **G5230-4** | 대화 사이 분리와 휴대폰 권한 | `session_schedule_routes.rs`, `mobile_project_scope.rs`, `encrypted_remote_ingress.rs` | 다른 대화의 예약 id는 `404`다. `mobile:readonly`는 읽기 `200`, 쓰기 `403`이고 비인증은 `401`이다. |
+
+실행: `python3 tools/dev-check.py --parallel --wait 240 server -p af-desk-server --test s8_bundle_1 session_schedules_e2e`

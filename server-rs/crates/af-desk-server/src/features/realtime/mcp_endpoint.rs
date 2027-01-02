@@ -582,6 +582,8 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
                 tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
             } else if scope == crate::work_items::SessionMcpScope::SideChatDeliver {
                 tools.extend(side_chat_deliver_tool_descriptors());
+            } else if scope == crate::work_items::SessionMcpScope::WorkItemsAndSchedule {
+                tools.push(crate::session_schedules::propose_tool_descriptor());
             } else if scope == crate::work_items::SessionMcpScope::SecretRequest {
                 tools.push(crate::secret_requests::request_secret_tool_descriptor());
                 tools.push(crate::secret_requests::materialize_secret_ref_tool_descriptor());
@@ -1931,6 +1933,23 @@ async fn handle_tool_call(
                 )
                 .await;
                 return jsonrpc_ok(id, tool_result, ctx);
+            } else if tool == crate::mcp_contract::MCP_TOOL_PROPOSE_SCHEDULE
+                && let McpCaller::ScopedToken { session_id, .. } = caller
+                && session_tool_scope(caller)
+                    == Some(crate::work_items::SessionMcpScope::WorkItemsAndSchedule)
+            {
+                return jsonrpc_ok(
+                    id,
+                    crate::session_schedules::call_propose_tool(
+                        ctx.db,
+                        &ctx.batch3.session,
+                        ctx.realtime,
+                        session_id,
+                        args,
+                    )
+                    .await,
+                    ctx,
+                );
             } else if tool == crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT {
                 let Some((role, session_id)) = (match caller {
                     McpCaller::ScopedToken { role, session_id } => Some((role, session_id)),

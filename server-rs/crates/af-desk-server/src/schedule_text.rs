@@ -1432,6 +1432,77 @@ pub(crate) fn revise(
     Ok(Some(Revision { change, task }))
 }
 
+pub(crate) fn with_numeric_counts(text: &str) -> String {
+    let mut read: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let counted = KOREAN_COUNTS
+            .iter()
+            .zip(1..=10)
+            .find_map(|(count, number)| {
+                let unit = word.strip_prefix(count)?;
+                ["시간마다", "시간"]
+                    .contains(&unit)
+                    .then(|| format!("{number}{unit}"))
+            });
+        match (counted, read.last_mut()) {
+            (Some(counted), _) => read.push(counted),
+            (None, Some(last)) if word.starts_with("시간마다") || word == "시간" => {
+                match KOREAN_COUNTS
+                    .iter()
+                    .zip(1..=10)
+                    .find(|(count, _)| *count == last)
+                {
+                    Some((_, number)) => *last = format!("{number}{word}"),
+                    None => read.push(word.to_string()),
+                }
+            }
+            (None, _) => read.push(word.to_string()),
+        }
+    }
+    read.join(" ")
+}
+
+pub(crate) struct NamedCycle {
+    pub(crate) day: bool,
+    pub(crate) monday: bool,
+    pub(crate) first_day: bool,
+    pub(crate) once: bool,
+}
+
+pub(crate) fn named_cycle(text: &str) -> NamedCycle {
+    let words = Words::read(text);
+    let has = |found: &dyn Fn(usize, &str) -> bool| {
+        (0..words.len()).any(|index| found(index, words.at(index)))
+    };
+    NamedCycle {
+        day: has(&|index, word| {
+            matches!(
+                strip_particle(word, &PARTICLES).0,
+                "매일" | "날" | "1일" | "daily" | "everyday"
+            ) && word != "날"
+                && word != "1일"
+                || word == "day" && words.before(index) == "every"
+        }),
+        monday: has(&|_, word| {
+            strip_particle(word, &DAY_PARTICLES).0 == "월"
+                || word.starts_with("월요")
+                || english_day(word) == Some(1)
+        }),
+        first_day: has(&|_, word| {
+            matches!(
+                strip_particle(word, &PARTICLES).0,
+                "1일" | "첫날" | "1st" | "first" | "1"
+            )
+        }),
+        once: has(&|index, word| {
+            NOW_WORDS.contains(&strip_particle(word, &PARTICLES).0)
+                || matches!(word, "once" | "tomorrow" | "today" | "이따" | "이따가")
+                || word.starts_with("한번")
+                || word.starts_with("번") && words.before(index) == "한"
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,6 +31,7 @@ mod queued_turns;
 pub mod room_summary;
 pub mod session_delete;
 mod session_flow;
+pub mod session_schedule_routes;
 pub mod sessions_inbox_orch;
 mod skill_script_approvals;
 pub mod studios_smalls;
@@ -1469,6 +1470,9 @@ async fn try_handle_batch3_with_headers_inner(
             request_read_scope(ctx)
         })
         .await;
+    }
+    if trimmed == "/session-schedules" {
+        return session_schedule_routes::handle_all_schedules_route(method, ctx).await;
     }
     if trimmed == "/schedules/preview" {
         return crate::schedule::handle_preview_schedule_route(method, &ctx.route_request());

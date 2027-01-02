@@ -2671,6 +2671,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_resume_policy`(`CapabilityId::SessionsLimitResumePolicy`, `routes: []`): `#4738`에서 일시 오류 재시도(`sessions.autoRetry`)와 한도 후 동작(`sessions.limitResumeMode`) 분리, 6상태 해석표·구버전 쓰기 차단·롤백 동의 일관성·실행 직전 재검증 구현과 검증을 마친 뒤 `Available`로 연다.
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
+- **대화 예약 표지 (`sessions.schedules`, `#5230`, §61).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 §61의 경로는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 대화 예약 화면을 보인다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
@@ -5569,6 +5570,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - `DELETE /api/sessions/:id`는 로컬 소유자와 `mobile:standard`(허용 프로젝트 안)만 부른다. `mobile:readonly`는 `403`이다. 허용 프로젝트 밖의 대화는 없는 대화와 같은 `404`다.
 - 답하는 중, 미결 승인, 대기 중인 말, 열린 터미널, 끝나지 않은 `af` 결속 run(`done`·`aborted`를 확인하지 못하면 끝나지 않은 것이다. 보관해도 같다), 남은 작업 대화, 끝나지 않은 PM 작업, 도는 완료 검사, 예약한 이어 하기가 있으면 `409`와 까닭을 돌려주고 아무것도 바꾸지 않는다. `af` 원장은 고치지 않는다.
+- **켜진 대화 예약(§61)이 있으면 먼저 거절한다.** 본문 없이 부르면 `409 session_has_active_schedules`와 `activeScheduleCount`, `pausedScheduleCount`, `schedulesRevision`, `schedules`를 준다. 사람이 그 목록을 보고 확인하면 `{"cascadeSchedules":true,"expectedSchedulesRevision":"…"}`로 다시 부른다. 서버는 대화와 그 대화의 예약·초안을 한 트랜잭션으로 지운다. 확인한 뒤 예약이 바뀌었으면 `409 schedule_revision_conflict`와 지금 목록을 주고 아무것도 지우지 않는다. 위 거절 까닭(답하는 중, 미결 승인, 대기 중인 말 등)은 이 본문으로도 넘어갈 수 없다. 멈춘 예약만 있으면 확인 없이 함께 지운다.
+- 프로젝트 자동화(`automations`)와 이미 끝난 예약의 실행 기록은 지우지 않는다. 실행 기록에는 결과 상태와 시각만 남고 지시 문구는 없다.
 - 삭제가 받아들여진 때부터 그 대화는 목록, 검색, 조회, 보내기, 되돌리기에 없다.
 - 삭제를 받아들이면 `session.deleted` 이벤트(`sessionId`, `projectId`)를 남긴다. 제한된 휴대폰은 허용 프로젝트의 대화와 프로젝트가 없는 대화의 이벤트만 받는다. 끊겼다 다시 이어도 같다.
 - 메시지, 첨부, 검색 색인, 대기 중인 말, 이어 쓰기 정보, 할 일을 지운다. 그 대화를 근거로 승인한 기억은 무효로 한다.
@@ -5685,7 +5688,66 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 61. 대화 예약 (`#5230`)
+
+> **승인됨(2027-01-02).** 소유자 결정: 일반 대화 안에서만 만들고, 사람이 다음 3회를 보고 한 번 확인해야 켜지며, 놓친 회차와 겹친 회차는 건너뛴다.
+
+대화 예약은 정해진 시각마다 **같은 대화**에 말을 보내는 반복 예약이다. 프로젝트 자동화(`automations`)와 다른 기능이고 표도 다르다. 자동화 목록에는 대화 예약이 없고, 대화 예약 목록에는 자동화가 없다.
+
+### 61.1 만들기와 켜기
+
+- **초안은 실행하지 않는다.** 초안은 사람이 HTTP로 만들거나 에이전트가 `propose_schedule`로 제안한다. 어느 쪽이든 켜는 길은 사람의 `confirm` 하나다.
+- **시각은 추정하지 않는다.** 주기나 시각이 없으면 초안은 `needs_input`이고 `questions[].reason`이 `missing_cycle`, `missing_time`, `missing_weekday`, `missing_day`, `one_time`, `unsupported_cycle` 중 하나다. "30분 뒤 한 번" 같은 한 번짜리 요청은 `one_time`이다. 반복으로 바꿔 저장하지 않는다. 시간대는 보낸 값, 프로젝트 시간대, 호스트 시간대 순서로 정한다.
+- **확인.** `confirm`은 화면에 보인 `nextRunsMs` 3개와 `autonomy`를 그대로 돌려보낸다. 서버가 다시 계산한 값과 다르면 `409 schedule_draft_changed`와 `current`를 주고 켜지 않는다.
+- **켜진 예약 편집.** 이름만 바꾸면 바로 저장한다. 실행 시각이나 지시 문구를 바꾸면 `confirmedNextRunsMs`와 `confirmedAutonomy`가 있어야 한다. 없거나 다르면 `409 schedule_confirmation_required`와 `preview`를 주고 아무것도 바꾸지 않는다. 다시 확인하면 권한도 그때 값으로 새로 적는다.
+- **허용 대화.** 일반 대화만 된다. PM 대화, 작업에 묶인 대화, 봇·자동화가 연 대화, 읽기 전용 곁가지 대화는 `409 schedule_session_not_allowed`다. 보관한 대화는 `session_archived`, 보관한 프로젝트는 `project_archived`다.
+
+### 61.2 에이전트 도구
+
+- 도구는 `propose_schedule` 하나다. 켜기, 편집, 실행, 삭제 도구는 만들지 않는다.
+- 사람이 보낸 턴이고 허용 대화일 때만 붙인다. 예약, 작업, 봇, 무인 턴에는 붙이지 않는다. 토큰 역할은 `session_work_items_and_schedule`이며 그 턴 동안만 유효하다.
+- 입력은 `promptMd`, `scheduleQuotes`(사용자가 쓴 시각 표현의 원문 1–4개), 선택 `title`이다. 원문이 그 대화에서 사람이 직접 친 말에 없으면 `schedule_source_unverified`로 거절한다. 인용, 로그, 에이전트의 글은 근거가 되지 않는다.
+- 범위 도구를 붙일 수 없는 프로바이더에서는 앱이 `scheduleText`로 초안을 만든다.
+
+### 61.3 실행
+
+- **회차당 턴 하나.** 회차 키는 `schedule:<scheduleId>:<slotMs>`다. 다음 시각 옮기기, 실행 기록, 턴 접수를 한 트랜잭션으로 한다. 재시작이나 중복 처리에도 같은 회차의 턴은 최대 1개다.
+- **못 하는 회차는 쌓지 않는다.** 정기 회차는 `skipped`, `지금 실행`은 `rejected`로 까닭과 함께 적는다. 까닭은 `missed`, `turn_running`, `waiting_for_user`, `messages_waiting`, `workspace_busy`, `automations_paused`, `unavailable`, 보관·복원 사유, §30.2의 거부 코드다.
+- **놓친 회차.** 꺼짐이나 잠자기로 지난 회차는 실행하지 않는다. 한 행에 `missed`와 `missedCount`(최대 500)로 적는다.
+- **권한.** 확인할 때의 권한과 실행할 때의 권한 중 좁은 쪽을 쓴다. 뒤에 대화 권한을 넓혀도 따라가지 않는다. 무인 턴이므로 승인 질문은 §30.5대로 자동으로 거절한다.
+- **이어 하기(§30.9).** 예약 턴이 한도나 재시작으로 끊기면 기존 이어 하기가 잇는다. 실행 기록의 `resumedTurnId`가 이은 턴을 가리키고 승인 권한도 그대로 적용한다. 예약은 같은 회차를 다시 시작하지 않는다.
+
+### 61.4 멈추기
+
+- `settings.automations.enabled=false`면 대화 예약도 모두 쉰다. 다시 켜면 다음 회차부터 한다. 예약 상태는 바꾸지 않는다. 팩토리 `kill-switch`와 별개다.
+- 대화나 프로젝트를 보관하면 켜진 예약은 `paused`가 된다(`pauseReason` `session_archived`, `project_archived`). 보관을 풀어도 저절로 켜지지 않는다. 백업을 되돌리면 모든 예약이 `host_restored`로 멈춘다. 셋 다 사람이 `resume`한다.
+- 일시정지는 앞으로의 회차만 막는다. 이미 도는 턴은 멈추지 않는다.
+
+### 61.5 HTTP
+
+쓰기 본문에는 모두 `requestId`(1–128바이트)가 있다. 같은 요청을 다시 보내면 `idempotentReplay: true`다. 같은 `requestId`에 다른 본문이면 `409 request_id_reused`다. `expectedRevision`이 옛 값이면 `409 schedule_revision_conflict`와 `current`를 주고 쓰지 않는다.
+
+| 경로 | 하는 일 |
+|---|---|
+| `GET /api/sessions/:id/schedules` | 그 대화의 초안과 예약, `schedulesRevision`, `access`, `automationsEnabled` |
+| `POST /api/sessions/:id/schedule-drafts` | 초안 만들기. `schedule`이나 `scheduleText` 중 하나 |
+| `PATCH`·`DELETE /api/sessions/:id/schedule-drafts/:draftId` | 초안 고치기·취소 |
+| `POST /api/sessions/:id/schedule-drafts/:draftId/confirm` | 확인하고 켜기 |
+| `GET`·`PATCH`·`DELETE /api/sessions/:id/schedules/:scheduleId` | 상세·편집·삭제 |
+| `POST /api/sessions/:id/schedules/:scheduleId/{pause,resume,run}` | 일시정지·재개·지금 실행 |
+| `GET /api/sessions/:id/schedules/:scheduleId/runs` | 실행 이력. `limit`(1–100, 기본 20), `cursor` |
+| `GET /api/session-schedules` | 전체 목록. `projectId`, `state`로 거른다. 행의 동작은 일시정지와 삭제뿐이다 |
+
+- **권한.** 쓰기는 로컬 소유자와 `mobile:standard`만 한다. `mobile:readonly`는 읽기만 된다. 허용 프로젝트 밖의 대화는 `404`다. 도는 턴의 `status`는 `turns`에서 읽는다. 완료 판정이 아니다.
+- **알림.** 예약이 바뀌면 WS 프레임 `{"type":"session_schedules","action":"updated","projectId","sessionId","revision","at"}`을 보낸다. 앱은 다시 읽는다. 보관으로 멈출 때는 `session.updated`, 턴이 끝날 때는 기존 턴 이벤트가 온다.
+
+---
+
 ## 변경 기록
+
+### 2027-01-02 · 대화 예약 (`§28`·`§55`·`§61`, #5230)
+
+같은 대화에 반복해서 말을 보내는 예약을 더했다. 사람이 다음 3회를 확인해야 켜진다. 켜진 예약이 있는 대화의 삭제는 먼저 거절하고, 목록을 확인한 뒤에만 함께 지운다. 표 `session_schedules`, `session_schedule_drafts`, `session_schedule_requests`, `session_schedule_runs`와 표지 `sessions.schedules`를 더했다. `automations`의 표와 동작은 그대로다. 닿는 패키지는 `af-protocol`, `af-desk-db-base`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`다.
 
 ### 2027-01-02 · Desk 서버 배포와 자동 복귀의 구현 상태 문구 (`§23.1`·`§38`, #2575)
 

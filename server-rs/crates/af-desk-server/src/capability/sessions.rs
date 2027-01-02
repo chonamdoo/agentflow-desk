@@ -154,7 +154,7 @@ fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
-fn limit_reservations_state(probe: &ProbeCtx<'_>) -> State {
+fn stored_reservations_state(probe: &ProbeCtx<'_>) -> State {
     if probe.db().is_some() && probe.data_dir_path().is_some() {
         State::Available
     } else {
@@ -166,7 +166,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsLimitResumePolicy,
         routes: &[],
-        state: limit_reservations_state,
+        state: stored_reservations_state,
     },
     Row {
         capability: Capability::SessionsLimitResetNotify,
@@ -174,7 +174,18 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/sessions/*/limit-resume/cancel"),
             route(Verb::Post, "/api/sessions/*/limit-resume/change"),
         ],
-        state: limit_reservations_state,
+        state: stored_reservations_state,
+    },
+    Row {
+        capability: Capability::SessionsSchedules,
+        routes: &[
+            route(Verb::Any, "/api/sessions/*/schedules"),
+            route(Verb::Any, "/api/sessions/*/schedules/**"),
+            route(Verb::Any, "/api/sessions/*/schedule-drafts"),
+            route(Verb::Any, "/api/sessions/*/schedule-drafts/**"),
+            route(Verb::Any, "/api/session-schedules"),
+        ],
+        state: stored_reservations_state,
     },
     Row {
         capability: Capability::SessionsSideChat,

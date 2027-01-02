@@ -240,6 +240,15 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     let server = start(&root).await;
     seed_conversation(&root, "s-gone");
     seed_conversation(&root, "s-kept");
+    database(&root)
+        .execute_batch(
+            "INSERT INTO session_schedules
+                 (id, session_id, state, revision, title, prompt_md, schedule_json, autonomy,
+                  elevation_grant, next_slot_ms, created_at_ms, updated_at_ms)
+             VALUES ('ss-kept', 's-kept', 'active', 'r1', 't', 'p', '{}', 'read_only', 'none',
+                     9999999999999, 1, 1);",
+        )
+        .expect("seed schedule");
     let legacy_gone = root
         .join("data")
         .join("chat-attachments")
@@ -301,6 +310,14 @@ async fn deleted_conversation_stays_deleted_after_restart_and_backup_restore() {
     wait_until_server_releases_database(&root).await;
     restore_backup_offline(options).expect("offline restore");
     assert_content_hidden(&root, "s-gone");
+    assert_eq!(
+        count(
+            &root,
+            "SELECT COUNT(*) FROM session_schedules
+             WHERE state = 'paused' AND pause_reason = 'host_restored'"
+        ),
+        1
+    );
 
     finish_purge(&root);
     assert_content_purged(&root, "s-gone");

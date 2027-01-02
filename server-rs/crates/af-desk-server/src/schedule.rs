@@ -6,6 +6,7 @@ use std::time::Duration;
 use af_desk_db::DeskDb;
 use af_desk_db::UsageInitiatorKind;
 use af_desk_db::migrate::DbError;
+use af_desk_db::session_schedules::ScheduleQuestion;
 use af_desk_db::worktree_claims::WorktreeRetireState;
 use af_desk_db::write::{now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::RoutinePrecheckConfig;
@@ -31,7 +32,7 @@ use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::runtime_state::BotRuntimeState;
-use crate::schedule_text::{self, Change};
+use crate::schedule_text::{self, Change, Unreadable};
 #[cfg(test)]
 use crate::timezone::budget_periods;
 pub use crate::timezone::resolve_timezone_offset;
@@ -1715,18 +1716,87 @@ pub fn parse_natural_language_schedule(
 ) -> Result<Value, String> {
     let mut parsed = read_schedule_words(raw_text, tz_offset_minutes, now_ms)?;
     if parsed["relativeMinutes"].is_null() {
-        revise_from_edge_words(raw_text.trim(), &mut parsed)?;
+        revise_from_edge_words(raw_text.trim(), &mut parsed)
+            .map_err(|reason| reason.message().to_string())?;
     }
     Ok(parsed)
 }
 
-fn revise_from_edge_words(text: &str, parsed: &mut Value) -> Result<(), String> {
+pub fn read_repeating_schedule(text: &str, timezone: &str) -> Result<Value, ScheduleQuestion> {
+    let text = schedule_text::with_numeric_counts(text.trim());
+    let lower = text.to_ascii_lowercase();
+    let mut parsed =
+        read_schedule_words(&text, 0, 0).map_err(|_| ScheduleQuestion::MissingCycle)?;
+    if !parsed["relativeMinutes"].is_null() {
+        return Err(ScheduleQuestion::OneTime);
+    }
+    revise_from_edge_words(&text, &mut parsed).map_err(|reason| match reason {
+        Unreadable::OneTime => ScheduleQuestion::OneTime,
+        Unreadable::CountPerPeriod => ScheduleQuestion::MissingWeekday,
+        _ => ScheduleQuestion::UnsupportedCycle,
+    })?;
+    let named = schedule_text::named_cycle(&text);
+    let mode = parsed["scheduleMode"].as_str().unwrap_or_default();
+    if mode == "daily" && !named.day {
+        return Err(if named.once {
+            ScheduleQuestion::OneTime
+        } else {
+            ScheduleQuestion::MissingCycle
+        });
+    }
+    if mode == "weekly" && parsed["daysOfWeek"] == json!([1]) && !named.monday {
+        return Err(ScheduleQuestion::MissingWeekday);
+    }
+    if mode == "monthly" && parsed["dayOfMonth"] == 1 && !named.first_day {
+        return Err(ScheduleQuestion::MissingDay);
+    }
+    if mode != "custom" && extract_clock_time(&text, &lower).is_none() {
+        return Err(ScheduleQuestion::MissingTime);
+    }
+    let mut schedule =
+        json!({ "scheduleMode": mode, "timezone": timezone, "timezoneRule": "local" });
+    match mode {
+        "custom" => match parsed["cron"].as_str().and_then(uneven_interval_minutes) {
+            Some(minutes) => {
+                schedule["scheduleMode"] = json!("interval");
+                schedule["intervalMinutes"] = json!(minutes);
+            }
+            None => schedule["cron"] = parsed["cron"].clone(),
+        },
+        "weekly" => {
+            schedule["timeOfDay"] = parsed["timeOfDay"].clone();
+            schedule["daysOfWeek"] = parse_days_of_week(&parsed)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
+        "monthly" => {
+            schedule["timeOfDay"] = parsed["timeOfDay"].clone();
+            schedule["dayOfMonth"] = parsed["dayOfMonth"].clone();
+        }
+        _ => schedule["timeOfDay"] = parsed["timeOfDay"].clone(),
+    }
+    Ok(schedule)
+}
+
+fn uneven_interval_minutes(cron: &str) -> Option<u32> {
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    let step = |field: &str| field.strip_prefix("*/")?.parse::<u32>().ok();
+    match fields.as_slice() {
+        [minute, "*", "*", "*", "*"] => step(minute).filter(|every| 60 % every != 0),
+        ["0", hour, "*", "*", "*"] => step(hour)
+            .filter(|every| 24 % every != 0)
+            .map(|every| every * 60),
+        _ => None,
+    }
+}
+
+fn revise_from_edge_words(text: &str, parsed: &mut Value) -> Result<(), Unreadable> {
     let lower = text.to_ascii_lowercase();
     let clock = extract_clock_time(text, &lower);
     let fell_back = clock.is_none() && parsed["scheduleMode"] == "daily";
     let already_monthly = parsed["scheduleMode"] == "monthly";
-    let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back, already_monthly)
-        .map_err(|reason| reason.message().to_string())?
+    let Some(revision) = schedule_text::revise(text, clock.is_some(), fell_back, already_monthly)?
     else {
         return Ok(());
     };
@@ -2365,7 +2435,7 @@ fn valid_preview_schedule(meta: &Value) -> bool {
     }
 }
 
-fn preview_schedule_occurrences(
+pub fn preview_schedule_occurrences(
     meta: &Value,
     now_ms: i64,
 ) -> Result<Vec<i64>, (&'static str, &'static str)> {

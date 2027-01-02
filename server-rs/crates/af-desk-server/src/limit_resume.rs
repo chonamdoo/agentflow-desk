@@ -11,7 +11,7 @@ use af_desk_db::limit_resume::{
     LimitResumeReservation,
 };
 use af_desk_db::settings::EffectiveSessionsLimitPolicy;
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use chrono::Utc;
@@ -576,26 +576,44 @@ pub fn authorize_session_for_limit_resume_on_db(
     if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
         return Err(LimitResumePolicyCheckError::HeadroomConfirmed);
     }
+    authorize_unattended_turn_on_db(
+        db,
+        data_dir,
+        host_mode,
+        &session,
+        reserved_epoch,
+        provenance,
+    )
+}
+
+pub fn authorize_unattended_turn_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    host_mode: HostMode,
+    session: &SessionRecord,
+    reserved_epoch: Option<i64>,
+    provenance: TurnProvenance,
+) -> Result<String, LimitResumePolicyCheckError> {
     let settings = db
         .provider_settings_for_limit_resume_check(data_dir)
         .map_err(|_| LimitResumePolicyCheckError::SettingsUnreadable)?;
-    let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
+    let raw = resolve_raw_session_autonomy_on_db(db, &settings, session);
     let autonomy = crate::policy_shadow::build_session_autonomy_input(
         db,
         &settings,
-        &session,
+        session,
         &raw,
         session.model.as_deref(),
         Some(provenance),
     );
     let write_targets =
-        crate::policy_shadow::resolve_session_write_targets_on_db(db, &session, &autonomy);
+        crate::policy_shadow::resolve_session_write_targets_on_db(db, session, &autonomy);
     let (is_estop, _, epoch) = db
         .get_estop_state()
         .map_err(LimitResumePolicyCheckError::Db)?;
     let (scope_paused, project_paused) =
         crate::policy_shadow::resolve_unattended_automation_retry_stop_flags_with_settings(
-            db, &settings, &session, provenance,
+            db, &settings, session, provenance,
         );
     let requested_account = crate::policy_shadow::precheck_account(
         db,

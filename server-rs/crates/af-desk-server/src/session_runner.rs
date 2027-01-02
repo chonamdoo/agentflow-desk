@@ -13697,6 +13697,12 @@ pub fn spawn_session_turn_with_provenance(
                 .await
             }
         };
+        let scope = match scope {
+            Some(scope) if session_autonomy_input.attended => {
+                Some(scope.with_schedule_proposals(&db, &session).await)
+            }
+            scope => scope,
+        };
         let session_work_items_mcp = if let Some(scope) = scope {
             crate::work_items::maybe_prepare_session_work_items_mcp_for_turn(
                 &db,

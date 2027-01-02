@@ -118,6 +118,7 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.pm_work_tasks",
     "sessions.limit_resume_policy",
     "sessions.limit_reset_notify",
+    "sessions.schedules",
     "sessions.inline_reports",
     "sessions.results",
     "host.managed_coding_worker",
@@ -221,6 +222,23 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
         "/api/sessions/s-1/limit-resume/change",
         "sessions.limit_reset_notify",
     ),
+    ("GET", "/api/sessions/s-1/schedules", "sessions.schedules"),
+    (
+        "POST",
+        "/api/sessions/s-1/schedules/ss-1/run",
+        "sessions.schedules",
+    ),
+    (
+        "POST",
+        "/api/sessions/s-1/schedule-drafts",
+        "sessions.schedules",
+    ),
+    (
+        "POST",
+        "/api/sessions/s-1/schedule-drafts/sd-1/confirm",
+        "sessions.schedules",
+    ),
+    ("GET", "/api/session-schedules", "sessions.schedules"),
     (
         "GET",
         "/api/sessions/s-1/work-tasks",
@@ -728,6 +746,7 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
     for id in [
         "sessions.limit_resume_policy",
         "sessions.limit_reset_notify",
+        "sessions.schedules",
     ] {
         assert_eq!(items[id], json!({ "state": "available" }), "{id}");
         assert_eq!(

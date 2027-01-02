@@ -4665,6 +4665,51 @@ impl DeskDb {
         .map(|(val, _)| val)
     }
 
+    pub fn append_host_turn_if_idle(
+        &self,
+        session_id: &str,
+        body: &Value,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+        on_tx: SessionTurnTxHook<'_>,
+    ) -> Result<Value, DbError> {
+        let mut payload = body.clone();
+        payload["whenBusy"] = json!("reject");
+        let mut started_only = |tx: &Connection, turn: &Value| {
+            if turn["status"] != "running" {
+                return Err(DbError::Conflict {
+                    code: "turn_running",
+                    message: "The conversation has messages that go first".to_string(),
+                });
+            }
+            on_tx(tx, turn)
+        };
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            &payload,
+            (
+                None,
+                &TurnEffortPatch::Unchanged,
+                &TurnServiceTierPatch::Unchanged,
+            ),
+            (
+                None,
+                None,
+                None,
+                Some(&mut started_only),
+                None,
+                None,
+                false,
+                None,
+            ),
+            (
+                (TurnOrigin::Host, false, None),
+                (Some(last_turn_prov), None),
+            ),
+        )
+        .map(|(turn, _)| turn)
+    }
+
     pub fn append_session_turn_guarded(
         &self,
         session_id: &str,
@@ -5704,7 +5749,15 @@ impl DeskDb {
                     .filter(|s| !s.is_empty());
 
                 match resumed_turn_id {
-                    Some(guard) => take_limit_resume_on_conn(tx, &sid, guard)?,
+                    Some(guard) => {
+                        crate::session_schedules::follow_resumed_turn_on_conn(
+                            tx,
+                            &sid,
+                            guard.failed_turn_id,
+                            &turn_id,
+                        )?;
+                        take_limit_resume_on_conn(tx, &sid, guard)?;
+                    }
                     None => clear_limit_resume_on_conn(tx, &sid)?,
                 }
                 if !should_queue {
