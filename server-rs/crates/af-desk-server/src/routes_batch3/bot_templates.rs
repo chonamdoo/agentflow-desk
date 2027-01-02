@@ -1259,7 +1259,7 @@ async fn handle_source_preview(
         bytes: bundle.text.into_bytes(),
     }];
     let spec = ("bot_md", None, "로컬 봇", None, false);
-    let (_, preview, wire_files, _) = persist_preview_resp(ctx, b1, files, spec).await?;
+    let (ep, preview, wire_files, _) = persist_preview_resp(ctx, b1, files, spec).await?;
     if preview["hasBlockers"] == true {
         let findings = preview["findings"]
             .as_array()
@@ -1272,6 +1272,7 @@ async fn handle_source_preview(
         "intentId": preview["intentId"],
         "bundleSha256": preview["bundleSha256"],
         "previewSha256": preview["previewSha256"],
+        "policyEpoch": ep,
         "importedFiles": bundle.used,
         "skippedPaths": skipped,
         "suggestedName": preview["pack"]["title"],
