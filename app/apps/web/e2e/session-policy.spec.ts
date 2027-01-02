@@ -108,7 +108,15 @@ fi
     await suggestion.click();
     await expect(model).toContainText(allowed);
     await expect(notice).toBeHidden();
-    await allow(blocked, "default");
+    await page.route(
+      `${server.url}/api/sessions`,
+      async (route) => {
+        expect(route.request().method()).toBe("POST");
+        await allow(blocked, "default");
+        await route.continue();
+      },
+      { times: 1 },
+    );
     const refusal = page.waitForResponse(
       (res) => res.request().method() === "POST" && res.url() === `${server.url}/api/sessions`,
     );
@@ -121,8 +129,17 @@ fi
     await expect(model).toContainText(allowed);
     expect(readFileSync(log, "utf8")).toBe("");
     await expect(notice).toContainText(allowed);
-    await allow(allowed);
-    await notice.getByRole("button", { name: "다시 확인" }).click();
+    const recheck = notice.getByRole("button", { name: "다시 확인" });
+    await expect(recheck).toBeEnabled();
+    await page.route(
+      "**/api/policy/evaluate",
+      async (route) => {
+        await allow(allowed);
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    await recheck.click();
     await expect(notice).toBeHidden();
     await input.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//);
@@ -142,6 +159,110 @@ fi
     expect(checked.length).toBeGreaterThan(0);
     for (const check of checked) expect(check.role ?? session.role).toBe(session.role);
     expect(readFileSync(log, "utf8")).toBe(`${allowed}:${profile}\n`);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("blocked draft keeps the reason and actions reachable and preserves input through recovery", async ({
+  page,
+}) => {
+  const server = await startE2eServer({ useAfStub: true });
+  const auth = { authorization: `Bearer ${server.token}` };
+  const starts: string[] = [];
+  const reason = `설치 출처 확인이 필요합니다. /recovery/${"긴경로".repeat(80)}`;
+  try {
+    await page.route("**/api/host/status", async (route) => {
+      const response = await route.fetch();
+      const status = await response.json();
+      await route.fulfill({
+        response,
+        json: {
+          ...status,
+          hostResources: {
+            ...status.hostResources,
+            hostName: "작업용 컴퓨터",
+            cpuBusyRatio: 1,
+            overloaded: true,
+            pressureKind: "cpu",
+          },
+        },
+      });
+    });
+    await page.goto(server.launchUrl);
+    const post = async (path: string, data: unknown) => {
+      const res = await page.request.post(server.url + path, { headers: auth, data });
+      expect(res.ok(), path).toBe(true);
+      return res.json();
+    };
+    await post("/api/setup/complete", {});
+    const { project } = await post("/api/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const policy = "**/api/policy/evaluate";
+    await page.route(policy, (route) =>
+      route.fulfill({
+        json: { allowed: false, code: "install_origin_unknown", reason, effectiveAutonomy: null },
+      }),
+    );
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url() === `${server.url}/api/sessions`) {
+        starts.push(request.url());
+      }
+    });
+    await page.goto(`${server.url}/projects/${project.id}/new`);
+    const draft = page.getByTestId("new-session");
+    const input = draft.locator(COMPOSER_EDITOR_SELECTOR).first();
+    const notice = draft.getByTestId("draft-policy");
+    const details = notice.getByRole("button", { name: "복구 방법" });
+    const retry = notice.getByRole("button", { name: "다시 확인" });
+    const settings = draft.getByTestId("new-session-settings-toggle");
+    const tools = draft.getByTestId("new-session-tools-toggle");
+    await expect(page.getByText(/작업용 컴퓨터.*바빠요/)).toBeVisible();
+    await expect(notice).toContainText("설치 출처");
+    await expect(notice).not.toContainText("/recovery/");
+    await expect(draft.getByTestId("dictation-target-notice")).toBeHidden();
+    await expect(draft.getByTestId("new-session-preflight")).toBeHidden();
+    await expect(draft.getByTestId("new-session-starters-panel")).toBeHidden();
+    for (const [width, height] of [
+      [1280, 800],
+      [568, 320],
+      [500, 288],
+      [320, 480],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const control of [
+        settings,
+        tools,
+        input,
+        details,
+        retry,
+        draft.locator("[data-composer-submit]").first(),
+      ]) {
+        await expect(control).toBeInViewport({ ratio: 0.99 });
+      }
+    }
+    await settings.press("Enter");
+    await expect(draft.getByTestId("new-session-preflight")).toBeVisible();
+    await tools.click();
+    await expect(draft.getByTestId("new-session-preflight")).toBeHidden();
+    await expect(draft.getByTestId("starter-card-guide")).toBeEnabled();
+    await tools.click();
+    await input.fill("고치던 초안");
+    await input.press("Enter");
+    await expect(draft.locator("[data-composer-submit]").first()).toBeDisabled();
+    await details.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "복구 방법" });
+    await expect(dialog).toContainText(reason);
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    await page.keyboard.press("Escape");
+    await expect(details).toBeFocused();
+    await page.unroute(policy);
+    await retry.click();
+    await expect(notice).toBeHidden();
+    await expectComposerValue(input, "고치던 초안");
+    await expect(draft.locator("[data-composer-submit]").first()).toBeEnabled();
+    expect(starts).toEqual([]);
   } finally {
     await server.stop();
   }

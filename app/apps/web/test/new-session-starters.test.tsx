@@ -365,7 +365,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
-    expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
+    expect(screen.getByText("시작 예시")).toBeTruthy();
     expect(screen.queryByTestId("starter-issue-status")).toBeNull();
 
     const guideBtn = screen.getByTestId("starter-card-guide");

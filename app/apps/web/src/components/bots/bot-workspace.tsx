@@ -990,7 +990,7 @@ function ActiveComposerVoiceSlot({
   );
 
   const button = <ComposerVoiceButton dictation={dictation} disabled={inputBlocked} />;
-  const notice = targetNotice ? <DictationTargetNotice notice={targetNotice} /> : null;
+  const notice = targetNotice?.warning ? <DictationTargetNotice notice={targetNotice} /> : null;
 
   return <>{children({ active, toolbar, button, notice })}</>;
 }

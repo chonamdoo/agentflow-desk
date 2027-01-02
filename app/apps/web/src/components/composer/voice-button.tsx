@@ -71,18 +71,13 @@ export function useDictationTargetNotice(visible: boolean): DictationTargetHint 
 }
 
 export function DictationTargetNotice({ notice }: { notice: DictationTargetHint | null }) {
-  if (!notice) return null;
+  if (!notice?.warning) return null;
   return (
     <div
       data-testid="dictation-target-notice"
-      data-tone={notice.warning ? "warning" : "info"}
+      data-tone="warning"
       title={notice.text}
-      className={cn(
-        "text-2xs leading-tight wrap-anywhere",
-        notice.warning
-          ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
-          : "px-1 pb-0.5 text-muted-foreground",
-      )}
+      className="mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-2xs leading-tight wrap-anywhere text-status-waiting"
     >
       {notice.text}
     </div>
@@ -128,6 +123,7 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
               disabled={disabled || !engine.supported || finishing}
               onClick={toggle}
               aria-label={label}
+              aria-description={targetHint}
               aria-pressed={recording}
               className={cn(
                 "relative text-muted-foreground",

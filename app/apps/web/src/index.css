@@ -3546,6 +3546,63 @@
     background: var(--sel);
   }
 
+  .new-session-body {
+    min-block-size: var(--sz-control-lg);
+    container-type: size;
+  }
+
+  .new-session-intro {
+    flex-direction: column;
+    padding-block: var(--s2u);
+  }
+
+  .new-session-body > [data-expanded] {
+    max-inline-size: 360px;
+  }
+
+  .new-session-body > [data-expanded="false"] {
+    margin-block: auto;
+  }
+
+  .new-session-content .composer-banner {
+    max-block-size: min(36dvh, calc(var(--sz-control-lg) * 4));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .new-session-content .message-dock {
+    flex-shrink: 0;
+  }
+
+  @container (height < 128px) {
+    .new-session-body > [data-expanded="false"] {
+      max-inline-size: 100%;
+    }
+
+    .new-session-intro {
+      padding-block: 0;
+      flex-direction: row;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+  }
+
+  .draft-policy > [role="status"] {
+    flex: auto;
+  }
+
+  @media (max-height: 380px) {
+    .draft-policy > [role="status"] {
+      flex: 1 1 9rem;
+    }
+  }
+
+  @media (max-width: 767.98px), (pointer: coarse) {
+    :is(.new-session-intro, .draft-policy) button {
+      min-block-size: var(--sz-control-lg);
+    }
+  }
+
   .composer-banner {
     overflow: hidden;
     border-radius: var(--r-composer) var(--r-composer) 0 0;
@@ -4865,7 +4922,7 @@
     [data-testid="new-session"][data-nara-stack-host="true"]
       [data-nara-content-slot="true"]
       [data-chat-header="true"]
-      ~ * {
+      ~ :not(.new-session-body) {
       padding-right: calc(var(--nara-rstack-w) + var(--s6u));
     }
   }
