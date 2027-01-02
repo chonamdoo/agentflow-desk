@@ -140,6 +140,7 @@ import {
   extractRoomTurnItems,
   type TurnRailItem,
 } from "@/lib/transcript/turn-rail";
+import { useRoomProgressMap } from "@/lib/turn-progress";
 import { cn } from "@/lib/utils";
 import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { useBotConversationSendStore, useBotSendPending } from "@/stores/bot-conversation-send";
@@ -2564,6 +2565,7 @@ export function BotWorkspace({
     () => (effectiveRoomId ? (rooms.find((r) => r.roomId === effectiveRoomId) ?? null) : null),
     [rooms, effectiveRoomId],
   );
+  const roomProgressByBotId = useRoomProgressMap(activeRoom?.roomId);
 
   const scope = activeRoom?.roomSendScope;
   const roomOutbox = useRoomOutbox({
@@ -7721,27 +7723,45 @@ export function BotWorkspace({
             : formatRoomReplyTargetLabel(activeRoomReplyTarget, activeRoomMembers, orderedBots);
           const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
             roomWorkingItems && roomWorkingItems.length > 0
-              ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
+              ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => {
+                  const isActiveItem = item.status === "running" || item.status === "late";
+                  const liveProgress = isActiveItem ? roomProgressByBotId[item.id] : undefined;
+                  return {
+                    ...item,
+                    progressLabel: item.progressLabel ?? liveProgress?.label ?? null,
+                    lastActivityAt: liveProgress?.heardAt ?? item.lastActivityAt,
+                  };
+                })
               : activeRoom.activeChainStatus === "running" && activeRoom.turnOwner
                 ? activeRoomMembers
                     .map((member) => botsById.get(member.botId))
                     .filter((bot): bot is BotRosterItem => bot !== undefined)
-                    .map((participant) => ({
-                      id: participant.botId,
-                      bot: {
+                    .map((participant) => {
+                      const isActiveOwner =
+                        participant.status !== "paused" &&
+                        participant.botId === activeRoom.turnOwner;
+                      const liveProgress = isActiveOwner
+                        ? roomProgressByBotId[participant.botId]
+                        : undefined;
+                      return {
                         id: participant.botId,
-                        name: participant.name,
-                        avatarSeed: participant.avatarSeed,
-                      },
-                      stage: "thinking",
-                      status:
-                        participant.status === "paused"
-                          ? "stopped"
-                          : participant.botId === activeRoom.turnOwner
-                            ? "running"
-                            : "waiting",
-                      startedAt: roomStartedAt,
-                    }))
+                        bot: {
+                          id: participant.botId,
+                          name: participant.name,
+                          avatarSeed: participant.avatarSeed,
+                        },
+                        stage: liveProgress?.hasOutput ? "writing" : "thinking",
+                        status:
+                          participant.status === "paused"
+                            ? "stopped"
+                            : isActiveOwner
+                              ? "running"
+                              : "waiting",
+                        startedAt: roomStartedAt,
+                        lastActivityAt: liveProgress?.heardAt,
+                        progressLabel: liveProgress?.label ?? null,
+                      };
+                    })
                 : [];
           const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
             (item) => item.status === "running" || item.status === "late",
@@ -9230,6 +9250,11 @@ export function BotWorkspace({
                     botId={activeBot.botId}
                     estopActive={estopActive}
                     bootHold={bootHold}
+                    readOnly={viewOnly}
+                    availableBots={orderedBots.map((b) => ({
+                      botId: b.botId,
+                      name: b.name,
+                    }))}
                     skillsState={botPinnedSkillsState}
                     availableSkills={availableBotSkills
                       .filter(

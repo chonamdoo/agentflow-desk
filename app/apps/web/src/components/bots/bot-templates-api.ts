@@ -25,7 +25,9 @@ import {
   type PackInstallPreview,
   type WorkflowDelegationProgress,
   WorkflowPredicateSchema,
+  type WorkflowRunSnapshot,
   type WorkflowRunStatus,
+  type WorkflowStepDisplayState,
   type WorkflowStepSpec,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
@@ -113,7 +115,7 @@ export class BotApiError extends Error {
   }
 }
 
-async function readJsonPayload<T>(res: Response): Promise<T> {
+export async function readJsonPayload<T>(res: Response): Promise<T> {
   const payload = (await res.json().catch(() => null)) as
     | (T & {
         readonly error?: {
@@ -675,7 +677,7 @@ type OtherWorkflowStepWeb = {
 export type WorkflowStepWeb = PredicateStepWeb | OtherWorkflowStepWeb;
 
 export interface StoredWorkflowStepWeb {
-  readonly kind: WorkflowStepSpec["kind"];
+  readonly kind: string;
   readonly stepName: string;
   readonly [key: string]: unknown;
 }
@@ -685,6 +687,7 @@ export interface WorkflowDefinitionRecordWeb {
   readonly botId: string;
   readonly version: number;
   readonly definitionSha256: string;
+  readonly behaviorSha256?: string;
   readonly name: string;
   readonly description: string;
   readonly enabled: boolean;
@@ -713,6 +716,7 @@ export interface WorkflowRunRecordWeb {
   readonly stateJson?: string;
   readonly stateSha256?: string;
   readonly updatedAt: number;
+  readonly runNumber?: number | null;
   readonly delegation?: WorkflowDelegationProgress;
   readonly verifiedStepIndexes?: readonly number[];
 }
@@ -726,10 +730,19 @@ export interface WorkflowStepExecutionOutputWeb {
 }
 
 export interface WorkflowStepExecutionWeb {
+  readonly workflowRunId?: string;
   readonly stepIndex: number;
+  readonly nodeId?: string;
   readonly attempt: number;
+  readonly stepName?: string;
   readonly kind: string;
   readonly status: string;
+  readonly displayState?: WorkflowStepDisplayState;
+  readonly outputKey?: string | null;
+  readonly inputSummary?: string;
+  readonly outputSummary?: string;
+  readonly reasonCode?: string | null;
+  readonly branchCount?: number;
   readonly llmCalls: number;
   readonly outputJson: string;
   readonly output?: WorkflowStepExecutionOutputWeb;
@@ -761,7 +774,7 @@ export async function listBotWorkflowDefinitions(
   return Array.isArray(payload?.workflows) ? payload.workflows : [];
 }
 
-function serializeWorkflowSteps(steps: readonly WorkflowStepWeb[]): WorkflowStepWeb[] {
+function serializeWorkflowSteps(steps: readonly StoredWorkflowStepWeb[]): StoredWorkflowStepWeb[] {
   return steps.map((step) => {
     if (step.kind !== "check" && step.kind !== "decide_rule") {
       return step;
@@ -782,7 +795,7 @@ export async function createBotWorkflowDefinition(
     readonly enabled?: boolean;
     readonly trigger?: WorkflowTriggerWeb;
     readonly skillIds?: readonly string[];
-    readonly steps: readonly WorkflowStepWeb[];
+    readonly steps: readonly StoredWorkflowStepWeb[];
   },
 ): Promise<WorkflowDefinitionRecordWeb> {
   const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/workflows`, {
@@ -807,7 +820,7 @@ export async function patchBotWorkflowDefinition(
     readonly enabled?: boolean;
     readonly trigger?: WorkflowTriggerWeb;
     readonly skillIds?: readonly string[];
-    readonly steps?: readonly WorkflowStepWeb[];
+    readonly steps?: readonly StoredWorkflowStepWeb[];
   },
 ): Promise<WorkflowDefinitionRecordWeb> {
   const res = await fetch(
@@ -899,6 +912,7 @@ export async function listBotWorkflowRuns(botId?: string): Promise<WorkflowRunRe
 
 export async function getBotWorkflowRunSteps(runId: string): Promise<{
   readonly workflowRun: WorkflowRunRecordWeb;
+  readonly snapshot?: WorkflowRunSnapshot | null;
   readonly steps: readonly WorkflowStepExecutionWeb[];
   readonly handoffs: readonly WorkflowHandoffWeb[];
 }> {

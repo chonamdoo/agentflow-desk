@@ -4,6 +4,7 @@ import {
   ExecutionDecision,
   InboxItem,
   ModelInfo,
+  OmittedModelReasonSummary,
   PolicySurface,
   Project,
   ProviderCapabilities,
@@ -165,6 +166,38 @@ function sanitizeProviderCapabilitiesFailClosed(
       continue;
     }
     if (key === "discoveryError") {
+      if (typeof val === "string" || val === null) cleaned[key] = val;
+      else unreadable += 1;
+      continue;
+    }
+    if (key === "discoveryFailureKind") {
+      if ((typeof val === "string" && val.length > 0) || val === null) cleaned[key] = val;
+      else unreadable += 1;
+      continue;
+    }
+    if (key === "omittedModelCount") {
+      if (typeof val === "number" && Number.isInteger(val) && val >= 0) cleaned[key] = val;
+      else unreadable += 1;
+      continue;
+    }
+    if (key === "omittedModelReasons") {
+      if (Array.isArray(val)) {
+        const validReasons = val
+          .map((item) => OmittedModelReasonSummary.safeParse(item))
+          .filter((parsed) => parsed.success)
+          .map((parsed) => parsed.data);
+        if (validReasons.length === val.length) {
+          cleaned[key] = validReasons;
+        } else {
+          if (validReasons.length > 0) cleaned[key] = validReasons;
+          unreadable += val.length - validReasons.length;
+        }
+      } else {
+        unreadable += 1;
+      }
+      continue;
+    }
+    if (key === "fetchedAt") {
       if (typeof val === "string" || val === null) cleaned[key] = val;
       else unreadable += 1;
       continue;

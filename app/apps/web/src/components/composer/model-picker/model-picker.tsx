@@ -37,6 +37,7 @@ import {
   useSnapshotDiagnosticsStore,
 } from "@/stores/snapshot-diagnostics";
 import { isCustom, withCustomModels } from "./custom";
+import { resolveProviderDiscoverySummary } from "./discovery-status";
 import { EffortColumn, focusEffort } from "./effort-column";
 import { isHidden, visibleRows } from "./hidden";
 import {
@@ -620,12 +621,21 @@ function ConnectedModelPicker({
     !searching && tab?.kind === "provider"
       ? resolveProviderDroppedInfo(tab.provider, droppedModelsByProvider)
       : null;
+  const tabServerDiscovery =
+    !searching && tab?.kind === "provider"
+      ? resolveProviderDiscoverySummary(tab.provider.capabilities, lang)
+      : { kind: "none" as const };
   const shownDropped = resolveProviderDroppedInfo(provider, droppedModelsByProvider);
   const connectionNotice =
     !searching && tab?.kind === "provider"
       ? providerConnectionNotice(tab.provider, tab.availability, effectiveAccounts, {
           allModelsDropped: tabDropped?.allDropped ?? false,
         })
+      : null;
+  const tabServerOmittedNotice =
+    tabServerDiscovery.kind === "partial_omitted" ||
+    (tabServerDiscovery.kind === "all_omitted" && connectionNotice?.omittedCount === undefined)
+      ? tabServerDiscovery
       : null;
   const fallbackDefaultModel = tab?.kind === "provider" ? tab.provider.models[0] : undefined;
   const tabHasExplicitDefault =
@@ -651,6 +661,7 @@ function ConnectedModelPicker({
       : null;
   const hasInlineNotice = Boolean(
     (tab?.kind === "provider" && connectionNotice) ||
+      tabServerOmittedNotice ||
       tabDropped ||
       defaultChangedMessage ||
       missingSavedModelMessage,
@@ -663,6 +674,19 @@ function ConnectedModelPicker({
           notice={connectionNotice}
           onNavigate={navigateToConnection}
         />
+      )}
+      {tabServerOmittedNotice && (
+        <p
+          role="status"
+          data-testid="model-picker-omitted-models-notice"
+          data-discovery-kind={tabServerOmittedNotice.kind}
+          data-omitted-count={tabServerOmittedNotice.omittedCount}
+          className="mb-1.5 rounded-md border border-[var(--line)] bg-[var(--s2)] px-2.5 py-1.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+        >
+          {tabServerOmittedNotice.reasonsText
+            ? `${tabServerOmittedNotice.title} · ${tabServerOmittedNotice.reasonsText}`
+            : tabServerOmittedNotice.title}
+        </p>
       )}
       {tabDropped && tabDropped.count > 0 && (
         <p

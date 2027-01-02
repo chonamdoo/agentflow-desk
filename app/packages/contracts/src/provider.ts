@@ -6,6 +6,32 @@ import { ApprovalDecider, ApprovalDecision } from "./items";
  * What a provider can do (§7.1). The UI and orchestration read these flags and never branch
  * on the provider id (Principle 5).
  */
+export const KNOWN_OMITTED_MODEL_REASONS = [
+  "invalid_entry",
+  "empty_id",
+  "invalid_id",
+  "duplicate_id",
+  "unsupported_model",
+  "policy_blocked",
+] as const;
+export type KnownOmittedModelReason = (typeof KNOWN_OMITTED_MODEL_REASONS)[number];
+
+export const OmittedModelReasonSummary = z.object({
+  reason: z.string().min(1),
+  count: z.int().nonnegative(),
+  samples: z.array(z.string()).optional(),
+});
+export type OmittedModelReasonSummary = z.infer<typeof OmittedModelReasonSummary>;
+
+export const KNOWN_DISCOVERY_FAILURE_KINDS = [
+  "auth_required",
+  "all_omitted",
+  "unavailable",
+] as const;
+export type KnownDiscoveryFailureKind = (typeof KNOWN_DISCOVERY_FAILURE_KINDS)[number];
+export const DiscoveryFailureKind = z.string().min(1);
+export type DiscoveryFailureKind = KnownDiscoveryFailureKind | (string & {});
+
 export const ProviderCapabilities = z.object({
   resume: z.boolean().default(false),
   steer: z.boolean().default(false),
@@ -53,6 +79,10 @@ export const ProviderCapabilities = z.object({
   compact: z.boolean().optional(),
   discoveryStatus: z.enum(["live", "pending", "failed"]).optional().catch(undefined),
   discoveryError: z.string().nullable().optional().catch(undefined),
+  discoveryFailureKind: DiscoveryFailureKind.nullable().optional().catch(undefined),
+  omittedModelCount: z.int().nonnegative().optional().catch(undefined),
+  omittedModelReasons: z.array(OmittedModelReasonSummary).optional().catch(undefined),
+  fetchedAt: z.string().nullable().optional().catch(undefined),
   /**
    * The provider reports each MCP server's live state while the session runs (connected,
    * starting, failed, needs sign-in, disabled) as `session.updated.mcpServers`. False or absent:

@@ -10,6 +10,7 @@ import type {
 import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { aliasFor, DEFAULT_MODEL_ID } from "./alias";
+import { resolveProviderDiscoverySummary } from "./discovery-status";
 
 const isKoLocale = () => useLocaleStore.getState().language === "ko";
 
@@ -308,6 +309,8 @@ export interface ProviderConnectionNotice {
   reason: string;
   detail: string | null;
   command: string | null;
+  failureKind?: string;
+  omittedCount?: number;
   primaryAction: { label: string; target: ProviderConnectionTarget };
   secondaryAction?: { label: string; target: ProviderConnectionTarget };
 }
@@ -351,15 +354,24 @@ export function providerConnectionNotice(
       ? matchingAccounts[0]
       : undefined;
 
+  const discoverySummary = resolveProviderDiscoverySummary(
+    provider.capabilities,
+    isKo ? "ko" : "en",
+  );
+  const discoveryFailureKind =
+    "failureKind" in discoverySummary ? discoverySummary.failureKind : undefined;
+
   if (!availability.ready) {
     const needsAuth =
       availability.reason === "Not signed in" ||
       availability.reason === "로그인 필요" ||
+      discoverySummary.kind === "auth_required" ||
       Boolean(firstUnreadyAccount);
     return {
       reason: availability.reason ?? (isKo ? "준비되지 않음" : "Not ready"),
       detail: availability.detail,
       command: availability.command,
+      failureKind: discoveryFailureKind,
       primaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
       ...(needsAuth
         ? {
@@ -384,6 +396,7 @@ export function providerConnectionNotice(
           ? "이 프로바이더를 사용하려면 계정을 연결하거나 다시 인증하세요."
           : "Connect or re-authenticate an account to use this provider."),
       command: null,
+      failureKind: discoveryFailureKind,
       primaryAction: {
         label: needsConnect
           ? isKo
@@ -395,6 +408,47 @@ export function providerConnectionNotice(
         target: "providers",
       },
       secondaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
+    };
+  }
+
+  if (discoverySummary.kind === "auth_required") {
+    return {
+      reason: discoverySummary.title,
+      detail: discoverySummary.detail,
+      command: null,
+      failureKind: discoverySummary.failureKind,
+      primaryAction: {
+        label: isKo ? "계정 연결" : "Connect account",
+        target: "providers",
+      },
+      secondaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
+    };
+  }
+  if (discoverySummary.kind === "all_omitted") {
+    return {
+      reason: discoverySummary.title,
+      detail: discoverySummary.detail,
+      command: null,
+      failureKind: discoverySummary.failureKind,
+      omittedCount: discoverySummary.omittedCount,
+      primaryAction: {
+        label: isKo ? "모델 설정 열기" : "Open provider settings",
+        target: "providers",
+      },
+      secondaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
+    };
+  }
+  if (discoverySummary.kind === "unavailable") {
+    return {
+      reason: discoverySummary.title,
+      detail: discoverySummary.detail,
+      command: null,
+      failureKind: discoverySummary.failureKind,
+      primaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
+      secondaryAction: {
+        label: isKo ? "계정 연결" : "Connect account",
+        target: "providers",
+      },
     };
   }
 

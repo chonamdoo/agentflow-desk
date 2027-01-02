@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { resolveProviderDiscoverySummary } from "@/components/composer/model-picker/discovery-status";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,6 +35,7 @@ import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useLocaleStore } from "@/stores/locale";
 import type { ExecuteAf } from "./af-card-actions";
 import { useAfKitUpgrade } from "./af-composition-helpers";
 import {
@@ -194,7 +196,14 @@ export function resolveAfModelListState(
     (p) => normalizeAfStartProvider(p.id, providerDescriptors) === normalized,
   );
   const status = provider?.capabilities.discoveryStatus;
-  const detail = provider?.capabilities.discoveryError?.trim() || null;
+  const lang = useLocaleStore.getState().language === "ko" ? "ko" : "en";
+  const discovery = resolveProviderDiscoverySummary(provider?.capabilities, lang);
+  const detail =
+    discovery.kind === "auth_required" ||
+    discovery.kind === "all_omitted" ||
+    discovery.kind === "unavailable"
+      ? `${discovery.title}${discovery.detail ? ` · ${discovery.detail}` : ""}`
+      : provider?.capabilities.discoveryError?.trim() || null;
   if (status === "failed") return { kind: "unavailable", detail };
   if (status === "pending") return { kind: "loading" };
   if (resolveAfProviderModels(runnerProviders, providerId, providerDescriptors).length > 0) {

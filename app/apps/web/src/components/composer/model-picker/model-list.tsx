@@ -31,6 +31,8 @@ export function SetupNotice({
     <div
       className="mb-1.5 flex flex-col items-start gap-1 rounded-md border border-status-waiting/25 bg-status-waiting/[0.06] px-2.5 py-2 text-xs"
       data-picker-notice
+      data-discovery-failure-kind={notice.failureKind}
+      data-omitted-count={notice.omittedCount}
     >
       <p className="flex items-center gap-1.5 font-medium text-foreground">
         <TriangleAlert className="size-3.5 text-status-waiting" aria-hidden />
@@ -244,7 +246,10 @@ function Row({
           onClick={() => onToggleFavorite(row)}
         >
           <Star
-            className={cn("size-3", favorite ? "fill-current text-[var(--fg)]" : "text-[var(--fg3)]")}
+            className={cn(
+              "size-3",
+              favorite ? "fill-current text-[var(--fg)]" : "text-[var(--fg3)]",
+            )}
             aria-hidden
           />
         </RowAction>
@@ -353,9 +358,7 @@ export function ModelList({
         {notice}
         {rows.length === 0 && !hiddenToggle?.count && (query || empty !== "") ? (
           <CommandPrimitive.Empty className="px-3 py-6 text-center text-xs text-muted-foreground">
-            {query
-              ? t("composer.model.noMatch", { query })
-              : (empty ?? t("composer.model.empty"))}
+            {query ? t("composer.model.noMatch", { query }) : (empty ?? t("composer.model.empty"))}
           </CommandPrimitive.Empty>
         ) : rows.length > 0 ? (
           rows.map((row) => (
