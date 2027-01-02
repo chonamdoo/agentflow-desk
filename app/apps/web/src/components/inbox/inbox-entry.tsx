@@ -14,6 +14,7 @@ import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warni
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
+import { findPlanBeforeApproval } from "@/components/thread/cards/plan-approval-card";
 import { QuestionCard } from "@/components/thread/cards/question-card";
 import { Markdown } from "@/components/thread/markdown";
 import { AuthoritySummary } from "@/components/ui/authority";
@@ -40,18 +41,6 @@ import { FactoryInboxCard, factoryInboxKind, isFactoryNotice } from "./factory-i
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
 import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
-
-function planBefore(transcript: TranscriptState, itemId: string): string | undefined {
-  const entry = transcript.items[itemId];
-  if (!entry) return undefined;
-  const ids = transcript.threads[entry.threadId]?.itemIds ?? [];
-  for (let i = ids.indexOf(itemId) - 1; i >= 0; i--) {
-    const before = transcript.items[ids[i] ?? ""];
-    if (!before || before.turnId !== entry.turnId) return undefined;
-    if (before.item.kind === "plan") return before.item.text;
-  }
-  return undefined;
-}
 
 function MirroredFallback({ item }: { item: InboxItem }) {
   const invisibleCount = countInvisibleControlChars([item.title, item.body]);
@@ -137,7 +126,7 @@ function MirroredTranscriptRequest({
   if (mirrored?.kind === "approval_request") {
     const plan =
       mirrored.action === "plan" && item.itemId && source
-        ? planBefore(source, item.itemId)
+        ? findPlanBeforeApproval(source, item.itemId)
         : undefined;
     return (
       <ApprovalCard

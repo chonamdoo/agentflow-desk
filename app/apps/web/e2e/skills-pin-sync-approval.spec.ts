@@ -1164,14 +1164,165 @@ test("#5170 withdrawn bot skill shows badge, reason, and replacement in pinned s
   const withdrawnOption = page.getByRole("option", { name: /\/skill:grilling/ });
   await expect(withdrawnOption).toHaveAttribute("aria-disabled", "true");
 
+  await withdrawnOption.click({ force: true });
+  await expect(botEditor).toHaveText("/skill:gr");
+  await botEditor.press("Enter");
+  await expect(botEditor).toHaveText("/skill:gr");
+  await botEditor.press("Tab");
+  await expect(botEditor).toHaveText("/skill:gr");
+
   if (shotDir) {
-    for (const theme of ["light", "dark"] as const) {
-      await applyTheme(theme);
-      await page.screenshot({
-        path: join(shotDir, `bot-withdrawn-slash-1280x800-${theme}.png`),
-        animations: "disabled",
-      });
+    for (const [width, height, label] of [
+      [1280, 800, "1280x800"],
+      [320, 640, "320x640"],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(theme);
+        await expect(slashBadge).toBeVisible();
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+          ),
+        ).toBe(true);
+        await page.screenshot({
+          path: join(shotDir, `bot-withdrawn-slash-${label}-${theme}.png`),
+          animations: "disabled",
+        });
+      }
     }
+    await page.setViewportSize({ width: 1280, height: 800 });
     await applyTheme("light");
   }
+
+  const wfCreateRes = await page.request.fetch(
+    `${server.url}/api/bots/${encodeURIComponent(botId)}/workflows`,
+    {
+      method: "POST",
+      headers: auth(),
+      data: {
+        name: "Legacy withdrawn workflow",
+        description: "Created before grilling was withdrawn",
+        enabled: true,
+        trigger: { type: "manual" },
+        skillIds: [],
+        steps: [
+          {
+            kind: "check",
+            stepName: "check_1",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "check_1",
+          },
+        ],
+      },
+    },
+  );
+  expect(wfCreateRes.status(), await wfCreateRes.text()).toBeLessThan(300);
+  const createdWf = (await wfCreateRes.json()) as {
+    workflow?: { workflowId: string };
+    workflowId?: string;
+  };
+  const legacyWorkflowId = createdWf.workflow?.workflowId ?? createdWf.workflowId ?? "";
+  expect(legacyWorkflowId).toBeTruthy();
+
+  const wfDb = new DatabaseSync(join(server.home, "agentflow.db"));
+  try {
+    wfDb.exec("PRAGMA busy_timeout = 5000");
+    wfDb
+      .prepare(
+        `UPDATE workflow_definitions SET skill_ids_json = '["grilling"]' WHERE workflow_id = ?`,
+      )
+      .run(legacyWorkflowId);
+  } finally {
+    wfDb.close();
+  }
+
+  await page.goto(`${server.url}/bots/${encodeURIComponent(botId)}`);
+  const openWorkflowDisclosure = async () => {
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    const inspector = page.getByTestId("bot-inspector");
+    if (!(await inspector.isVisible())) {
+      const settingsBtn = page.getByTestId("bot-guidance-settings-btn");
+      if (await settingsBtn.isVisible().catch(() => false)) {
+        await settingsBtn.click();
+      } else {
+        await page.getByTestId("ambient-actions").click();
+        await page.getByTestId("toggle-inspector-btn").click();
+      }
+    }
+    await expect(inspector).toBeVisible();
+    const disclosure = page.getByTestId("inspector-disclosure-workflows");
+    await expect(disclosure).toBeVisible();
+    if ((await disclosure.getAttribute("open")) === null) {
+      await disclosure.locator("summary").click();
+    }
+  };
+  await openWorkflowDisclosure();
+  await page.getByTestId("workflow-create-btn").click();
+  await expect(page.getByTestId("workflow-editor-panel")).toBeVisible();
+  const newWfWithdrawnBtn = page.getByTestId("workflow-skill-toggle-grilling");
+  await expect(newWfWithdrawnBtn).toBeDisabled();
+  await expect(newWfWithdrawnBtn).toContainText("철회됨");
+
+  if (shotDir) {
+    for (const [width, height, label] of [
+      [1280, 800, "1280x800"],
+      [320, 640, "320x640"],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(theme);
+        if (width < 768) {
+          await openWorkflowDisclosure();
+        }
+        const btn = page.getByTestId("workflow-skill-toggle-grilling");
+        await expect(btn).toBeVisible();
+        await btn.evaluate((el) => el.scrollIntoView({ block: "center" }));
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+          ),
+        ).toBe(true);
+        await page.screenshot({
+          path: join(shotDir, `workflow-builder-withdrawn-${label}-${theme}.png`),
+          animations: "disabled",
+        });
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await applyTheme("light");
+  }
+
+  await page.goto(`${server.url}/bots/${encodeURIComponent(botId)}`);
+  await openWorkflowDisclosure();
+  const legacyWfName = page.getByTestId(`workflow-name-${legacyWorkflowId}`);
+  await expect(legacyWfName).toBeVisible();
+  await legacyWfName
+    .locator("xpath=ancestor::div[contains(@class,'flex-wrap')][1]")
+    .getByRole("button", { name: "편집" })
+    .click();
+  await expect(page.getByTestId("workflow-editor-panel")).toBeVisible();
+  const editWfWithdrawnBtn = page.getByTestId("workflow-skill-toggle-grilling");
+  await expect(editWfWithdrawnBtn).toBeEnabled();
+  await editWfWithdrawnBtn.click();
+  await expect(editWfWithdrawnBtn).toBeDisabled();
+  const saveWfPromise = page.waitForResponse(
+    (r) =>
+      new URL(r.url()).pathname ===
+        `/api/bots/${encodeURIComponent(botId)}/workflows/${encodeURIComponent(legacyWorkflowId)}` &&
+      (r.request().method() === "PUT" || r.request().method() === "PATCH"),
+  );
+  await page.getByTestId("workflow-save-btn").click();
+  expect((await saveWfPromise).status()).toBeLessThan(300);
+
+  const wfListRes = await page.request.fetch(
+    `${server.url}/api/bots/${encodeURIComponent(botId)}/workflows`,
+    { headers: auth() },
+  );
+  expect(wfListRes.status()).toBe(200);
+  const wfListBody = (await wfListRes.json()) as {
+    workflows: Array<{ workflowId: string; skillIds: string[] }>;
+  };
+  const updatedWf = wfListBody.workflows.find((w) => w.workflowId === legacyWorkflowId);
+  expect(updatedWf?.skillIds).toEqual([]);
 });

@@ -88,11 +88,7 @@ import {
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
 import { SideChatMenuItem } from "./side-chat-item";
-import {
-  extractInlineSlashSkills,
-  hasUnappliedTrailingSlashSkill,
-  stripInlineSlashSkills,
-} from "./skill-selection";
+import { hasUnappliedTrailingSlashSkill, promoteInlineSlashSkills } from "./skill-selection";
 import {
   COMPACT_FOCUS_MAX_BYTES,
   measureCompactFocusBytes,
@@ -122,6 +118,7 @@ export function Composer({
   selectedSkills,
   onRemoveSkill,
   onPromoteInlineSkills,
+  canPromoteSkill,
   followup,
   focusOnMount,
   newConversation = false,
@@ -145,6 +142,7 @@ export function Composer({
   selectedSkills?: readonly string[];
   onRemoveSkill?: (skillId: string) => void;
   onPromoteInlineSkills?: (skillIds: readonly string[], nextText: string) => void;
+  canPromoteSkill?: (skillId: string) => boolean;
   followup?: FollowupControl;
   focusOnMount?: boolean;
   newConversation?: boolean;
@@ -306,7 +304,9 @@ export function Composer({
   };
 
   const hasUnappliedSlash = hasUnappliedTrailingSlashSkill(draft.text);
-  const inlineSlashSkills = hasUnappliedSlash ? extractInlineSlashSkills(draft.text) : [];
+  const inlinePromotion = hasUnappliedSlash
+    ? promoteInlineSlashSkills(draft.text, selectedSkills ?? [], canPromoteSkill)
+    : null;
   const hasSelectedSkills = Boolean(selectedSkills && selectedSkills.length > 0);
   const skillBanner =
     hasUnappliedSlash || hasSelectedSkills ? (
@@ -322,14 +322,20 @@ export function Composer({
                 ? "슬래시 스킬을 연달아 쓰면 첫 항목만 고정되고 두 번째 이후는 적용되지 않아요. 선택한 스킬로 옮기면 모두 한 번씩 전달됩니다."
                 : "슬래시 스킬은 맨 앞 1개만 고정돼요. 두 번째 슬래시 스킬은 적용되지 않고 일반 글로 전송됩니다."}
             </span>
-            {onPromoteInlineSkills && inlineSlashSkills.length > 0 ? (
+            {onPromoteInlineSkills &&
+            inlinePromotion &&
+            (inlinePromotion.promotedSkills.length > 0 ||
+              inlinePromotion.nextText !== draft.text) ? (
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
                 data-testid="composer-promote-slash-skills-btn"
                 onClick={() =>
-                  onPromoteInlineSkills(inlineSlashSkills, stripInlineSlashSkills(draft.text))
+                  onPromoteInlineSkills(
+                    inlinePromotion.nextSelectedSkills,
+                    inlinePromotion.nextText,
+                  )
                 }
               >
                 선택한 스킬로 옮기기

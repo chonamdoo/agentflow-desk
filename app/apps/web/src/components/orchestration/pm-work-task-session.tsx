@@ -355,27 +355,47 @@ export function WorkTaskSessionBar({
         </div>
 
         {task && parentSessionId && limitStopped ? (
-          <Button
-            type="button"
-            variant="default"
-            size="xs"
-            data-testid="work-task-session-continue"
-            disabled={!canMutate || !task.canResume || actionMutation.isPending}
-            onClick={() => {
-              if (!canMutate || !task.canResume || actionMutation.isPending) return;
-              actionMutation.mutate({
-                mode: "resume",
-                targetParentId: parentSessionId,
-                targetTaskId: task.id,
-                targetSessionId: session.id,
-                guard: captureConnectionResponseGuard(),
-              });
-            }}
-            className="min-h-8 shrink-0 pointer-coarse:min-h-11"
-          >
-            <Play className="size-3" aria-hidden="true" />
-            <span>이어 하기</span>
-          </Button>
+          (() => {
+            const continueBlockedReason = !task.canResume
+              ? task.waitingFor.length > 0 || task.status === "needs_review"
+                ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
+                : "지금은 이어 할 수 없는 상태예요"
+              : null;
+            return (
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {continueBlockedReason ? (
+                  <span
+                    data-testid="work-task-session-continue-reason"
+                    className="text-[length:var(--t-3xs)] text-[var(--fg3)]"
+                  >
+                    {continueBlockedReason}
+                  </span>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  data-testid="work-task-session-continue"
+                  disabled={!canMutate || !task.canResume || actionMutation.isPending}
+                  title={continueBlockedReason ?? undefined}
+                  onClick={() => {
+                    if (!canMutate || !task.canResume || actionMutation.isPending) return;
+                    actionMutation.mutate({
+                      mode: "resume",
+                      targetParentId: parentSessionId,
+                      targetTaskId: task.id,
+                      targetSessionId: session.id,
+                      guard: captureConnectionResponseGuard(),
+                    });
+                  }}
+                  className="min-h-8 shrink-0 pointer-coarse:min-h-11"
+                >
+                  <Play className="size-3" aria-hidden="true" />
+                  <span>이어 하기</span>
+                </Button>
+              </div>
+            );
+          })()
         ) : task && parentSessionId && (task.canPause || task.canResume) ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>

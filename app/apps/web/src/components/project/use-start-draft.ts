@@ -645,6 +645,8 @@ export function useStartDraft(
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
         null,
+        queryClient.getQueryData<Snapshot>(snapshotKey)?.providers,
+        submitted.options.pinnedSkills,
       );
     }
     if (isClientDisconnected()) throw createOfflineApiError();

@@ -1049,6 +1049,7 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
       insertTurn.run(sid, "turn-plan-empty", threadId, nowIso, nowIso);
       insertTurn.run(sid, "turn-plan-stop", threadId, nowIso, nowIso);
       insertTurn.run(sid, "turn-plan-approve", threadId, nowIso, nowIso);
+      insertTurn.run(sid, "turn-plan-toolinput", threadId, nowIso, nowIso);
 
       const insertItem = db.prepare(
         `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
@@ -1160,6 +1161,27 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
         nowIso,
         nowIso,
       );
+      insertItem.run(
+        sid,
+        "approval-toolinput-plan",
+        threadId,
+        "turn-plan-toolinput",
+        16,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-toolinput-plan",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-plan-toolinput",
+          action: "plan",
+          title: "Plan approval (toolInput only)",
+          toolInput: { plan: "1. 단독 \u202E검토\n2. 배포 실행" },
+          options: ["allow_once", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
 
       const insertInbox = db.prepare(
         `INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at)
@@ -1209,13 +1231,29 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
     await expect(inboxValidPlan.getByTestId("plan-approval-invisible-chars-warning")).toBeVisible();
     await expect(inboxValidPlan).toContainText("<U+202E>");
 
+    await inboxValidPlan.click();
+    const inboxDetail = page.getByTestId("approval-review-detail");
+    await expect(inboxDetail).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-empty-blocked")).toHaveCount(0);
+    await expect(inboxDetail.getByTestId("plan-approval-body")).toContainText("<U+202E>");
+    await expect(inboxDetail.getByTestId("plan-approval-invisible-chars-warning")).toBeVisible();
+    await expect(inboxDetail.getByTestId("plan-approval-approve-btn")).toBeEnabled();
+
     await page.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`);
     await expect(page.getByTestId("plan-card-empty-notice")).toBeVisible();
     await expect(page.getByTestId("plan-card-invisible-chars-warning")).toBeVisible();
     await expect(page.getByTestId("plan-card-plan-valid-2")).toContainText("<U+202E>");
 
     const planCards = page.getByTestId("plan-approval");
-    await expect(planCards).toHaveCount(3);
+    await expect(planCards).toHaveCount(4);
+
+    const toolInputOnlyApproval = planCards.nth(3);
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-empty-blocked")).toHaveCount(0);
+    await expect(
+      toolInputOnlyApproval.getByTestId("plan-approval-invisible-chars-warning"),
+    ).toBeVisible();
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-body")).toContainText("<U+202E>");
+    await expect(toolInputOnlyApproval.getByTestId("plan-approval-approve-btn")).toBeEnabled();
 
     const emptyApproval = planCards.nth(0);
     await expect(emptyApproval.getByTestId("plan-approval-empty-blocked")).toBeVisible();
@@ -1234,6 +1272,9 @@ test("#5196 empty plan blocks approval and 3-way plan exit actions (approve, rev
         for (const theme of ["light", "dark"] as const) {
           await applyR2Theme(api, page, theme);
           await emptyApproval.scrollIntoViewIfNeeded();
+          await expect(emptyApproval.getByTestId("plan-approval-empty-blocked")).toBeVisible();
+          await expect(emptyApproval.getByTestId("plan-approval-approve-btn")).toBeVisible();
+          await page.waitForTimeout(250);
           expect(
             await page.evaluate(
               () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,

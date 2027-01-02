@@ -13,9 +13,26 @@ import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
+import type { TranscriptState } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useWriteBlockedReason } from "@/lib/view-only";
 import { Markdown } from "../markdown";
+
+export function findPlanBeforeApproval(
+  transcript: TranscriptState | undefined,
+  itemId: string | null | undefined,
+): string | undefined {
+  if (!transcript || !itemId) return undefined;
+  const entry = transcript.items[itemId];
+  if (!entry) return undefined;
+  const ids = transcript.threads[entry.threadId]?.itemIds ?? [];
+  for (let i = ids.indexOf(itemId) - 1; i >= 0; i -= 1) {
+    const before = transcript.items[ids[i] ?? ""];
+    if (!before || before.turnId !== entry.turnId) return undefined;
+    if (before.item.kind === "plan") return before.item.text;
+  }
+  return undefined;
+}
 
 type PlanAnswer =
   | { readonly kind: "approve" }
@@ -50,8 +67,7 @@ export function isEmptyPlanBody(text: string | null | undefined): boolean {
   return false;
 }
 
-function resolvePlanBody(plan: string | undefined, item: ItemOf<"approval_request">): string {
-  if (typeof plan === "string") return plan;
+function resolveToolInputPlanBody(item: ItemOf<"approval_request">): string {
   const input = item.toolInput;
   if (typeof input === "string") return input;
   if (input !== null && typeof input === "object" && !Array.isArray(input)) {
@@ -69,12 +85,14 @@ export function PlanApprovalCard({
   sessionId,
   compact = false,
   plan,
+  showPlanBody = false,
   disconnected,
 }: {
   item: ItemOf<"approval_request">;
   sessionId: string;
   compact?: boolean;
   plan?: string;
+  showPlanBody?: boolean;
   disconnected?: boolean;
 }) {
   const { lang, t } = useI18n();
@@ -83,8 +101,17 @@ export function PlanApprovalCard({
   const blockedReason = useWriteBlockedReason(disconnected);
   const inFlightRef = useRef(false);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const resolvedPlan = resolvePlanBody(plan, item);
+  const planFromTimeline = typeof plan === "string" && !isEmptyPlanBody(plan) ? plan : undefined;
+  const resolvedPlan =
+    planFromTimeline ??
+    (() => {
+      const fromToolInput = resolveToolInputPlanBody(item);
+      if (!isEmptyPlanBody(fromToolInput)) return fromToolInput;
+      return typeof plan === "string" ? plan : fromToolInput;
+    })();
   const planEmpty = isEmptyPlanBody(resolvedPlan);
+  const hasPrecedingPlanCard = !compact && !showPlanBody && planFromTimeline !== undefined;
+  const showInlinePlanPreview = !planEmpty && !hasPrecedingPlanCard;
 
   const decide = useMutation({
     networkMode: "always",
@@ -202,13 +229,16 @@ export function PlanApprovalCard({
               선택하세요.
             </span>
           </div>
-        ) : compact ? (
+        ) : showInlinePlanPreview ? (
           <>
             <InvisibleCharsWarning
               count={countInvisibleControlChars([resolvedPlan])}
               testId="plan-approval-invisible-chars-warning"
             />
-            <div className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin">
+            <div
+              data-testid="plan-approval-body"
+              className="max-h-48 shrink-0 overflow-y-auto rounded-lg bg-[var(--sunk,var(--surface))] px-3 py-2 scroll-thin"
+            >
               <Markdown visualizeInvisibleChars>{resolvedPlan}</Markdown>
             </div>
           </>

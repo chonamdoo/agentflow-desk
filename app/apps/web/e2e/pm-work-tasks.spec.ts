@@ -132,7 +132,7 @@ function pmWorkTasksProvider() {
       '    reply = shared ? "포스터 담당에게 요청하신 금요일 일정을 확인했어요." : "담당자 변경이 전달되지 않았어요.";',
       "} else if (servers.afdesk_work_items) {",
       "  const failFlag = process.env.AF_B4_COPY_FAIL_MARKER;",
-      '  if (failFlag && said.includes("광고 문구 초안을 써 줘")) {',
+      '  if (failFlag && (said.includes("광고 문구 초안을 써 줘") || prompt.includes("광고 문구 초안을 써 줘"))) {',
       '    const { existsSync, writeFileSync } = await import("node:fs");',
       "    if (!existsSync(failFlag)) {",
       '      writeFileSync(failFlag, "failed-once");',
@@ -780,19 +780,71 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     await expect(page.getByTestId("pm-team-stop-reason")).toContainText("시간 상한 도달");
     await expect(page.getByTestId("pm-team-children-counts")).toContainText("확인할 수 없음 1");
     await expect(page.getByTestId("pm-team-continue-btn")).toHaveText(/이어 하기/);
+    await expect(page.getByText(/1\/2 실행 중/)).toHaveCount(0);
 
     const zeroShotDir = process.env.AF_B4_SCREENSHOT_DIR;
     if (zeroShotDir) {
       mkdirSync(zeroShotDir, { recursive: true });
-      for (const theme of ["light", "dark"] as const) {
-        await applyTheme(theme);
-        await page.screenshot({
-          path: join(zeroShotDir, `pm-team-zero-tasks-1280x800-${theme}.png`),
-          animations: "disabled",
-        });
+      for (const [width, height, label] of [
+        [1280, 800, "1280x800"],
+        [320, 640, "320x640"],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(theme);
+          if (width < 768) {
+            const cardVisible = await page
+              .getByTestId("pm-team-summary-card")
+              .isVisible()
+              .catch(() => false);
+            if (!cardVisible) {
+              const mobileTrigger = page.getByTestId("pm-work-tasks-mobile-trigger");
+              if (await mobileTrigger.isVisible().catch(() => false)) {
+                await mobileTrigger.click();
+              }
+            }
+          }
+          await expect(page.getByTestId("pm-team-summary-card")).toBeVisible();
+          expect(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            ),
+          ).toBe(true);
+          await page.screenshot({
+            path: join(zeroShotDir, `pm-team-zero-tasks-${label}-${theme}.png`),
+            animations: "disabled",
+          });
+        }
       }
+      await page.setViewportSize({ width: 1280, height: 800 });
       await applyTheme("light");
     }
+
+    const teamResumePromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname ===
+          `/api/sessions/${encodeURIComponent(pmSessionId)}/resume-recovery` &&
+        r.request().method() === "POST",
+    );
+    await page.getByTestId("pm-team-continue-btn").click();
+    const teamResumeRes = await teamResumePromise;
+    expect(teamResumeRes.status()).toBe(200);
+    const teamResumeJson = (await teamResumeRes.json()) as { turnId?: string };
+    expect(teamResumeJson.turnId).toBeTruthy();
+    await expect
+      .poll(
+        async () => {
+          const res = await page.request.get(
+            `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}`,
+            { headers },
+          );
+          if (!res.ok()) return "";
+          const body = (await res.json()) as { session: { status: string } };
+          return body.session.status;
+        },
+        { timeout: 15_000 },
+      )
+      .not.toBe("running");
 
     const sendRes = await page.request.post(
       `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/messages`,
@@ -956,7 +1008,9 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     await expect(page.getByTestId("swarm-slice-status-poster")).toHaveText("확인 필요");
     await expect(page.getByTestId(`pm-work-task-status-${poster.id}`)).toHaveText("확인 필요");
     await expect(page.getByTestId(`pm-work-task-continue-${poster.id}`)).toBeVisible();
+    await expect(page.getByTestId(`pm-work-task-continue-reason-${poster.id}`)).toBeVisible();
     await expect(page.getByTestId(`pm-work-task-pause-${poster.id}`)).toHaveCount(0);
+    await expect(page.getByTestId("swarm-slice-retry-poster")).toHaveCount(0);
 
     await page.getByTestId(`pm-work-task-detail-toggle-${poster.id}`).click();
     const detailPanel = page.getByTestId(`pm-work-task-detail-${poster.id}`);
@@ -1012,9 +1066,67 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     const resumeResponse = await resumePromise;
     expect(resumeResponse.status()).toBe(200);
 
+    await expect
+      .poll(
+        async () => {
+          const res = await page.request.get(
+            `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks`,
+            { headers },
+          );
+          if (!res.ok()) return "";
+          const body = (await res.json()) as WorkTaskListJson;
+          return body.tasks.find((task) => task.ref === "copy")?.status ?? "";
+        },
+        { timeout: 25_000 },
+      )
+      .toBe("needs_review");
+
+    await page.reload();
+    await expect(page.getByTestId("swarm-batches-panel")).toBeVisible();
+    await expect(page.getByTestId("swarm-slice-status-copy")).toHaveText("확인 필요");
+    await expect(page.getByTestId("swarm-slice-retry-copy")).toHaveCount(0);
+
+    const copyDetailRes = await page.request.get(
+      `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks/${encodeURIComponent(copy.id)}`,
+      { headers },
+    );
+    expect(copyDetailRes.ok(), await copyDetailRes.text()).toBe(true);
+    const copyDetail = (await copyDetailRes.json()) as {
+      task: {
+        sessionId: string | null;
+        request?: { id?: string; sessionId?: string | null } | null;
+      };
+    };
+    const copyRequestId = copyDetail.task.request?.id;
+    const copyReqSessionId = copyDetail.task.request?.sessionId ?? copyDetail.task.sessionId;
+    expect(copyRequestId).toBeTruthy();
+    expect(copyReqSessionId).toBeTruthy();
+    await post(`/sessions/${encodeURIComponent(copyReqSessionId!)}/respond`, {
+      requestId: copyRequestId,
+      response: { kind: "approval", decision: "allow_once" },
+    });
+
+    await expect
+      .poll(
+        async () => {
+          const res = await page.request.get(
+            `${server.url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks`,
+            { headers },
+          );
+          if (!res.ok()) return "";
+          const body = (await res.json()) as WorkTaskListJson;
+          return body.tasks.find((task) => task.ref === "copy")?.status ?? "";
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("done");
+
     await page.goto(`${server.url}/projects/${encodeURIComponent(project.id)}/pm`);
     await expect(page.getByTestId("swarm-batches-panel")).toBeVisible();
     await expect(page.getByTestId("swarm-slice-status-poster")).toHaveText("확인 필요");
+    await expect(page.getByTestId("swarm-slice-status-copy")).toHaveText("완료");
+    await expect(page.getByTestId("swarm-slice-retry-copy")).toHaveCount(0);
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toHaveCount(0);
   } finally {
     await server.stop();
   }

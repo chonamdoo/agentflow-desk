@@ -117,9 +117,35 @@ function isSliceRetryEligible(slice: SwarmBatchSliceDetail): boolean {
   return isKnownFailedRetryable(slice) || (slice.retryable && isUnknownSlice(slice));
 }
 
-function knownFailedRetryRefs(batch: SwarmBatchDetail): string[] {
+function isTaskTerminalOrRunning(task: WorkTaskItem | undefined): boolean {
+  if (!task) return false;
+  const meta = workTaskStatusMeta(task.status, task.reason);
+  return meta.tone === "done" || meta.tone === "running";
+}
+
+function isSliceRetryAllowed(
+  slice: SwarmBatchSliceDetail,
+  matchedTask: WorkTaskItem | undefined,
+): boolean {
+  if (isTaskTerminalOrRunning(matchedTask)) return false;
+  if (slice.ref.trim().length === 0) return false;
+  if (matchedTask) {
+    if (matchedTask.canResume) return true;
+    return matchedTask.status === "failed" && isSliceRetryEligible(slice);
+  }
+  return isSliceRetryEligible(slice);
+}
+
+function knownFailedRetryRefs(
+  batch: SwarmBatchDetail,
+  sharedTasks: readonly WorkTaskItem[] | undefined,
+): string[] {
   return batch.slices
-    .filter(isKnownFailedRetryable)
+    .filter((slice) => {
+      const matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice);
+      if (isTaskTerminalOrRunning(matchedTask)) return false;
+      return isKnownFailedRetryable(slice);
+    })
     .map((slice) => slice.ref.trim())
     .filter((ref) => ref.length > 0);
 }
@@ -227,7 +253,9 @@ export function SwarmApproval({
   const cache = useQueryClient();
   const workTasksEnabled = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
   const inFlightBatchesRef = useRef<Set<string>>(new Set());
-  const actionLocked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
+  const actionLocked = useConnectionStore(
+    (s) => draftsLocked(s) || s.viewOnly || s.hostMode !== "normal",
+  );
 
   const { query: batchesQuery, reconciledData } = useSwarmBatchesQuery(projectId, updatedAt);
   const workTasksQuery = useQuery({
@@ -336,16 +364,18 @@ export function SwarmApproval({
       batchId: string;
       targetSessionId: string;
       taskId: string;
+      preservedCount: number;
+      unknownCount: number;
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
       return resumePmWorkTask(targetSessionId, taskId);
     },
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       toast.success(
         t("role.swarmRetrySummary", {
           retried: 1,
-          preserved: 0,
-          unknown: 0,
+          preserved: vars.preservedCount,
+          unknown: vars.unknownCount,
         }),
       );
     },
@@ -354,6 +384,7 @@ export function SwarmApproval({
   });
 
   const refreshFailed = batchesQuery.isError;
+  const workTasksLoadFailed = Boolean(sessionId && workTasksEnabled && workTasksQuery.isError);
   const [revisingBatchId, setRevisingBatchId] = useState<string | null>(null);
 
   const revise = useMutation({
@@ -390,7 +421,8 @@ export function SwarmApproval({
     resumeSingleTask.isPending ||
     batchesQuery.isFetching ||
     batchesQuery.isPlaceholderData ||
-    refreshFailed;
+    refreshFailed ||
+    workTasksLoadFailed;
 
   const canAct = () => !actionLocked && !isBusy && inFlightBatchesRef.current.size === 0;
 
@@ -406,7 +438,12 @@ export function SwarmApproval({
     const refs = sliceRefs.map((ref) => ref.trim());
     if (refs.length === 0 || refs.some((ref) => ref.length === 0)) return;
     const eligibleRefs = new Set(
-      batch.slices.filter(isSliceRetryEligible).map((slice) => slice.ref.trim()),
+      batch.slices
+        .filter((slice) => {
+          const matchedTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, slice);
+          return !isTaskTerminalOrRunning(matchedTask) && isSliceRetryEligible(slice);
+        })
+        .map((slice) => slice.ref.trim()),
     );
     if (refs.some((ref) => !eligibleRefs.has(ref))) return;
     if (!canAct()) return;
@@ -424,14 +461,33 @@ export function SwarmApproval({
     slice: SwarmBatchSliceDetail,
     matchedTask: WorkTaskItem | undefined,
   ) => {
+    if (!isSliceRetryAllowed(slice, matchedTask)) return;
     if (sessionId && matchedTask?.canResume) {
       if (!canAct()) return;
+      let preservedCount = 0;
+      let unknownCount = 0;
+      for (const other of batch.slices) {
+        if (other.ref === slice.ref) continue;
+        const otherTask = matchWorkTaskForSlice(sharedTasks, batch.batchId, other);
+        if (isUnknownSlice(other) && !isTaskTerminalOrRunning(otherTask)) {
+          unknownCount += 1;
+        } else if (
+          isTaskTerminalOrRunning(otherTask) ||
+          other.status === "done" ||
+          other.status === "merged" ||
+          other.status === "running"
+        ) {
+          preservedCount += 1;
+        }
+      }
       inFlightBatchesRef.current.add(batch.batchId);
       resumeSingleTask.mutate({
         scopeProjectId: projectId,
         batchId: batch.batchId,
         targetSessionId: sessionId,
         taskId: matchedTask.id,
+        preservedCount,
+        unknownCount,
       });
       return;
     }
@@ -441,6 +497,16 @@ export function SwarmApproval({
   const loadErrorNotice = refreshFailed ? (
     <p role="alert" data-testid="swarm-load-error" className="px-4 text-sm text-destructive">
       {t("role.swarmLoadError")}
+    </p>
+  ) : null;
+
+  const workTasksErrorNotice = workTasksLoadFailed ? (
+    <p
+      role="alert"
+      data-testid="swarm-work-tasks-load-error"
+      className="px-4 text-sm text-destructive"
+    >
+      작업 목록 정본을 불러오지 못해 스웜 실행·재시도를 잠갔어요. 새로고침 후 다시 확인하세요.
     </p>
   ) : null;
 
@@ -457,6 +523,7 @@ export function SwarmApproval({
       data-testid="swarm-batches-panel"
     >
       {loadErrorNotice}
+      {workTasksErrorNotice}
       {visibleBatches.map((batch) => {
         const meta = batchMeta(batch.state);
         const isProposed = batch.state === "proposed";
@@ -464,7 +531,7 @@ export function SwarmApproval({
         const scopeReason = isProposed
           ? null
           : scopeWarningReason(batch, t("role.swarmScopeConflictFallback"));
-        const bulkRetryRefs = isProposed ? [] : knownFailedRetryRefs(batch);
+        const bulkRetryRefs = isProposed ? [] : knownFailedRetryRefs(batch, sharedTasks);
 
         return (
           <article
@@ -480,15 +547,24 @@ export function SwarmApproval({
                   {t(meta.badgeKey)}
                 </Badge>
               </div>
-              {(!isProposed || refreshFailed) && (
+              {(!isProposed || refreshFailed || workTasksLoadFailed) && (
                 <Button
                   size="xs"
                   variant="ghost"
                   data-testid="swarm-batch-refresh"
-                  disabled={batchesQuery.isFetching}
-                  onClick={() => void batchesQuery.refetch()}
+                  disabled={batchesQuery.isFetching || workTasksQuery.isFetching}
+                  onClick={() => {
+                    void batchesQuery.refetch();
+                    if (sessionId && workTasksEnabled) void workTasksQuery.refetch();
+                  }}
                 >
-                  <RotateCcw className={batchesQuery.isFetching ? "animate-spin" : undefined} />
+                  <RotateCcw
+                    className={
+                      batchesQuery.isFetching || workTasksQuery.isFetching
+                        ? "animate-spin"
+                        : undefined
+                    }
+                  />
                   {t("role.swarmRefresh")}
                 </Button>
               )}
@@ -520,16 +596,7 @@ export function SwarmApproval({
                 const displayedLabel = sharedMeta ? sharedMeta.labelKo : t(statusMeta.labelKey);
                 const displayedTone: DsStatusTone = sharedMeta ? sharedMeta.tone : statusMeta.tone;
                 const sliceIsUnknown = isUnknownSlice(slice);
-                const sliceCanRetry =
-                  !isProposed &&
-                  (sliceIsUnknown
-                    ? slice.retryable && slice.ref.trim().length > 0
-                    : matchedTask
-                      ? sharedMeta?.tone !== "done" &&
-                        sharedMeta?.tone !== "running" &&
-                        (matchedTask.canResume ||
-                          (isSliceRetryEligible(slice) && slice.ref.trim().length > 0))
-                      : isSliceRetryEligible(slice) && slice.ref.trim().length > 0);
+                const sliceCanRetry = !isProposed && isSliceRetryAllowed(slice, matchedTask);
 
                 return (
                   <li

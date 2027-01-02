@@ -1642,6 +1642,7 @@ function SingleBotWorkflowBuilder({
                       <button
                         key={sk.skillId}
                         type="button"
+                        data-testid={`workflow-skill-toggle-${sk.skillId}`}
                         disabled={blockedWithdrawn}
                         onClick={() => {
                           if (!blockedWithdrawn) toggleSkill(sk.skillId);

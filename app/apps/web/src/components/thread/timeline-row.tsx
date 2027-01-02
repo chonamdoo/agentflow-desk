@@ -32,6 +32,7 @@ import { ApprovalCard } from "./cards/approval-card";
 import { CheckRunCard } from "./cards/check-run-card";
 import { CompletionCheckCard, completionCheckOf } from "./cards/completion-check-card";
 import { NoticeBatchCard, noticeBatchOf } from "./cards/notice-cards";
+import { findPlanBeforeApproval } from "./cards/plan-approval-card";
 import { QuestionCard } from "./cards/question-card";
 import { SharedArtifactCard, sharedArtifactOf } from "./cards/shared-artifact-card";
 import { ErrorCard, isTodoListActive, NoticeCard, PlanCard, TodoCard } from "./cards/simple-cards";
@@ -458,21 +459,8 @@ export function TimelineRowView({
       const item = row.item;
       switch (item.kind) {
         case "approval_request": {
-          let planText: string | undefined;
-          if (item.action === "plan" && transcript) {
-            const entry = transcript.items[item.id];
-            const ids = entry ? (transcript.threads[entry.threadId]?.itemIds ?? []) : [];
-            if (entry) {
-              for (let i = ids.indexOf(item.id) - 1; i >= 0; i -= 1) {
-                const before = transcript.items[ids[i] ?? ""];
-                if (!before || before.turnId !== entry.turnId) break;
-                if (before.item.kind === "plan") {
-                  planText = before.item.text;
-                  break;
-                }
-              }
-            }
-          }
+          const planText =
+            item.action === "plan" ? findPlanBeforeApproval(transcript, item.id) : undefined;
           return <ApprovalCard item={item} sessionId={sessionId} plan={planText} />;
         }
         case "user_question":

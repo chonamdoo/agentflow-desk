@@ -51,7 +51,7 @@ import {
   workTaskReadErrorMessageKo,
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
-import { useSession } from "@/lib/queries";
+import { snapshotKey, useSession } from "@/lib/queries";
 import { redactSecrets } from "@/lib/redact";
 import {
   captureConnectionResponseGuard,
@@ -582,8 +582,17 @@ function PmTeamSummaryCard({
   const queryClient = useQueryClient();
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
-  const activeSessionRef = useRef(sessionId);
+  const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
+  const bindCardRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      activeSessionRef.current = node ? sessionId : null;
+      return () => {
+        activeSessionRef.current = null;
+      };
+    },
+    [sessionId],
+  );
   const visible = hasVisibleTeamState({ team, children: childrenCounts, unobserved });
   if (!visible) return null;
 
@@ -601,14 +610,14 @@ function PmTeamSummaryCard({
     if (client.restartResume) {
       setContinuing(true);
       try {
-        const resumable = await client.restartResume.isResumable(targetSessionId);
+        await client.restartResume.resume(targetSessionId);
         if (activeSessionRef.current !== targetSessionId) return;
-        if (resumable) {
-          await client.restartResume.resume(targetSessionId);
-          if (activeSessionRef.current !== targetSessionId) return;
-          await queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.list(targetSessionId) });
-          return;
-        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.list(targetSessionId) }),
+          queryClient.invalidateQueries({ queryKey: snapshotKey }),
+          queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] }),
+        ]);
+        return;
       } catch (err) {
         if (activeSessionRef.current !== targetSessionId) return;
         setContinueError(err instanceof Error ? err.message : "이어 하기에 실패했어요.");
@@ -625,6 +634,7 @@ function PmTeamSummaryCard({
 
   return (
     <div
+      ref={bindCardRef}
       data-testid="pm-team-summary-card"
       className="mb-2 space-y-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--paper,var(--background))] p-2.5"
     >
@@ -1302,18 +1312,38 @@ function WorkTaskRow({
 
         <div className="flex flex-wrap items-center gap-1">
           {limitStopped ? (
-            <Button
-              type="button"
-              variant="default"
-              size="xs"
-              className="min-h-8 pointer-coarse:min-h-11"
-              data-testid={`pm-work-task-continue-${task.id}`}
-              disabled={disabled || !task.canResume}
-              onClick={onResume}
-            >
-              <Play className="size-3" aria-hidden="true" />
-              {busy ? "이어 하는 중…" : "이어 하기"}
-            </Button>
+            (() => {
+              const continueBlockedReason = !task.canResume
+                ? task.waitingFor.length > 0 || task.status === "needs_review"
+                  ? "먼저 확인 요청에 답해야 이어 할 수 있어요"
+                  : "지금은 이어 할 수 없는 상태예요"
+                : null;
+              return (
+                <>
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="xs"
+                    className="min-h-8 pointer-coarse:min-h-11"
+                    data-testid={`pm-work-task-continue-${task.id}`}
+                    disabled={disabled || !task.canResume}
+                    title={continueBlockedReason ?? undefined}
+                    onClick={onResume}
+                  >
+                    <Play className="size-3" aria-hidden="true" />
+                    {busy ? "이어 하는 중…" : "이어 하기"}
+                  </Button>
+                  {continueBlockedReason ? (
+                    <span
+                      data-testid={`pm-work-task-continue-reason-${task.id}`}
+                      className="text-[length:var(--t-3xs)] text-[var(--fg3,var(--muted-foreground))]"
+                    >
+                      {continueBlockedReason}
+                    </span>
+                  ) : null}
+                </>
+              );
+            })()
           ) : (
             <>
               <UnblockLink unblock={task.unblock} projectId={projectId} />

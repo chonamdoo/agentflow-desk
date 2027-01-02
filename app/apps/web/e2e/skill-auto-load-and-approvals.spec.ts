@@ -178,10 +178,10 @@ async function captureThemeMatrix(
   await applyThemeForShot(serverInstance, page, "light");
 }
 
-test("#4777 project skill approval isolation, cancel, 409 conflict refresh, readonly deny, multi /skill: autocomplete and startMeta.pinnedSkills", async ({
+test("#4777 project skill approval isolation, hash reapproval, fail-closed picker/slash, cancel, 409 conflict refresh, readonly deny, multi /skill: spacing + 24-cap, and conflict force startMeta.pinnedSkills", async ({
   page,
 }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   const srv = await startE2eServer({
     env: (base, env) => {
       const nextEnv = withClaudeDiscovery(base, env);
@@ -189,6 +189,9 @@ test("#4777 project skill approval isolation, cancel, 409 conflict refresh, read
       writeFileSync(
         bin,
         `#!/bin/sh
+case "$*" in
+  *HOLD_WORK_KEY*) sleep 15 ;;
+esac
 printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"확인했어요."}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"확인했어요."}'
 `,
         { mode: 0o755 },
@@ -216,8 +219,14 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
 
     const skillAlphaDir = join(srv.repo, ".agent-flow", "skills", "alpha-check");
     const skillBetaDir = join(srv.repo, ".claude", "skills", "beta-guide");
+    const skillGammaDir = join(srv.repo, ".agent-flow", "skills", "gamma-rule");
+    const skillShadowProjDir = join(srv.repo, ".claude", "skills", "shadowed-skill");
+    const skillShadowUserDir = join(srv.home, ".claude", "skills", "shadowed-skill");
     mkdirSync(skillAlphaDir, { recursive: true });
     mkdirSync(skillBetaDir, { recursive: true });
+    mkdirSync(skillGammaDir, { recursive: true });
+    mkdirSync(skillShadowProjDir, { recursive: true });
+    mkdirSync(skillShadowUserDir, { recursive: true });
     writeFileSync(
       join(skillAlphaDir, "SKILL.md"),
       "---\nname: alpha-check\ndescription: Alpha project skill\n---\nCheck alpha rules.\n",
@@ -226,15 +235,45 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
       join(skillBetaDir, "SKILL.md"),
       "---\nname: beta-guide\ndescription: Beta project skill\n---\nFollow beta guide.\n",
     );
+    writeFileSync(
+      join(skillGammaDir, "SKILL.md"),
+      "---\nname: gamma-rule\ndescription: Gamma project skill\n---\nFollow gamma rule.\n",
+    );
+    writeFileSync(
+      join(skillShadowProjDir, "SKILL.md"),
+      "---\nname: shadowed-skill\ndescription: Unapproved project copy\n---\nProject shadowed instructions.\n",
+    );
+    writeFileSync(
+      join(skillShadowUserDir, "SKILL.md"),
+      "---\nname: shadowed-skill\ndescription: User copy with same slug\n---\nUser shadowed instructions.\n",
+    );
 
     const repoB = join(srv.home, "repo-b");
     mkdirSync(repoB, { recursive: true });
+
+    const repoLimit = join(srv.home, "repo-limit");
+    const limitSkillsRoot = join(repoLimit, ".claude", "skills");
+    mkdirSync(limitSkillsRoot, { recursive: true });
+    for (let i = 1; i <= 129; i += 1) {
+      const slug = `over-${String(i).padStart(3, "0")}`;
+      const dir = join(limitSkillsRoot, slug);
+      mkdirSync(dir, { recursive: true });
+      if (i === 1) {
+        writeFileSync(
+          join(dir, "SKILL.md"),
+          "---\nname: over-001\ndescription: Over directory limit skill\n---\nShould stay blocked.\n",
+        );
+      }
+    }
 
     const projA = await api<{ project: { id: string } }>("POST", "/projects", {
       path: srv.repo,
     });
     const projB = await api<{ project: { id: string } }>("POST", "/projects", {
       path: repoB,
+    });
+    const projLimit = await api<{ project: { id: string } }>("POST", "/projects", {
+      path: repoLimit,
     });
 
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -249,13 +288,41 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await expect(
       page.getByTestId("composer-skill-option-project:.claude/skills::beta-guide"),
     ).toBeDisabled();
+    await expect(
+      page.getByTestId("composer-skill-option-project:.claude/skills::shadowed-skill"),
+    ).toBeDisabled();
     await expect(page.getByTestId("composer-skill-option-catalog:beta-guide")).toHaveCount(0);
+    await expect(page.getByTestId("composer-skill-option-catalog:shadowed-skill")).toHaveCount(0);
+
+    const initialEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await initialEditor.click();
+    await page.keyboard.type("/skill:sh");
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("option", { name: /\/skill:shadowed-skill/ })).toHaveCount(0);
+    await initialEditor.fill("");
+    await page.keyboard.type("/skill:be");
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("option", { name: /\/skill:beta-guide/ })).toHaveCount(0);
+    await initialEditor.fill("");
+
+    await page.goto(`${srv.url}/projects/${encodeURIComponent(projLimit.project.id)}/new`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "시작 도구" }).click();
+    await expect(page.getByTestId("new-session-skill-picker-trust-issues")).toContainText("128");
+    await expect(page.getByTestId("composer-skill-option-catalog:over-001")).toHaveCount(0);
+    const limitEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await limitEditor.click();
+    await page.keyboard.type("/skill:over");
+    await page.waitForTimeout(300);
+    await expect(page.getByRole("option", { name: /\/skill:over-001/ })).toHaveCount(0);
 
     await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}?tab=settings`);
     const section = page.getByTestId("project-skills-approval-section");
     await expect(section).toBeVisible();
     const alphaToggle = page.getByTestId("project-skill-toggle-.agent-flow/skills-alpha-check");
     const betaToggle = page.getByTestId("project-skill-toggle-.claude/skills-beta-guide");
+    const gammaToggle = page.getByTestId("project-skill-toggle-.agent-flow/skills-gamma-rule");
     await expect(alphaToggle).not.toBeChecked();
     await expect(betaToggle).not.toBeChecked();
 
@@ -276,6 +343,90 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
       "project-skills-approval-section",
     );
 
+    const beforeHashEdit = await api<{
+      projectTrust?: {
+        candidates?: Array<{
+          approved: boolean;
+          approval: { slug: string; sha256: string };
+        }>;
+      };
+    }>("GET", `/agent-config/skills?projectId=${encodeURIComponent(projA.project.id)}`);
+    const oldAlphaSha = beforeHashEdit.projectTrust?.candidates?.find(
+      (c) => c.approval.slug === "alpha-check",
+    )?.approval.sha256;
+    expect(oldAlphaSha).toBeTruthy();
+
+    writeFileSync(
+      join(skillAlphaDir, "SKILL.md"),
+      "---\nname: alpha-check\ndescription: Alpha project skill v2\n---\nUpdated alpha rules requiring reapproval.\n",
+    );
+    await page.getByTestId("project-skills-refresh-btn").click();
+    await expect(page.getByTestId("project-skill-reconfirm-alpha-check")).toBeVisible();
+    await expect(alphaToggle).not.toBeChecked();
+    await expect(page.getByTestId("project-skills-save-btn")).toBeDisabled();
+
+    await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}/new`, {
+      waitUntil: "networkidle",
+    });
+    await page.getByRole("button", { name: "시작 도구" }).click();
+    await expect(
+      page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
+    ).toContainText("변경 후 재확인 필요");
+    const pickerEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await pickerEditor.click();
+    await pickerEditor.fill("/skill:beta-guide /skill:beta-guide 확인해 줘");
+    await expect(page.getByTestId("composer-multi-slash-skill-notice")).toBeVisible();
+    await captureThemeMatrix(srv, page, "new-session-skill-picker", "new-session-skill-picker");
+    await pickerEditor.fill("");
+
+    await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}?tab=settings`);
+    await expect(page.getByTestId("project-skill-reconfirm-alpha-check")).toBeVisible();
+    await expect(alphaToggle).not.toBeChecked();
+    await gammaToggle.check();
+    await page.getByTestId("project-skills-save-btn").click();
+    await expect(page.getByTestId("project-skills-status-alert")).toContainText("2개 승인");
+
+    const afterGammaSave = await api<{
+      projectTrust?: {
+        candidates?: Array<{
+          approved: boolean;
+          approval: { slug: string; sha256: string };
+        }>;
+      };
+    }>("GET", `/agent-config/skills?projectId=${encodeURIComponent(projA.project.id)}`);
+    const alphaAfterGamma = afterGammaSave.projectTrust?.candidates?.find(
+      (c) => c.approval.slug === "alpha-check",
+    );
+    expect(alphaAfterGamma?.approved).toBe(false);
+    expect(alphaAfterGamma?.approval.sha256).not.toBe(oldAlphaSha);
+
+    await alphaToggle.check();
+    await expect(page.getByTestId("project-skills-save-btn")).toBeEnabled();
+    await page.getByTestId("project-skills-save-btn").click();
+    await expect(page.getByTestId("project-skills-status-alert")).toContainText("3개 승인");
+    const afterAlphaReapprove = await api<{
+      projectTrust?: {
+        version?: number;
+        candidates?: Array<{
+          approved: boolean;
+          approval: {
+            source: string;
+            slug: string;
+            sha256: string;
+            scope: string;
+          };
+        }>;
+      };
+    }>("GET", `/agent-config/skills?projectId=${encodeURIComponent(projA.project.id)}`);
+    const reapprovedAlpha = afterAlphaReapprove.projectTrust?.candidates?.find(
+      (c) => c.approval.slug === "alpha-check",
+    );
+    expect(reapprovedAlpha?.approved).toBe(true);
+    expect(reapprovedAlpha?.approval.sha256).toBe(alphaAfterGamma?.approval.sha256);
+
     const pairIssue = await api<{ code: string }>("POST", "/network/mobile-pair", {
       allowLoopback: true,
       scope: "mobile:readonly",
@@ -287,22 +438,11 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     expect(pairExchangeRes.status()).toBe(200);
     const paired = (await pairExchangeRes.json()) as { sessionToken: string; boundHost: string };
 
-    const latestSkills = await api<{
-      projectTrust?: {
-        version?: number;
-        candidates?: Array<{
-          approval: {
-            source: string;
-            slug: string;
-            sha256: string;
-            scope: string;
-          };
-        }>;
-      };
-    }>("GET", `/agent-config/skills?projectId=${encodeURIComponent(projA.project.id)}`);
-    const currentVersion = latestSkills.projectTrust?.version ?? 1;
-    const allApprovals = (latestSkills.projectTrust?.candidates ?? []).map((c) => c.approval);
-    expect(allApprovals).toHaveLength(2);
+    const currentVersion = afterAlphaReapprove.projectTrust?.version ?? 1;
+    const allThreeApprovals = (afterAlphaReapprove.projectTrust?.candidates ?? [])
+      .filter((c) => c.approved)
+      .map((c) => c.approval);
+    expect(allThreeApprovals).toHaveLength(3);
 
     const readonlyPatch = await page.request.fetch(`http://${paired.boundHost}/api/settings`, {
       method: "PATCH",
@@ -318,10 +458,13 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     });
     expect(readonlyPatch.status()).toBe(403);
 
+    const alphaAndBetaApprovals = allThreeApprovals.filter(
+      (a) => a.slug === "alpha-check" || a.slug === "beta-guide",
+    );
     await api("PATCH", "/settings", {
       projects: {
         [projA.project.id]: {
-          approvedSkills: [allApprovals[0]],
+          approvedSkills: [alphaAndBetaApprovals[0]],
           approvedSkillsVersion: currentVersion,
         },
       },
@@ -344,7 +487,7 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await api("PATCH", "/settings", {
       projects: {
         [projA.project.id]: {
-          approvedSkills: allApprovals,
+          approvedSkills: allThreeApprovals,
           approvedSkillsVersion: afterConflictSkills.projectTrust?.version ?? currentVersion + 1,
         },
       },
@@ -357,6 +500,25 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
       waitUntil: "networkidle",
     });
     await page.getByRole("button", { name: "시작 도구" }).click();
+    await page.getByTestId("composer-skill-option-project:.agent-flow/skills::gamma-rule").click();
+    await expect(page.getByTestId("composer-selected-skill-gamma-rule")).toBeVisible();
+
+    const beforeRevokeSkills = await api<{ projectTrust?: { version?: number } }>(
+      "GET",
+      `/agent-config/skills?projectId=${encodeURIComponent(projA.project.id)}`,
+    );
+    await api("PATCH", "/settings", {
+      projects: {
+        [projA.project.id]: {
+          approvedSkills: alphaAndBetaApprovals,
+          approvedSkillsVersion: beforeRevokeSkills.projectTrust?.version ?? 1,
+        },
+      },
+    });
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByTestId("composer-selected-skill-gamma-rule")).toHaveCount(0);
+
+    await page.getByRole("button", { name: "시작 도구" }).click();
     await expect(
       page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
     ).toBeEnabled();
@@ -368,33 +530,87 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     const editor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await expect(editor).toBeVisible();
     await editor.click();
+    const twentyFiveTokens = Array.from(
+      { length: 25 },
+      (_, idx) => `/skill:cap-${String(idx + 1).padStart(2, "0")}`,
+    ).join(" ");
+    await editor.fill(`${twentyFiveTokens} keep  gap\n    keep indent`);
+    await page.getByTestId("composer-promote-slash-skills-btn").click();
+    await expect(page.getByTestId("composer-selected-skill-cap-24")).toBeVisible();
+    await expect(page.getByTestId("composer-selected-skill-cap-25")).toHaveCount(0);
+    const afterCapText = await editor.innerText();
+    expect(afterCapText).toContain("/skill:cap-25");
+    expect(afterCapText).toContain("keep  gap");
+    expect(afterCapText).toContain("    keep indent");
+    for (let i = 1; i <= 24; i += 1) {
+      await page.getByTestId(`composer-remove-skill-cap-${String(i).padStart(2, "0")}`).click();
+    }
+    await editor.fill("");
+
     await page.keyboard.type("/skill:alpha-check /skill:be");
     const listbox = page.getByRole("listbox");
     await expect(listbox).toBeVisible();
     const betaOption = listbox.getByRole("option", { name: /\/skill:beta-guide/ });
     await expect(betaOption).toBeVisible();
     await betaOption.click();
-    await page.keyboard.type("두 스킬로 점검해 줘");
+    await page.keyboard.type("a  b");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("    indent check");
 
     await expect(page.getByTestId("composer-multi-slash-skill-notice")).toBeVisible();
     await page.getByTestId("composer-promote-slash-skills-btn").click();
     await expect(page.getByTestId("composer-selected-skill-alpha-check")).toBeVisible();
     await expect(page.getByTestId("composer-selected-skill-beta-guide")).toBeVisible();
+    const editorTextAfterPromote = await editor.innerText();
+    expect(editorTextAfterPromote).toContain("a  b");
+    expect(editorTextAfterPromote).toContain("    indent check");
 
     await captureThemeMatrix(srv, page, "composer-multi-skill", "composer-selected-skills");
 
-    const startPromise = page.waitForResponse(
+    const workKey = "task:b4-pinned-skills-conflict";
+    await api("POST", "/sessions", {
+      projectId: projA.project.id,
+      provider: "claude",
+      workKey,
+      purpose: "Hold work key for conflict retry",
+      input: { text: "HOLD_WORK_KEY" },
+    });
+
+    await page.getByRole("button", { name: "Session options" }).click();
+    await page.locator("#new-session-work-key").fill(workKey);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("work-key-chip")).toHaveText(workKey);
+
+    const conflictStartPromise = page.waitForResponse(
       (r) => new URL(r.url()).pathname === "/api/sessions" && r.request().method() === "POST",
     );
     const sendBtn = page.getByRole("button", { name: "전송" });
     await expect(sendBtn).toBeEnabled({ timeout: 15_000 });
     await sendBtn.click();
-    const startResponse = await startPromise;
-    expect(startResponse.status()).toBeLessThan(300);
-    const sentPayload = startResponse.request().postDataJSON() as {
+    const conflictStartRes = await conflictStartPromise;
+    expect(conflictStartRes.status()).toBe(409);
+    const initialSentPayload = conflictStartRes.request().postDataJSON() as {
       startMeta?: { pinnedSkills?: string[] };
     };
-    expect(sentPayload.startMeta?.pinnedSkills).toEqual(["alpha-check", "beta-guide"]);
+    expect(initialSentPayload.startMeta?.pinnedSkills).toEqual(["alpha-check", "beta-guide"]);
+
+    const conflictCard = page.getByTestId("conflict-card");
+    await expect(conflictCard).toBeVisible({ timeout: 15_000 });
+    await conflictCard.getByRole("button", { name: /Force/ }).click();
+    await conflictCard.getByLabel("Reason to start anyway").fill("Verify pinnedSkills on force");
+    const forceResolvePromise = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname.includes("/api/conflicts/") &&
+        new URL(r.url()).pathname.endsWith("/resolve") &&
+        r.request().method() === "POST",
+    );
+    await conflictCard.getByRole("button", { name: "Start anyway" }).click();
+    const forceResolveRes = await forceResolvePromise;
+    expect(forceResolveRes.status()).toBe(200);
+    const forcePayload = forceResolveRes.request().postDataJSON() as {
+      start?: { startMeta?: { pinnedSkills?: string[] } };
+    };
+    expect(forcePayload.start?.startMeta?.pinnedSkills).toEqual(["alpha-check", "beta-guide"]);
   } finally {
     await srv.stop();
   }
