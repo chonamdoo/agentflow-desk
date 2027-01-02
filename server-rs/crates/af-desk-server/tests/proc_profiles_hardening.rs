@@ -915,9 +915,28 @@ printf '%s\n' '{{"result":"profile ok","session_id":"prof-sess","thread_id":"pro
     .await;
 
     let call1 = fs::read_to_string(log_dir.join("call-1.argv")).expect("call 1");
-    assert!(call1.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
-    assert!(!call1.contains("WebSearch"));
-    assert!(!call1.contains("WebFetch"));
+    assert!(call1.contains("ARG:--tools\nARG:Read,Grep,Glob,WebSearch,WebFetch\n"));
+    let call1_args: Vec<&str> = call1
+        .lines()
+        .filter_map(|line| line.strip_prefix("ARG:"))
+        .collect();
+    let call1_allowed = call1_args
+        .windows(2)
+        .find(|w| w[0] == "--allowedTools")
+        .map(|w| w[1])
+        .expect("call1 --allowedTools");
+    for required in ["WebSearch", "WebFetch"] {
+        assert!(
+            call1_allowed.split(',').any(|r| r == required),
+            "missing {required} in {call1_allowed}"
+        );
+    }
+    for forbidden in ["Edit", "Write", "Bash"] {
+        assert!(
+            !call1_allowed.contains(forbidden),
+            "read-only call1 must forbid {forbidden}: {call1_allowed}"
+        );
+    }
     assert!(call1.contains(&today_line));
 
     let call2 = fs::read_to_string(log_dir.join("call-2.argv")).expect("call 2");

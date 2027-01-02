@@ -1774,23 +1774,21 @@ impl ProviderAdapter for ClaudeAdapter {
 }
 
 const CLAUDE_AUTO_MEMORY_OFF_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
-const CLAUDE_READ_ONLY_SESSION_TOOLS: &str = "Read,Grep,Glob";
-const CLAUDE_READ_ONLY_BOT_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
+const CLAUDE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
 const CLAUDE_BOT_WORKSPACE_WRITE_TOOLS: &str = "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch";
 
 fn claude_tool_profile_args(profile: ToolProfile, isolation: IsolationScope) -> Vec<String> {
     match profile {
         ToolProfile::NoTools => vec!["--tools".to_string(), String::new()],
         ToolProfile::ReadOnlyExplorer => match isolation {
-            IsolationScope::Session | IsolationScope::AfWorker => vec![
-                "--tools".to_string(),
-                CLAUDE_READ_ONLY_SESSION_TOOLS.to_string(),
-            ],
+            IsolationScope::Session | IsolationScope::AfWorker => {
+                vec!["--tools".to_string(), CLAUDE_READ_ONLY_TOOLS.to_string()]
+            }
             IsolationScope::Bot => vec![
                 "--tools".to_string(),
-                CLAUDE_READ_ONLY_BOT_TOOLS.to_string(),
+                CLAUDE_READ_ONLY_TOOLS.to_string(),
                 "--allowedTools".to_string(),
-                CLAUDE_READ_ONLY_BOT_TOOLS.to_string(),
+                CLAUDE_READ_ONLY_TOOLS.to_string(),
             ],
         },
         ToolProfile::WriteWorker => Vec::new(),
@@ -2364,6 +2362,10 @@ impl ClaudeAdapter {
                 for tool in ["Read", "Grep", "Glob"] {
                     ro_rules.push(tool.to_string());
                 }
+            }
+            if request.permission.allows_read_only_web_search() {
+                ro_rules.push("WebSearch".to_string());
+                ro_rules.push("WebFetch".to_string());
             }
             append_claude_allowed_tools(&mut args, &ro_rules);
         } else if (has_attachments || has_web_url || has_extra_readable_dirs)
@@ -4503,8 +4505,9 @@ mod tests {
         });
         let args = &transport.spawn_spec().args;
         assert!(
-            args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]),
-            "expected Read,Grep,Glob tools: {args:?}"
+            args.windows(2)
+                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"]),
+            "expected Read,Grep,Glob,WebSearch,WebFetch tools: {args:?}"
         );
         assert!(
             args.windows(2)
@@ -4530,7 +4533,13 @@ mod tests {
                 );
             }
         }
-        for forbidden in ["Edit", "Write", "Bash", "WebSearch", "WebFetch"] {
+        for required in ["WebSearch", "WebFetch"] {
+            assert!(
+                allowed.split(',').any(|r| r == required),
+                "missing {required} in {allowed}"
+            );
+        }
+        for forbidden in ["Edit", "Write", "Bash"] {
             assert!(
                 !allowed.contains(forbidden),
                 "ReadOnlyExplorer Session must never allow {forbidden}: {allowed}"

@@ -518,13 +518,7 @@ fn assert_provider_permission_flags(
                         assert!(
                             spec.args
                                 .windows(2)
-                                .any(|w| w == ["--tools", "Read,Grep,Glob"])
-                        );
-                        assert!(
-                            !spec
-                                .args
-                                .iter()
-                                .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
+                                .any(|w| w == ["--tools", "Read,Grep,Glob,WebSearch,WebFetch"])
                         );
                         assert!(
                             spec.args
@@ -537,7 +531,13 @@ fn assert_provider_permission_flags(
                             .find(|w| w[0] == "--allowedTools")
                             .map(|w| w[1].as_str())
                             .expect("ReadOnlyExplorer Session must emit --allowedTools");
-                        for forbidden in ["Edit", "Write", "Bash", "WebSearch", "WebFetch"] {
+                        for required in ["WebSearch", "WebFetch"] {
+                            assert!(
+                                allowed.split(',').any(|r| r == required),
+                                "missing {required} in {allowed}"
+                            );
+                        }
+                        for forbidden in ["Edit", "Write", "Bash"] {
                             assert!(!allowed.contains(forbidden));
                         }
                     }
@@ -749,20 +749,26 @@ fn assert_provider_permission_flags(
                 .filter(|w| w[0] == "--deny")
                 .map(|w| w[1].as_str())
                 .collect();
-            let expected: &[&str] = if profile == ToolProfile::NoTools
-                || policy == TurnPermissionPolicy::UnattendedReject
-            {
+            let is_no_tools =
+                profile == ToolProfile::NoTools || policy == TurnPermissionPolicy::UnattendedReject;
+            let expected: &[&str] = if is_no_tools {
                 &["*"]
             } else if profile == ToolProfile::ReadOnlyExplorer
                 || policy == TurnPermissionPolicy::ReadOnly
             {
-                &["Bash", "Edit", "MCPTool", "WebFetch", "WebSearch"]
+                &["Bash", "Edit", "MCPTool"]
             } else if policy == TurnPermissionPolicy::BotWorkspaceWrite {
                 &["Bash", "MCPTool"]
             } else {
                 &[]
             };
             assert_eq!(denied, expected, "grok {profile:?} {policy:?}");
+            assert_eq!(
+                spec.args.iter().any(|a| a == "--disable-web-search"),
+                is_no_tools,
+                "grok --disable-web-search {profile:?} {policy:?} args={:?}",
+                spec.args
+            );
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {

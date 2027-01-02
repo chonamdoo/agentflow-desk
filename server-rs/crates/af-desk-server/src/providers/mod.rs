@@ -3092,6 +3092,17 @@ impl ResolvedPermission {
             .unwrap_or_else(|| crate::chat_attachments::prompt_contains_http_url(prompt))
     }
 
+    /// Returns `true` when read-only web search and fetch are permitted without enabling writes or shell access.
+    pub const fn allows_read_only_web_search(self) -> bool {
+        !matches!(self.profile, ToolProfile::NoTools)
+            && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+            && (matches!(self.profile, ToolProfile::ReadOnlyExplorer)
+                || matches!(
+                    self.policy,
+                    TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::BotWorkspaceWrite
+                ))
+    }
+
     pub const fn policy(self) -> TurnPermissionPolicy {
         self.policy
     }
