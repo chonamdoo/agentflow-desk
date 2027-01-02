@@ -94,6 +94,7 @@ export function parseResilientSessionsFetch(
   const returnedIds = new Set<string>();
   const failedSet = new Set<string>();
   let dropped = 0;
+  let unattributedDropped = 0;
   for (const entry of raw) {
     const parsed = Session.safeParse(entry);
     if (parsed.success) {
@@ -105,7 +106,11 @@ export function parseResilientSessionsFetch(
         isPlainRecord(entry) && typeof entry.id === "string" && entry.id.trim().length > 0
           ? entry.id
           : undefined;
-      if (id) failedSet.add(id);
+      if (id) {
+        failedSet.add(id);
+      } else {
+        unattributedDropped += 1;
+      }
       console.error("[resilience] unreadable session entry skipped", {
         id,
         issues: parsed.error.issues,
@@ -120,7 +125,7 @@ export function parseResilientSessionsFetch(
       dropped: 0,
     };
   }
-  let remaining = Math.max(0, dropped - failedSet.size);
+  let remaining = unattributedDropped;
   for (const id of uniqueRequested) {
     if (remaining <= 0) break;
     if (!returnedIds.has(id) && !failedSet.has(id)) {

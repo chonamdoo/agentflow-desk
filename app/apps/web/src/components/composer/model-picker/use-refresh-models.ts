@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useEnabledProviders } from "@/lib/queries";
+import { useSnapshotDiagnosticsStore } from "@/stores/snapshot-diagnostics";
 
 export function useRefreshModels() {
   const client = useClient();
@@ -21,11 +22,13 @@ export function useRefreshModels() {
     const failures = await Promise.all(
       providerIds.map(async (id) => {
         const baseSeq = queryClient.getQueryData<Snapshot>(snapshotKey)?.seq ?? null;
+        const baseRevision = useSnapshotDiagnosticsStore.getState().snapshotRevision;
         try {
           const result = await client.refreshModels(id);
           if (result.status === "failed") return { id, reason: result.error };
           queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
             if (!s) return s;
+            if (useSnapshotDiagnosticsStore.getState().snapshotRevision !== baseRevision) return s;
             if (baseSeq !== null && s.seq > baseSeq) return s;
             if (!s.runner.providers.some((p) => p.id === id)) return s;
             return {
