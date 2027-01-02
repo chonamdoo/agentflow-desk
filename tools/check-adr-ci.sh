@@ -1126,7 +1126,7 @@ run_stage_9() {
   if [ "$ALLOW_POLICY_UPDATE" -eq 1 ]; then
     arch_lint_args+=(--allow-policy-update)
   fi
-  cargo run --quiet --manifest-path "$SERVER_MANIFEST" -p "$ARCH_LINT_PKG" --bin "$ARCH_LINT_PKG" -- "${arch_lint_args[@]}"
+  sh "$REPO_ROOT/tools/arch-lint.sh" "${arch_lint_args[@]}"
 }
 
 stage10_is_dev_python_file() {

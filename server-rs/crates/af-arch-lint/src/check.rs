@@ -8,16 +8,18 @@ use af_adr_lint::diff::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterInvocation, map_concurrently, parse_check_payload, parse_graph_payload,
+    AdapterInvocation, CheckPayload, map_concurrently, parse_check_payload, parse_graph_payload,
     resolve_contained_path, resolve_contained_write_path, run_contained_adapter,
 };
+use crate::agy_terms::{AgyCheckMode, run_agy_terms_checks_batch};
 use crate::baseline::load_baseline;
 use crate::fixtures::{FixtureVerificationReport, verify_all_rule_fixtures};
 use crate::glob::normalize_posix_path;
 use crate::graph::evaluate_graph_rule;
 use crate::meta_guard::{MetaGuardInput, check_meta_policy_weakening};
 use crate::schema::{
-    ArchRulesConfig, ArchViolation, RuleConfig, RuleKind, RuleMode, validate_config,
+    ArchRulesConfig, ArchViolation, CHECKS_DIR_PREFIX, RuleConfig, RuleKind, RuleMode,
+    validate_config,
 };
 use crate::toml_io::parse_rules_toml;
 use crate::universal::{
@@ -179,6 +181,26 @@ pub fn collect_active_full_violations(
     evaluate_all_rules(repo_root, config, None, None, &empty_added)
 }
 
+fn agy_batch_mode(repo_root: &Path, command: &[String]) -> Option<AgyCheckMode> {
+    if command.len() != 3 || command[1] != "--mode" {
+        return None;
+    }
+    let group = match command[0].as_str() {
+        ".agent-flow/checks/agy-no-credential-io.sh" => "credential",
+        ".agent-flow/checks/agy-argv-allowlist.sh" => "argv",
+        _ => return None,
+    };
+    let mode = AgyCheckMode::parse(&command[2], Some(group)).ok()?;
+    let script_path =
+        resolve_contained_path(repo_root, &command[0], Some(CHECKS_DIR_PREFIX)).ok()?;
+    let script_body = fs::read_to_string(&script_path).ok()?;
+    let marker = format!("agy-check --group {group} --mode \"$mode\"");
+    if !script_body.contains(&marker) || !script_body.contains("AF_ARCH_LINT_BIN") {
+        return None;
+    }
+    Some(mode)
+}
+
 fn evaluate_all_rules(
     repo_root: &Path,
     config: &ArchRulesConfig,
@@ -187,38 +209,65 @@ fn evaluate_all_rules(
     diff_added_lines: &BTreeMap<String, BTreeSet<usize>>,
 ) -> Result<Vec<ArchViolation>, CheckFailClosedError> {
     let mut graph_commands = BTreeSet::new();
-    let planned: Vec<(&RuleConfig, bool)> = config
+    let mut agy_batch_specs: Vec<(usize, &str, AgyCheckMode)> = Vec::new();
+    let planned: Vec<(&RuleConfig, bool, Option<usize>)> = config
         .rules
         .iter()
         .filter(|rule| rule.enabled)
-        .map(|rule| {
-            let starts_adapter = match rule.kind {
-                RuleKind::CheckAdapter => true,
-                RuleKind::GraphAdapter => graph_commands.insert(&rule.command),
-                RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
-                    false
+        .enumerate()
+        .map(|(idx, rule)| match rule.kind {
+            RuleKind::CheckAdapter => {
+                if let Some(mode) = agy_batch_mode(repo_root, &rule.command) {
+                    let slot = agy_batch_specs.len();
+                    agy_batch_specs.push((idx, rule.id.as_str(), mode));
+                    (rule, false, Some(slot))
+                } else {
+                    (rule, true, None)
                 }
-            };
-            (rule, starts_adapter)
+            }
+            RuleKind::GraphAdapter => (rule, graph_commands.insert(&rule.command), None),
+            RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
+                (rule, false, None)
+            }
         })
         .collect();
-    let outputs = map_concurrently(&planned, |&(rule, starts_adapter)| {
-        starts_adapter.then(|| {
-            run_contained_adapter(&AdapterInvocation {
-                repo_root,
-                target_dir: repo_root,
-                rule_id: &rule.id,
-                command: &rule.command,
-                timeout_sec: rule.timeout_sec,
-            })
-        })
-    });
+
+    let (outputs, agy_batch_results): (Vec<_>, Result<Vec<CheckPayload>, String>) =
+        std::thread::scope(|scope| {
+            let batch_handle = (!agy_batch_specs.is_empty()).then(|| {
+                let batch_rules: Vec<(&str, AgyCheckMode)> = agy_batch_specs
+                    .iter()
+                    .map(|&(_, id, mode)| (id, mode))
+                    .collect();
+                scope.spawn(move || run_agy_terms_checks_batch(repo_root, &batch_rules))
+            });
+            let outputs = map_concurrently(&planned, |&(rule, starts_adapter, _)| {
+                starts_adapter.then(|| {
+                    run_contained_adapter(&AdapterInvocation {
+                        repo_root,
+                        target_dir: repo_root,
+                        rule_id: &rule.id,
+                        command: &rule.command,
+                        timeout_sec: rule.timeout_sec,
+                    })
+                })
+            });
+            let batch = match batch_handle {
+                Some(h) => h
+                    .join()
+                    .unwrap_or_else(|_| Err("agy batch worker panicked".to_string())),
+                None => Ok(Vec::new()),
+            };
+            (outputs, batch)
+        });
+    let agy_payloads: Vec<CheckPayload> =
+        agy_batch_results.map_err(|err| CheckFailClosedError::new("adapter_exit_nonzero", err))?;
 
     let mut violations = Vec::new();
     let mut graph_cache: BTreeMap<Vec<String>, crate::adapter::GraphPayload> = BTreeMap::new();
     let mut line_cache = BTreeMap::new();
 
-    for ((rule, _), output) in planned.into_iter().zip(outputs) {
+    for ((rule, _, agy_slot), output) in planned.into_iter().zip(outputs) {
         match rule.kind {
             RuleKind::SecretFileHygiene | RuleKind::FrozenPath | RuleKind::DiffTokenRatchet => {
                 if let (Some(source), Some(diffs)) = (diff_source, file_diffs) {
@@ -264,10 +313,17 @@ fn evaluate_all_rules(
                 }
             }
             RuleKind::CheckAdapter => {
-                let payload = output
-                    .ok_or_else(|| adapter_not_run(rule))?
-                    .and_then(|stdout| parse_check_payload(&stdout))
-                    .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
+                let payload = if let Some(slot) = agy_slot {
+                    agy_payloads
+                        .get(slot)
+                        .cloned()
+                        .ok_or_else(|| adapter_not_run(rule))?
+                } else {
+                    output
+                        .ok_or_else(|| adapter_not_run(rule))?
+                        .and_then(|stdout| parse_check_payload(&stdout))
+                        .map_err(|err| CheckFailClosedError::new(err.code, err.message))?
+                };
                 for raw_v in payload.violations {
                     if raw_v.rule_id != rule.id {
                         continue;

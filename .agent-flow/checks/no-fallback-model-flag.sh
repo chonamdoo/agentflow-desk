@@ -9,6 +9,8 @@ exec python3 -I - "$target" "$rule_id" <<'PY'
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 
 root, rule = sys.argv[1], sys.argv[2]
@@ -20,20 +22,48 @@ roots = (
 )
 skip_dirs = {"node_modules", "target", "dist", ".build", ".next"}
 
+candidates = []
+rg_bin = shutil.which("rg")
+if rg_bin:
+    for rel_root, exts in roots:
+        base = os.path.join(root, rel_root)
+        if not os.path.isdir(base):
+            continue
+        cmd = [rg_bin, "-l", "-F", "--no-config", "--hidden", "--no-ignore"]
+        for ext in exts:
+            cmd.extend(["-g", "*" + ext])
+        for sd in sorted(skip_dirs):
+            cmd.extend(["-g", "!" + sd + "/**", "-g", "!**/" + sd + "/**"])
+        cmd.extend(["--", "fallback-model", base])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode not in (0, 1):
+            sys.stderr.write(res.stderr)
+            raise SystemExit(res.returncode)
+        for line in res.stdout.splitlines():
+            if line:
+                rel = os.path.relpath(line, root).replace(os.sep, "/")
+                candidates.append((rel, line))
+else:
+    for rel_root, exts in roots:
+        base = os.path.join(root, rel_root)
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for name in sorted(filenames):
+                if not name.endswith(exts):
+                    continue
+                full = os.path.join(dirpath, name)
+                with open(full, "rb") as fh:
+                    if b"fallback-model" not in fh.read():
+                        continue
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                candidates.append((rel, full))
+
 violations = []
-for rel_root, exts in roots:
-    base = os.path.join(root, rel_root)
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
-        for name in sorted(filenames):
-            if not name.endswith(exts):
-                continue
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
-            with open(full, encoding="utf-8", errors="replace") as fh:
-                for ln, line in enumerate(fh, 1):
-                    if token_re.search(line):
-                        violations.append((rel, ln))
+for rel, full in sorted(set(candidates)):
+    with open(full, encoding="utf-8", errors="replace") as fh:
+        for ln, line in enumerate(fh, 1):
+            if token_re.search(line):
+                violations.append((rel, ln))
 
 violations.sort()
 items = [

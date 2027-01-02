@@ -70,80 +70,68 @@ def blank_newlines(seg: str) -> str:
     return "\n".join(" " * len(part) for part in seg.split("\n"))
 
 
+BLOCK_TOK_RE = re.compile(r"/\*|\*/")
+RUST_SCAN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r"|(?<![A-Za-z0-9_])(?:b|c)?r(#*)\""
+    r"|(?<![A-Za-z0-9_])b\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+    r"|\"(?:\\[\s\S]|[^\"\\])*(?:\"|$)"
+)
+
+
 def scan_rust(src: str):
     n = len(src)
     code_only = []
     no_comments = []
-    i = 0
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            end = src.find("\n", i)
-            if end == -1:
-                end = n
-            seg = src[i:end]
-            blank = " " * len(seg)
+    pos = 0
+    while pos < n:
+        m = RUST_SCAN_RE.search(src, pos)
+        if m is None:
+            tail = src[pos:]
+            code_only.append(tail)
+            no_comments.append(tail)
+            break
+        start = m.start()
+        if start > pos:
+            plain = src[pos:start]
+            code_only.append(plain)
+            no_comments.append(plain)
+        tok = m.group(0)
+        if tok.startswith("//"):
+            blank = " " * len(tok)
             code_only.append(blank)
             no_comments.append(blank)
-            i = end
-            continue
-        if ch == "/" and nxt == "*":
+            pos = m.end()
+        elif tok == "/*":
             depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if src[j : j + 2] == "/*":
+            j = m.end()
+            while depth > 0:
+                bm = BLOCK_TOK_RE.search(src, j)
+                if bm is None:
+                    j = n
+                    break
+                if bm.group(0) == "/*":
                     depth += 1
-                    j += 2
-                elif src[j : j + 2] == "*/":
-                    depth -= 1
-                    j += 2
                 else:
-                    j += 1
-            seg = src[i:j]
-            blank = blank_newlines(seg)
+                    depth -= 1
+                j = bm.end()
+            blank = blank_newlines(src[start:j])
             code_only.append(blank)
             no_comments.append(blank)
-            i = j
-            continue
-        if ch in ("r", "b", "c") and (i == 0 or not is_ident_char(src[i - 1])):
-            j = i
-            if src[j] in ("b", "c"):
-                j += 1
-            if j < n and src[j] == "r":
-                k = j + 1
-                hashes = 0
-                while k < n and src[k] == "#":
-                    hashes += 1
-                    k += 1
-                if k < n and src[k] == '"':
-                    m = k + 1
-                    close_tok = '"' + ("#" * hashes)
-                    end = src.find(close_tok, m)
-                    end = n if end == -1 else end + len(close_tok)
-                    seg = src[i:end]
-                    code_only.append(blank_newlines(seg))
-                    no_comments.append(seg)
-                    i = end
-                    continue
-        if ch == '"' or (ch == "b" and nxt == '"' and (i == 0 or not is_ident_char(src[i - 1]))):
-            j = i + (2 if ch == "b" else 1)
-            while j < n:
-                if src[j] == "\\":
-                    j += 2
-                elif src[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
-            seg = src[i:j]
+            pos = j
+        elif m.group(1) is not None:
+            close_tok = '"' + m.group(1)
+            end = src.find(close_tok, m.end())
+            j = n if end == -1 else end + len(close_tok)
+            seg = src[start:j]
             code_only.append(blank_newlines(seg))
             no_comments.append(seg)
-            i = j
-            continue
-        code_only.append(ch)
-        no_comments.append(ch)
-        i += 1
+            pos = j
+        else:
+            code_only.append(blank_newlines(tok))
+            no_comments.append(tok)
+            pos = m.end()
     return "".join(code_only), "".join(no_comments)
 
 
@@ -227,23 +215,22 @@ def has_test_attr(attr_texts: list) -> bool:
     return False
 
 
+BRACE_RE = re.compile(r"[{}]")
+
+
 def module_scope_has_use(code_only: str, mod_open: int, mod_close: int) -> bool:
-    buf = []
     depth = 0
-    for i in range(mod_open + 1, mod_close):
-        ch = code_only[i]
-        if ch == "{":
+    seg_start = mod_open + 1
+    for m in BRACE_RE.finditer(code_only, mod_open + 1, mod_close):
+        if m.group(0) == "{":
+            if depth == 0 and USE_STMT_RE.search(code_only, seg_start, m.start()):
+                return True
             depth += 1
-            buf.append(" ")
-        elif ch == "}":
-            depth = max(0, depth - 1)
-            buf.append(" ")
-        elif depth == 0:
-            buf.append(ch)
         else:
-            buf.append(" ")
-    top_level = "".join(buf)
-    return bool(USE_STMT_RE.search(top_level))
+            depth = max(0, depth - 1)
+            if depth == 0:
+                seg_start = m.end()
+    return depth == 0 and bool(USE_STMT_RE.search(code_only, seg_start, mod_close))
 
 
 def check_macos_tool_or_path(body_nc: str, body_start: int, no_comments: str) -> str:
@@ -301,14 +288,13 @@ def check_file(rel_path: str, src: str, rule_id: str, out: list):
             continue
         open_brace = m.end() - 1
         close_brace = find_matching_brace(code_only, open_brace)
-        mod_attrs_line = line_at(no_comments, attrs[0][0]) if attrs else line_at(no_comments, m.start())
         mod_spans.append(
             {
                 "name": m.group(1),
                 "start": m.start(),
                 "open": open_brace,
                 "close": close_brace,
-                "line": mod_attrs_line,
+                "line_pos": attrs[0][0] if attrs else m.start(),
                 "is_cfg_test": has_cfg_test(attrs),
                 "is_macos": has_macos_cfg(attrs),
                 "has_use": module_scope_has_use(code_only, open_brace, close_brace),
@@ -334,14 +320,13 @@ def check_file(rel_path: str, src: str, rule_id: str, out: list):
             ms["open"] < m.start() < ms["close"] and ms["is_cfg_test"] for ms in mod_spans
         )
         fn_macos = has_macos_cfg(attrs)
-        test_line = line_at(no_comments, attrs[0][0]) if attrs else line_at(no_comments, m.start())
         all_tests.append(
             {
                 "name": m.group(1),
                 "pos": m.start(),
                 "open": open_brace,
                 "close": close_brace,
-                "line": test_line,
+                "line_pos": attrs[0][0] if attrs else m.start(),
                 "macos_gated": fn_macos or enclosing_macos,
                 "in_test_scope": is_integration_test or enclosing_cfg_test,
             }
@@ -352,6 +337,7 @@ def check_file(rel_path: str, src: str, rule_id: str, out: list):
             continue
         inner_tests = [t for t in all_tests if ms["open"] < t["pos"] < ms["close"]]
         if inner_tests and all(t["macos_gated"] for t in inner_tests):
+            ms_line = line_at(no_comments, ms["line_pos"])
             msg = (
                 f"test module '{ms['name']}' has module-scope imports but all {len(inner_tests)} test(s) "
                 f"are gated on target_os = \"macos\"; use #[cfg(all(test, target_os = \"macos\"))] (56e44dba4)"
@@ -360,8 +346,8 @@ def check_file(rel_path: str, src: str, rule_id: str, out: list):
                 {
                     "ruleId": rule_id,
                     "path": rel_path,
-                    "line": ms["line"],
-                    "fingerprint": f"{rel_path}:{ms['line']}:mod:{ms['name']}",
+                    "line": ms_line,
+                    "fingerprint": f"{rel_path}:{ms_line}:mod:{ms['name']}",
                     "message": msg,
                 }
             )
@@ -372,13 +358,14 @@ def check_file(rel_path: str, src: str, rule_id: str, out: list):
         body_nc = no_comments[t["open"] : t["close"] + 1]
         reason = check_macos_tool_or_path(body_nc, t["open"], no_comments)
         if reason:
+            t_line = line_at(no_comments, t["line_pos"])
             msg = f"{reason} in fn '{t['name']}' without #[cfg(target_os = \"macos\")]"
             out.append(
                 {
                     "ruleId": rule_id,
                     "path": rel_path,
-                    "line": t["line"],
-                    "fingerprint": f"{rel_path}:{t['line']}:fn:{t['name']}",
+                    "line": t_line,
+                    "fingerprint": f"{rel_path}:{t_line}:fn:{t['name']}",
                     "message": msg,
                 }
             )
@@ -390,17 +377,42 @@ def main():
     violations = []
 
     rs_files = []
-    for parent_rel in CRATE_ROOT_PARENTS:
-        parent = target / parent_rel
-        if not parent.is_dir():
-            continue
-        for root, dirs, files in os.walk(parent):
-            dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
-            for fname in sorted(files):
-                if fname.endswith(".rs"):
-                    full = Path(root) / fname
-                    rel = full.relative_to(target).as_posix()
-                    rs_files.append((rel, full))
+    import shutil
+    import subprocess
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        existing_parents = [parent_rel for parent_rel in CRATE_ROOT_PARENTS if (target / parent_rel).is_dir()]
+        if existing_parents:
+            terms = ["macos", "MACOS_TCC_PROTECTED_HOME_DIRS", *MACOS_TOOLS, *MACOS_PATHS]
+            cmd = [
+                rg_bin, "-l", "-F", "--no-config", "--hidden", "--no-ignore",
+                "-g", "*.rs", "-g", "!target/**", "-g", "!**/target/**",
+                "-g", "!.git/**", "-g", "!**/.git/**",
+            ]
+            for term in terms:
+                cmd.extend(["-e", term])
+            cmd.extend("--")
+            cmd.extend(existing_parents)
+            res = subprocess.run(cmd, cwd=target, capture_output=True, text=True)
+            if res.returncode not in (0, 1):
+                sys.stderr.write(res.stderr)
+                raise SystemExit(res.returncode)
+            for line in res.stdout.splitlines():
+                if line:
+                    full = target / line
+                    rs_files.append((line.replace(os.sep, "/"), full))
+    else:
+        for parent_rel in CRATE_ROOT_PARENTS:
+            parent = target / parent_rel
+            if not parent.is_dir():
+                continue
+            for root, dirs, files in os.walk(parent):
+                dirs[:] = sorted(d for d in dirs if d not in ("target", ".git"))
+                for fname in sorted(files):
+                    if fname.endswith(".rs"):
+                        full = Path(root) / fname
+                        rel = full.relative_to(target).as_posix()
+                        rs_files.append((rel, full))
 
     for rel, full in sorted(rs_files, key=lambda x: x[0]):
         try:
