@@ -148,11 +148,6 @@ async fn turn_rows(
     Ok(rows)
 }
 
-async fn read_turn_family(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
-    let _turn = lock_turn(session_id, turn_id).await;
-    read_locked_family(db, session_id, turn_id).await;
-}
-
 async fn read_locked_family(db: &Arc<DeskDb>, session_id: &str, turn_id: &str) {
     match turn_rows(db, session_id, turn_id).await {
         Ok(mut rows) => {
@@ -342,8 +337,15 @@ impl CliProcessRecorder for SessionCliProcessRecorder {
     fn begin_stop(&self) -> CliProcessTrackFuture<()> {
         let recorder = self.clone();
         Box::pin(async move {
-            if !recorder.is_stopping.swap(true, Ordering::AcqRel) {
-                read_turn_family(&recorder.db, &recorder.session_id, &recorder.turn_id).await;
+            let stop = tokio::spawn(async move {
+                let is_first = !recorder.is_stopping.swap(true, Ordering::AcqRel);
+                let _turn = lock_turn(&recorder.session_id, &recorder.turn_id).await;
+                if is_first {
+                    read_locked_family(&recorder.db, &recorder.session_id, &recorder.turn_id).await;
+                }
+            });
+            if let Err(err) = stop.await {
+                eprintln!("session_cli_process stop task failed: {err}");
             }
         })
     }
@@ -372,7 +374,13 @@ struct RecordedCliProcess {
 
 impl TrackedCliProcessGuard for RecordedCliProcess {
     fn clear_if_gone(self: Box<Self>) -> CliProcessTrackFuture<bool> {
-        Box::pin(clear_spawned_cli_process_if_gone_inner(*self))
+        Box::pin(async move {
+            let clear = tokio::spawn(clear_spawned_cli_process_if_gone_inner(*self));
+            clear.await.unwrap_or_else(|err| {
+                eprintln!("session_cli_process clear task failed: {err}");
+                false
+            })
+        })
     }
 }
 

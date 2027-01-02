@@ -471,7 +471,7 @@ pub(super) const NOT_STOPPED_CODE: &str = "work_tasks_not_stopped";
 #[derive(Clone, Default)]
 pub(super) struct Stopped {
     conversations: Vec<String>,
-    task: Option<String>,
+    tasks: Vec<String>,
 }
 
 impl Stopped {
@@ -487,11 +487,15 @@ impl Stopped {
                 open.push(id.clone());
             }
         }
-        if let Some(id) = &self.task
-            && is_open(id)?
-        {
-            still.tasks += 1;
-            open.push(id.clone());
+        for task_id in &self.tasks {
+            let session = db.get_pm_work_task(task_id)?;
+            let session = session.and_then(|task| task.session_id);
+            if let Some(id) = session
+                && is_open(&id)?
+            {
+                still.tasks += 1;
+                open.push(id);
+            }
         }
         still.left = left_processes(&stopping_rows(db, &open)?);
         Ok(still)
@@ -743,15 +747,21 @@ where
         .filter(|task| only_task.is_none_or(|only| only == task.slice.slice_id))
         .filter_map(|task| task.session_id.clone())
         .collect();
-    let stopped = match only_task {
-        Some(_) => Stopped {
-            conversations: Vec::new(),
-            task: watched.first().cloned(),
+    let stopped = Stopped {
+        conversations: if only_task.is_some() {
+            Vec::new()
+        } else {
+            parents.clone()
         },
-        None => Stopped {
-            conversations: parents.clone(),
-            task: None,
-        },
+        tasks: snapshots
+            .iter()
+            .flat_map(|snapshot| {
+                let tasks = snapshot.tasks.iter();
+                tasks.filter(move |task| snapshot.is_unfinished(task))
+            })
+            .map(|task| task.slice.slice_id.clone())
+            .filter(|id| only_task.is_none_or(|only| only == id))
+            .collect(),
     };
     let stopping_sessions: HashSet<String> =
         match run_db(ctx.db, move |db| stopping_rows(db, &watched)).await {
