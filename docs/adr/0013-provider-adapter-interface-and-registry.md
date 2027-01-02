@@ -212,7 +212,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
 | `quota_refresh` | `NotTracked`만 닫힌 값이다. `LastTurnObserved`는 마지막 턴에서 받은 한도와 시각을 보인다. `ManualOnly`는 사용자가 요청할 때만 조회한다. agy는 300초, Grok은 60초 간격을 지킨다(`ADR-0028` T5, `#5009`) |
 | `per_account_usage_source` | 등록 계정에 귀속을 확인할 수 없으면 닫는다. agy는 호스트 사용량에 등록 계정을 식별할 값이 없어 닫아 둔다(`#5009`) |
-| `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
+| `reports_compaction` | `Unsupported`만 닫는다. `Native`만 응답 방식 재전송을 생략한다. `Estimated`는 사용 토큰이 10,000 이상에서 35% 이상 줄면 “추정”을 표시한다. agy가 공식 완료 신호를 제공하면 `usage_update.used` 추정 경로를 제거하고 `Native`로 바꾼다. `AFDESK_B_OFF=1`은 추정만 끈다(`#5008`). |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
 | `skills_mcp` | 선택형 스킬 조회가 꺼져 있거나 전송 방식이 `Host`다. 결과 제출과 별도로 판정한다 |

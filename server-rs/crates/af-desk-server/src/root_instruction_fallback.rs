@@ -112,7 +112,7 @@ mod tests {
     const MADE_UP_POLICY: InstructionPolicy = InstructionPolicy {
         channel: InstructionChannel::FirstTurnPrompt,
         handoff_on_resume: false,
-        reports_compaction: false,
+        reports_compaction: crate::providers::CompactionReporting::Unsupported,
         session_self_read_root_files: &["LOCAL.md"],
         bot_self_read_root_files: &[],
     };

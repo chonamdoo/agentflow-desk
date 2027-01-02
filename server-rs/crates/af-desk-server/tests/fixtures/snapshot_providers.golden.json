@@ -24,6 +24,7 @@
       "manualRefreshOnly": false,
       "modelRefresh": "background",
       "capabilities": {
+        "compactionReporting": "native",
         "reasoningEffort": true,
         "routingTools": false,
         "autoFallback": true,
@@ -78,6 +79,7 @@
       "manualRefreshOnly": false,
       "modelRefresh": "background",
       "capabilities": {
+        "compactionReporting": "native",
         "reasoningEffort": true,
         "routingTools": false,
         "autoFallback": true,
@@ -132,6 +134,7 @@
       "manualRefreshOnly": true,
       "modelRefresh": "manual",
       "capabilities": {
+        "compactionReporting": "estimated",
         "reasoningEffort": true,
         "routingTools": true,
         "autoFallback": true,
@@ -186,6 +189,7 @@
       "manualRefreshOnly": true,
       "modelRefresh": "manual",
       "capabilities": {
+        "compactionReporting": "native",
         "reasoningEffort": true,
         "routingTools": false,
         "autoFallback": true,

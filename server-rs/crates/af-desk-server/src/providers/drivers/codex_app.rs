@@ -465,6 +465,14 @@ impl Connection {
                     return Ok(Some(json!({"type":"turn.completed","usage":self.usage})));
                 }
             }
+            "thread/compacted" | "item/completed"
+                if lead
+                    && p["turnId"].as_str() == thread.turn.as_deref()
+                    && (method == "thread/compacted"
+                        || p["item"]["type"] == "contextCompaction") =>
+            {
+                return Ok(Some(json!({"type":"context_compacted"})));
+            }
             "thread/tokenUsage/updated" => {
                 let total = &p["tokenUsage"]["total"];
                 if lead {

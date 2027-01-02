@@ -3866,6 +3866,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn absorb_usage_update(&mut self, update: &Value, cells: Option<af_desk_db::TokenCells>) {
+        if let Some(used) = update
+            .get("used")
+            .and_then(Value::as_i64)
+            .filter(|used| *used > 0)
+            && !crate::mcp_schema_compat::is_class_b_off()
+        {
+            let metrics = self.usage.cache_metrics_mut();
+            metrics.last_context_tokens = Some(used);
+            metrics.peak_context_tokens = metrics.peak_context_tokens.max(Some(used));
+        }
         let usd = update.get("cost").and_then(|cost| {
             let currency = cost
                 .get("currency")
@@ -3966,7 +3976,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             .delivered_usage
             .max_each(self.delivery_progress.unwrap_or_default());
         let has_delivered = delivered != af_desk_db::TokenCells::default();
-        if !self.usage.has_usage() && !has_delivered {
+        if !self.usage.has_usage()
+            && !has_delivered
+            && !self.usage.compact_boundary_seen()
+            && self.usage.last_context_tokens().is_none()
+        {
             return None;
         }
         let mut snapshot = self.usage.clone();

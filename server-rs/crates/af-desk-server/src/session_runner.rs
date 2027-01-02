@@ -17403,24 +17403,48 @@ pub fn spawn_session_turn_holding_workspace(
                 if let Some(reason) =
                     auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
                 {
-                    let sid_rec = session.id.clone();
-                    let reason_owned = reason.to_string();
-                    let ctx_tok = output
-                        .usage
-                        .as_ref()
-                        .and_then(CliUsageSnapshot::last_context_tokens);
-                    let _ = run_db(&db, move |d| {
-                        let _ = d.record_session_compaction_event(
-                            &sid_rec,
-                            false,
-                            &reason_owned,
-                            "provider",
-                            None,
-                            ctx_tok,
-                        );
-                        Ok(())
-                    })
-                    .await;
+                    if compact_boundary
+                        || provider
+                            .descriptor()
+                            .instructions
+                            .reports_compaction
+                            .effective()
+                            == crate::providers::CompactionReporting::Estimated
+                    {
+                        let sid = session.id.clone();
+                        let tid = turn_id.clone();
+                        let context = output
+                            .usage
+                            .as_ref()
+                            .and_then(CliUsageSnapshot::last_context_tokens);
+                        let recorded = run_db(&db, move |d| {
+                            d.record_turn_compaction(
+                                &af_desk_db::turn_results::TurnNoticeInput {
+                                    session_id: &sid,
+                                    turn_id: &tid,
+                                    thread_id: None,
+                                    level: "info",
+                                    code: "provider_compaction",
+                                    message: if compact_boundary {
+                                        "대화 내용을 압축했습니다."
+                                    } else {
+                                        "대화 압축 추정 · 사용 중인 토큰 수가 크게 줄었습니다."
+                                    },
+                                    data: Some(
+                                        json!({"estimated": !compact_boundary, "reason": reason}),
+                                    ),
+                                },
+                                compact_boundary,
+                                context,
+                            )
+                        })
+                        .await;
+                        match recorded {
+                            Ok(true) => sync_db_events_and_notify(&db, &realtime).await,
+                            Ok(false) => {}
+                            Err(err) => eprintln!("compaction notice failed for {turn_id}: {err}"),
+                        }
+                    }
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }

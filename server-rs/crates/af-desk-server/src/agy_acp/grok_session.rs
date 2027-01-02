@@ -550,7 +550,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
         }
         so_far.precision = UsagePrecision::Approximate;
         so_far.report = UsageReport::SoFar;
-        so_far.has_usage().then_some(so_far)
+        (so_far.has_usage() || so_far.compact_boundary_seen()).then_some(so_far)
     }
 
     fn take_answer(&mut self) {
@@ -620,6 +620,16 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
                 }
                 self.state
                     .handle_notification_with_history_state(method, params, false);
+            }
+            "_x.ai/session_notification"
+                if self.state.capture_updates
+                    && matches!(
+                        update.get("sessionUpdate").and_then(Value::as_str),
+                        Some("auto_compact_completed" | "compaction_recorded")
+                    ) =>
+            {
+                self.state.usage.cache_metrics_mut().compact_boundary_seen = true;
+                self.state.publish_usage();
             }
             "_x.ai/session_notification"
                 if self.state.capture_updates

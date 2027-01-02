@@ -1347,7 +1347,7 @@ impl ProviderAdapter for ClaudeAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
-            reports_compaction: true,
+            reports_compaction: super::CompactionReporting::Native,
             session_self_read_root_files: &[
                 "CLAUDE.md",
                 ".claude/CLAUDE.md",

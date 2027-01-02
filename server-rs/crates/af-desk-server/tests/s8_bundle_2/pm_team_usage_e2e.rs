@@ -2562,6 +2562,123 @@ async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
 #[path = "../support/codex_app.rs"]
 mod codex_app;
 
+async fn check_compaction(room: &Room, estimated: Option<bool>) {
+    assert_eq!(room.turn_end().await, "completed");
+    let snap = room
+        .get(&format!("/api/sessions/{}/snapshot", room.sid))
+        .await;
+    let notices: Vec<_> = list(&snap["items"])
+        .iter()
+        .map(|row| &row["item"])
+        .filter(|item| item["kind"] == "notice" && item["code"] == "provider_compaction")
+        .collect();
+    assert_eq!(notices.len(), usize::from(estimated.is_some()), "{snap}");
+    if let Some(expected) = estimated {
+        assert_eq!(notices[0]["data"]["estimated"], expected);
+        assert_eq!(
+            notices[0]["message"].as_str().unwrap().contains("추정"),
+            expected
+        );
+    }
+    let usage = room.get(&format!("/api/usage/sessions/{}", room.sid)).await;
+    assert_eq!(
+        usage["contextUsage"]["compaction"]["providerCompactCount"],
+        usize::from(estimated == Some(false)),
+        "{usage}"
+    );
+}
+
+#[tokio::test]
+async fn provider_compaction_on_the_active_turn() {
+    let mut codex = codex_finished(500);
+    codex.splice(
+        2..2,
+        sends(&[
+            json!({"type":"compact_boundary"}),
+            json!({"payload":{"type":"context_compacted"}}),
+            json!({"msg":{"type":"turn.compacted"}}),
+        ]),
+    );
+    let room = Room::open("codex", &[codex], &[("AFDESK_B_OFF", "1")]).await;
+    check_compaction(&room, Some(false)).await;
+    room.stop().await;
+
+    let whole = &recorded()["grok_team"]["whole"];
+    let mut grok = sends(&[
+        grok_event(GROK_LEAD, json!({"sessionUpdate":"auto_compact_completed"})),
+        grok_event(GROK_LEAD, json!({"sessionUpdate":"compaction_recorded"})),
+    ]);
+    grok.push(json!(["whole", whole]));
+    grok.push(json!(["answer", {"stopReason":"end_turn","_meta":{"usage":whole}}]));
+    let room = Room::open("grok", &[grok], &[]).await;
+    check_compaction(&room, Some(false)).await;
+    room.stop().await;
+
+    let usage = &recorded()["agy_team"]["result"];
+    let updates = [120_000, 35_000].map(|used| {
+        let mut update = agy_update(usage);
+        update["params"]["update"]["used"] = json!(used);
+        update
+    });
+    let mut agy = sends(&updates);
+    agy.push(agy_answer(usage));
+    for (off, expected) in [("0", Some(true)), ("1", None)] {
+        let mut room =
+            Room::idle("agy", std::slice::from_ref(&agy), &[("AFDESK_B_OFF", off)]).await;
+        let created = room
+            .ask(
+                Method::POST,
+                "/api/sessions",
+                json!({"text":"Summarize", "provider":"agy","cwd":room.root.join("work")}),
+            )
+            .await;
+        room.sid = created["sessionId"].as_str().unwrap().to_string();
+        room.turns = 1;
+        let snapshot = room.get("/api/snapshot").await;
+        let descriptor = list(&snapshot["providers"])
+            .iter()
+            .find(|p| p["id"] == af_desk_server::providers::SupportedProvider::Agy.id())
+            .unwrap();
+        assert_eq!(
+            descriptor["capabilities"]["compactionReporting"],
+            if expected.is_some() {
+                "estimated"
+            } else {
+                "unsupported"
+            }
+        );
+        check_compaction(&room, expected).await;
+        room.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn provider_compaction_app_server() {
+    let mut room = Room::idle("codex", &[], &[]).await;
+    write_executable(
+        &room.root.join("bin/scripted-cli"),
+        &codex_app::script(None),
+    );
+    room.ask(
+        Method::PATCH,
+        "/api/settings",
+        json!({"sessions":{"pmWorkTasks":true}}),
+    )
+    .await;
+    for (name, expected) in [
+        ("foreign", None),
+        ("compact", Some(false)),
+        ("item", Some(false)),
+    ] {
+        fs::write(room.root.join("bin/scenario"), name).unwrap();
+        room.sid = room.with_db(|db| work_session(db, &room.root, name));
+        room.turns = 0;
+        room.say().await;
+        check_compaction(&room, expected).await;
+    }
+    room.stop().await;
+}
+
 #[tokio::test]
 async fn codex_app_recovers_stream_and_interrupts_late_members() {
     let mut room = Room::idle("codex", &[], &[]).await;

@@ -92,6 +92,17 @@ else:
     start("leader","t")
     send(method="thread/tokenUsage/updated",params={"threadId":"leader","turnId":"t","tokenUsage":{"total":{"inputTokens":49997,"cachedInputTokens":10,"outputTokens":3,"reasoningOutputTokens":0,"totalTokens":50000}}})
     send(method="thread/tokenUsage/updated",params={"threadId":"early","turnId":"t1","tokenUsage":{"total":{"inputTokens":14990,"cachedInputTokens":300,"outputTokens":10,"reasoningOutputTokens":0,"totalTokens":15000}}})
+    if scenario in ("foreign","compact","item"):
+        send(method="thread/compacted",params={"threadId":"early","turnId":"t1"})
+        send(method="thread/compacted",params={"threadId":"leader","turnId":"old"})
+        if scenario=="compact":
+            send(method="thread/compacted",params={"threadId":"leader","turnId":"t"})
+        if scenario=="item":
+            send(method="item/completed",params={"threadId":"leader","turnId":"t","item":{"type":"contextCompaction","id":"c"}})
+        end("early","t1","completed")
+        answer("done")
+        end("leader","t","completed")
+        sys.exit(0)
     note("reached","running")
 for line in sys.stdin:
     r=json.loads(line)

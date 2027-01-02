@@ -4327,6 +4327,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - `deskCompactCount`: Desk가 실제로 수행한 자동 요약·압축 횟수다. 봇 대화에서는 `prompt_checkpoint`의 `through_seq`가 실제로 전진한 저장(`excluded.through_seq > prompt_checkpoint.through_seq`)만 한 트랜잭션 안에서 1회로 집계한다. 기존 요약 캐시 재사용, `estop` 활성, Class B 비활성 경로는 횟수를 늘리지 않는다.
 - `providerCompactCount`: 제공자가 반환한 압축 신호(`compact_boundary` 등)의 횟수다. 봇 실행에서는 `(botId, conversationId, turnId)` 단위로 중복을 제거해 같은 턴의 재전송·중복 신호를 1회만 기록한다.
+- 일반 세션에서는 같은 턴에 공식 신호가 여러 번 와도 한 번만 센다. `GET /api/snapshot`의 `providers[].capabilities.compactionReporting`은 `native`, `estimated`, `unsupported` 중 하나다. 기존 `supportsCompactionReporting`은 공식 신호가 있을 때만 참이다.
+- 압축 표시는 기존 `notice` 항목으로 보낸다. `code`는 제공자 신호에 `provider_compaction`, 수동 요청에 `manual_compaction`을 쓴다. `data.estimated`는 공식 신호와 수동 요청에서 거짓이다. 추정은 메시지에 “추정”을 쓰고 `data.estimated`를 참으로 보낸다. 추정은 횟수에 더하지 않는다. `AFDESK_B_OFF=1`이면 추정을 끄고 `unsupported`로 표시한다. 공식 신호와 수동 요청은 계속 처리한다.
 - `autoCompactCount`는 `deskCompactCount + providerCompactCount`이며, `totalCompactCount`는 `autoCompactCount + manualCompactCount`다.
 - **과거 미기록 데이터 정직 표기(`countStatus`)**:
   - `exact`: 범위 내 모든 요약·압축이 추적된 상태다(`0`은 실제 0회).

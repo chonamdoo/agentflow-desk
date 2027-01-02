@@ -987,7 +987,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
             .descriptor()
             .instructions
             .reports_compaction;
-        if reports_compaction {
+        if reports_compaction == af_desk_server::providers::CompactionReporting::Native {
             assert!(
                 style_sections.is_empty(),
                 "M5: {provider} reports compaction, so a delivered unchanged style is not resent: {prefix}"

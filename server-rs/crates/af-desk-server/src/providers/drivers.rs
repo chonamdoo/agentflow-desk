@@ -3174,11 +3174,15 @@ impl StreamingUsageTracker {
         self.record.clear();
     }
 
+    fn has_report(&self) -> bool {
+        self.snapshot.has_usage()
+            || !self.snapshot.rate_limits.is_empty()
+            || self.snapshot.compact_boundary_seen()
+    }
+
     fn sync_sink(&self) {
         if let Some(sink) = &self.sink
-            && (self.snapshot.has_usage()
-                || !self.snapshot.rate_limits.is_empty()
-                || self.snapshot.compact_boundary_seen())
+            && self.has_report()
             && let Ok(mut guard) = sink.lock()
         {
             *guard = Some(self.snapshot.clone());
@@ -3187,10 +3191,7 @@ impl StreamingUsageTracker {
 
     pub fn finish(mut self) -> Option<CliUsageSnapshot> {
         self.flush_remaining();
-        (self.snapshot.has_usage()
-            || !self.snapshot.rate_limits.is_empty()
-            || self.snapshot.compact_boundary_seen())
-        .then(|| self.snapshot.clone())
+        self.has_report().then(|| self.snapshot.clone())
     }
 }
 

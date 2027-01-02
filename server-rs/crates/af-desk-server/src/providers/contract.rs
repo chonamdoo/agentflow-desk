@@ -494,7 +494,8 @@ pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderCo
             forbids_implicit_substitution: true,
         },
         context: ContextContract {
-            supports_compaction_reporting: desc.instructions.reports_compaction,
+            supports_compaction_reporting: desc.instructions.reports_compaction
+                == super::CompactionReporting::Native,
             supports_response_style_presets: true,
             unknown_usage_distinct_from_zero: true,
         },

@@ -95,7 +95,22 @@ async fn a_new_provider_is_offered_compaction_and_its_next_turn_starts_fresh() {
     .await;
     assert_eq!(status, StatusCode::OK, "{compacted}");
     assert_eq!(compacted["status"], "idle", "{compacted}");
+    let (again, _) = call(
+        srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(again, StatusCode::OK);
     let after = settled(srv.port(), sid, 2).await;
+    let notices = after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["item"]["code"] == "manual_compaction")
+        .count();
+    assert_eq!(notices, 1, "{after}");
     assert_eq!(after["session"]["resumeToken"], Value::Null, "{after}");
 
     say(srv.port(), sid, "after compaction").await;

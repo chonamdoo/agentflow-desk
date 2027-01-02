@@ -162,7 +162,7 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
             instructions: af_desk_server::providers::InstructionPolicy {
                 channel: af_desk_server::providers::InstructionChannel::FirstTurnPrompt,
                 handoff_on_resume: false,
-                reports_compaction: true,
+                reports_compaction: af_desk_server::providers::CompactionReporting::Native,
                 session_self_read_root_files: &[],
                 bot_self_read_root_files: &[],
             },

@@ -4316,6 +4316,31 @@ impl DeskDb {
         Ok((self.get_session(id)?, seq))
     }
 
+    pub fn record_turn_compaction(
+        &self,
+        notice: &crate::turn_results::TurnNoticeInput<'_>,
+        native: bool,
+        context_tokens: Option<i64>,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let registration = crate::turn_results::record_turn_notice_on_tx(tx, notice)?;
+                if registration.inserted && native {
+                    record_session_compaction_event_on_tx(
+                        tx,
+                        notice.session_id,
+                        false,
+                        "compact_boundary",
+                        "provider",
+                        None,
+                        context_tokens,
+                    )?;
+                }
+                Ok(registration.inserted)
+            })
+        })
+    }
+
     pub fn record_session_compaction_event(
         &self,
         session_id: &str,
@@ -5752,6 +5777,22 @@ impl DeskDb {
                         &counts,
                         chrono::Utc::now().timestamp_millis(),
                     )?;
+                    let anchor = tx.query_row(
+                        "SELECT id FROM turns WHERE session_id = ?1 AND status != 'queued' ORDER BY rowid DESC LIMIT 1",
+                        [&sid],
+                        |row| row.get::<_, String>(0),
+                    ).optional()?;
+                    if let Some(anchor) = anchor {
+                        crate::turn_results::record_turn_notice_on_tx(tx, &crate::turn_results::TurnNoticeInput {
+                            session_id: &sid,
+                            turn_id: &anchor,
+                            thread_id: None,
+                            level: "info",
+                            code: "manual_compaction",
+                            message: "대화 내용을 압축했습니다.",
+                            data: Some(json!({"estimated": false, "reason": "manual_compact"})),
+                        })?;
+                    }
                     let eff_thread_id = last_open_turn
                         .as_ref()
                         .map(|(_, tid)| tid.clone())

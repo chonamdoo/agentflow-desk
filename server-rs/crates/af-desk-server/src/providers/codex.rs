@@ -410,7 +410,7 @@ impl ProviderAdapter for CodexAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
-            reports_compaction: false,
+            reports_compaction: super::CompactionReporting::Native,
             session_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
             bot_self_read_root_files: &["AGENTS.override.md", "AGENTS.md"],
         },

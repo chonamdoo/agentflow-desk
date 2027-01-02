@@ -637,6 +637,16 @@ async fn resumed_turn_without_a_recorded_style_hash_treats_the_style_as_changed(
 
         let unchanged =
             prepare_session_turn_context(&db, &data_dir, &session, &session.cwd, "다음 질문").await;
+        if af_desk_server::providers::SupportedProvider::from_id(provider)
+            .unwrap()
+            .descriptor()
+            .instructions
+            .reports_compaction
+            == af_desk_server::providers::CompactionReporting::Native
+        {
+            assert_eq!(style_prefix(&unchanged.effective_prompt), None);
+            continue;
+        }
         let block = style_prefix(&unchanged.effective_prompt).unwrap_or_else(|| {
             panic!(
                 "{provider}: a CLI that does not report compaction gets the style every turn: {}",

@@ -554,7 +554,7 @@ impl ProviderAdapter for GrokAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::SystemPromptEveryTurn,
             handoff_on_resume: false,
-            reports_compaction: false,
+            reports_compaction: super::CompactionReporting::Native,
             session_self_read_root_files: &[],
             bot_self_read_root_files: &[],
         },

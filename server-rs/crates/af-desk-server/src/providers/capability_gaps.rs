@@ -559,7 +559,10 @@ fn capability_states_from_parts(
             ProviderCapabilityKey::QuotaRefresh,
             quota_refresh != QuotaRefreshPolicy::NotTracked,
         ),
-        (ProviderCapabilityKey::ReportsCompaction, reports_compaction),
+        (
+            ProviderCapabilityKey::ReportsCompaction,
+            reports_compaction != super::CompactionReporting::Unsupported,
+        ),
         (ProviderCapabilityKey::CliSync, cli_sync.is_some()),
         (ProviderCapabilityKey::ConfigRoot, config_root.is_some()),
         (ProviderCapabilityKey::SkillsUserDir, user_dir.is_some()),

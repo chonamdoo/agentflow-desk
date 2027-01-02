@@ -1413,6 +1413,7 @@ impl ProviderDescriptor {
                 ModelRefreshPolicy::ManualOnly => ModelRefreshDto::Manual,
             },
             capabilities: ProviderCapabilitiesDto {
+                compaction_reporting: self.instructions.reports_compaction.effective(),
                 reasoning_effort: self.models.reasoning_effort,
                 routing_tools: match self.capabilities.bot_routing {
                     BotRouting::ResponseTags => false,
@@ -1591,12 +1592,31 @@ pub enum LoginVerification {
     NotRequired,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReporting {
+    Native,
+    Estimated,
+    #[default]
+    Unsupported,
+}
+
+impl CompactionReporting {
+    pub fn effective(self) -> Self {
+        if self == Self::Estimated && crate::mcp_schema_compat::is_class_b_off() {
+            Self::Unsupported
+        } else {
+            self
+        }
+    }
+}
+
 /// How role and shared `INSTRUCTIONS.md` prompts are injected across initial and resumed turns.
 #[derive(Debug, Clone, Copy)]
 pub struct InstructionPolicy {
     pub channel: InstructionChannel,
     pub handoff_on_resume: bool,
-    pub reports_compaction: bool,
+    pub reports_compaction: CompactionReporting,
     pub session_self_read_root_files: &'static [&'static str],
     pub bot_self_read_root_files: &'static [&'static str],
 }
@@ -1643,7 +1663,7 @@ impl InstructionPolicy {
             }
             (_, None) => ResponseStyleDelivery::Clear,
             (DeliveredResponseStyle::Sha256(prev), Some(current)) if prev == current => {
-                if self.reports_compaction && !input.compacted {
+                if self.reports_compaction == CompactionReporting::Native && !input.compacted {
                     ResponseStyleDelivery::Omit
                 } else {
                     ResponseStyleDelivery::Repeat
@@ -2159,6 +2179,8 @@ pub enum AccountLogoutError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderCapabilitiesDto {
+    #[serde(default)]
+    pub compaction_reporting: CompactionReporting,
     pub reasoning_effort: bool,
     pub routing_tools: bool,
     pub auto_fallback: bool,
@@ -4582,9 +4604,8 @@ pub(crate) mod tests {
                         (SupportedProvider::Claude | SupportedProvider::Grok, _) | (_, false) => {
                             CarriedByInstructions
                         }
-                        (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
-                            resumed_without_compaction_report[index]
-                        }
+                        (SupportedProvider::Codex, true) => resumed_with_compaction_report[index],
+                        (SupportedProvider::Agy, true) => resumed_without_compaction_report[index],
                         #[cfg(feature = "synthetic-provider")]
                         (_, true) => resumed_without_compaction_report[index],
                     };
@@ -4599,7 +4620,7 @@ pub(crate) mod tests {
         let reporting = InstructionPolicy {
             channel: InstructionChannel::FirstTurnPrompt,
             handoff_on_resume: false,
-            reports_compaction: true,
+            reports_compaction: CompactionReporting::Native,
             session_self_read_root_files: &[],
             bot_self_read_root_files: &[],
         };

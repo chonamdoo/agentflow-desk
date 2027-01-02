@@ -249,7 +249,7 @@ impl ProviderAdapter for AgyAdapter {
         instructions: InstructionPolicy {
             channel: InstructionChannel::FirstTurnPromptWithResumeFallback,
             handoff_on_resume: true,
-            reports_compaction: false,
+            reports_compaction: super::CompactionReporting::Estimated,
             session_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
             bot_self_read_root_files: &["AGENTS.md", "GEMINI.md"],
         },
