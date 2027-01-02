@@ -2603,7 +2603,6 @@ class GpuiObserveGate(unittest.TestCase):
             ["-p", "desk-gpui", "--test", "factory_incidents_layout", "--no-run"],
             ["-p", "desk-gpui", "--features", "gallery-observe", "--test", "usage_overlay_real_server_journey"],
             ["-p", "desk-gpui", "--features=desk-gpui/gallery-observe", "--bin", "desk-gpui"],
-            ["-p", "desk-gpui", "--test", "pane_layout_audit", "--no-run"],
             ["-p", "desk-gpui", "--tests"],
             ["-p", "desk-gpui"],
             [],

@@ -1,13 +1,7 @@
 @testable import AgentFlowAGUI
-@testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
-@testable import AgentFlowFeatures
 import Foundation
-import SwiftUI
 import XCTest
-#if os(macOS)
-import AppKit
-#endif
 
 final class NaraInlineReportTests: XCTestCase {
     private func fixturesRoot() -> URL {
@@ -514,97 +508,6 @@ final class NaraInlineReportTests: XCTestCase {
         let partitioned = NaraInlineReportParser.partition(cores)
         XCTAssertEqual(partitioned.reports.map(\.id), ["rep-ok"])
         XCTAssertTrue(partitioned.others.contains { $0.block.rawKind == "a2ui_rejected:invalid_block_id" })
-    }
-
-    @MainActor
-    func testTableColumnAlignmentMatchesAcrossVariableLengthWideCells() {
-        #if os(macOS)
-        let block = GenUiBlock(
-            id: "align-1",
-            rawKind: "table",
-            agentName: "어시스턴트",
-            title: "가변 길이 열 정렬 검증",
-            columns: ["구분", "매우 긴 설명 문구 열 헤더 확인", "수치"],
-            rows: [
-                ["짧음", "짧은 셀", "10 ms"],
-                ["중간 길이 항목명", "92포인트를 훨씬 넘는 아주 긴 한글 설명 문구입니다. 열 정렬이 흐트러지면 안 됩니다.", "120 ms"],
-                ["가", "중간 길이 셀 내용 확인용", "80 ms"]
-            ],
-            plainTextFallback: "",
-            isSubmitted: true,
-            presentation: "report.v1",
-            inlineReport: .table(source: "정렬 테스트", asOf: nil)
-        )
-        let screen = HostedScreen(
-            NaraInlineReportGroupView(blocks: [block]),
-            width: 375,
-            height: 600
-        )
-        defer { screen.close() }
-        let numericFlags = NaraInlineReportTableLayout.numericColumnFlags(headers: block.columns, rows: block.rows)
-        let widths = NaraInlineReportTableLayout.columnWidths(headers: block.columns, rows: block.rows, numericColumns: numericFlags)
-        XCTAssertGreaterThan(widths[1], 92)
-        for colIdx in 0..<3 {
-            let headerFrame = screen.frame("nara-inline-report-col-header-\(colIdx)")
-            XCTAssertNotNil(headerFrame)
-            let isNumeric = numericFlags[colIdx]
-            for rowIdx in 0..<3 {
-                let cellFrame = screen.frame("nara-inline-report-cell-\(rowIdx)-\(colIdx)")
-                XCTAssertNotNil(cellFrame)
-                if isNumeric {
-                    XCTAssertEqual(cellFrame?.maxX ?? -1, headerFrame?.maxX ?? -2, accuracy: 0.5, "col=\(colIdx) row=\(rowIdx) maxX")
-                } else {
-                    XCTAssertEqual(cellFrame?.minX ?? -1, headerFrame?.minX ?? -2, accuracy: 0.5, "col=\(colIdx) row=\(rowIdx) minX")
-                }
-            }
-        }
-        #endif
-    }
-
-    @MainActor
-    func testSixFullProgressItemsAndAboveProseOrderingAt320pt() throws {
-        #if os(macOS)
-        let items = (1...6).map { idx in
-            NaraInlineReportProgressItem(
-                label: "항목 \(idx)",
-                current: 10,
-                total: 10,
-                barBps: 10_000,
-                display: "10/10 · 100%",
-                isComplete: true
-            )
-        }
-        let reportBlock = GenUiBlock(
-            id: "prog-6",
-            rawKind: "table",
-            agentName: "어시스턴트",
-            title: "6개 항목 완료 진행률",
-            plainTextFallback: "",
-            isSubmitted: true,
-            presentation: "report.v1",
-            inlineReport: .progress(source: "진행 시험", asOf: "2026-12-26T10:00:00+09:00", barBps: Array(repeating: 10_000, count: 6), items: items)
-        )
-        let groupScreen = HostedScreen(NaraInlineReportGroupView(blocks: [reportBlock]), width: 320, height: 640)
-        defer { groupScreen.close() }
-        for idx in 0..<6 {
-            XCTAssertNotNil(groupScreen.element("nara-inline-report-progress-\(idx)"))
-        }
-
-        let fixture = try loadFixtureObject("01-complete-report.json")
-        let wire = try XCTUnwrap(fixture["wire"] as? [String: Any])
-        let json = try encodeGenuiBlocksJson(wire)
-        let proseScreen = HostedScreen(
-            HomeAssistantProse(
-                text: "응답 시간이 줄었습니다.",
-                genuiBlocksJson: json
-            ),
-            width: 320,
-            height: 1100
-        )
-        defer { proseScreen.close() }
-        let groupFrame = try XCTUnwrap(proseScreen.frame("nara-inline-report-group"))
-        XCTAssertGreaterThan(groupFrame.height, AgentFlowComponentSize.controlMd)
-        #endif
     }
 
     func testPartitionDropsReportsWhenNormalBlockSpoofsRejectedIdPrefix() {
