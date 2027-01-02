@@ -352,6 +352,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                     service_tiers: Vec::new(),
                 },
             ],
+            dropped_models: Default::default(),
         },
         PickerProvider {
             id: "codex".to_string(),
@@ -369,6 +370,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                 is_default: true,
                 service_tiers: Vec::new(),
             }],
+            dropped_models: Default::default(),
         },
     ]
 }

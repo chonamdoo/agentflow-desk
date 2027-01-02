@@ -12,11 +12,10 @@ use crate::{
     CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
     ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta,
     apply_session_model_patch_confirmed, apply_session_model_patch_failed,
-    build_delete_confirm_copy, build_sidebar_project_items,
-    next_session_for_project, resolve_active_session_selection_with_source,
-    resolve_empty_project_session_fallback, resolve_project_selection_target,
-    resolve_session_model_patch, should_enter_workspace_empty_on_project_remove,
-    workspace_empty_subtitle,
+    build_delete_confirm_copy, build_sidebar_project_items, next_session_for_project,
+    resolve_active_session_selection_with_source, resolve_empty_project_session_fallback,
+    resolve_project_selection_target, resolve_session_model_patch,
+    should_enter_workspace_empty_on_project_remove, workspace_empty_subtitle,
 };
 
 fn sample_project_overview(id: &str, name: &str, session_ids: &[&str]) -> ProjectOverview {
@@ -69,6 +68,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                 default_effort: Some("medium".to_string()),
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         },
         PickerProvider {
             id: "codex".to_string(),
@@ -86,6 +86,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                 default_effort: Some("high".to_string()),
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         },
         PickerProvider {
             id: "agy".to_string(),
@@ -103,6 +104,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                 default_effort: None,
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         },
     ]
 }

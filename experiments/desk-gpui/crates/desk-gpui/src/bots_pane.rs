@@ -7968,6 +7968,7 @@ impl BotsPane {
                 discovery_status: None,
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             })
             .collect()
     }
@@ -21549,11 +21550,33 @@ impl BotsPane {
                 .unwrap_or_default(),
         );
         let editor_open = self.subagent_editor_open_by_bot.contains(&bot.bot_id);
-        let providers = filter_subagent_providers_for_mode(
-            &self.registry,
-            &self.effective_subagent_providers(),
-            &config.mode,
-        );
+        let all_providers = self.effective_subagent_providers();
+        let providers =
+            filter_subagent_providers_for_mode(&self.registry, &all_providers, &config.mode);
+        let unsupported_auto_providers: Vec<&PickerProvider> = if config.mode == "auto" {
+            all_providers
+                .iter()
+                .filter(|provider| !is_auto_poolable_subagent_harness(&self.registry, &provider.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let excluded_saved_names: Vec<String> = if config.mode == "auto" {
+            let mut names = Vec::new();
+            if let Some(raw_saved) = self.raw_subagent_configs_by_bot.get(&bot.bot_id) {
+                for spec in &raw_saved.sub_agents {
+                    if !is_auto_poolable_subagent_harness(&self.registry, &spec.harness) {
+                        let label = self.registry.display_name(&spec.harness);
+                        if !label.trim().is_empty() && !names.iter().any(|n| n == &label) {
+                            names.push(label);
+                        }
+                    }
+                }
+            }
+            names
+        } else {
+            Vec::new()
+        };
         let mode_label = match config.mode.as_str() {
             "off" => "끄기",
             "manual" => "직접 지정",
@@ -21777,6 +21800,30 @@ impl BotsPane {
         card = card.child(crate::ui_components::nara::nara_limit_switch_reason(
             palette,
         ));
+        if !excluded_saved_names.is_empty() {
+            card = card.child(crate::ui_components::nara::nara_unavailable_feature_row(
+                "bots-insp-subagent-excluded-auto",
+                "자동 전환 후보에서 제외된 제공자",
+                format!(
+                    "{}은(는) 자동 전환 후보를 지원하지 않아 자동 모드에서 제외됩니다. 직접 지정 모드에서는 사용할 수 있습니다.",
+                    excluded_saved_names.join(", ")
+                ),
+                palette,
+            ));
+        }
+        if config.sub_agents.is_empty() && !unsupported_auto_providers.is_empty() {
+            let mut unavail_row = render_wrap_chip_row();
+            for (u_ix, prov) in unsupported_auto_providers.iter().enumerate() {
+                unavail_row =
+                    unavail_row.child(crate::ui_components::nara::nara_unavailable_feature_chip(
+                        ("bots-insp-auto-prov-unavail", u_ix),
+                        prov.display_name.clone(),
+                        "자동 후보 미지원",
+                        palette,
+                    ));
+            }
+            card = card.child(unavail_row);
+        }
 
         for (slot_ix, spec) in config.sub_agents.iter().enumerate() {
             let spec_norm = self
@@ -21831,6 +21878,15 @@ impl BotsPane {
                         }))
                         .child(prov.display_name.clone()),
                 );
+            }
+            for (u_ix, prov) in unsupported_auto_providers.iter().enumerate() {
+                slot_prov =
+                    slot_prov.child(crate::ui_components::nara::nara_unavailable_feature_chip(
+                        ("bots-insp-slot-prov-unavail", slot_ix * 32 + u_ix),
+                        prov.display_name.clone(),
+                        "자동 후보 미지원",
+                        palette,
+                    ));
             }
 
             let selected_provider =
@@ -31140,6 +31196,7 @@ mod tests {
                 discovery_status: None,
                 discovery_error: None,
                 models: Vec::new(),
+                dropped_models: Default::default(),
             })
             .collect();
         let auto_providers = filter_subagent_providers_for_mode(&registry, &catalog, "auto");
@@ -31276,6 +31333,7 @@ mod tests {
             discovery_status: Some("pending".to_string()),
             discovery_error: None,
             models: Vec::new(),
+            dropped_models: Default::default(),
         }];
         assert_eq!(
             pending_subagent_model_refresh_provider_id(
@@ -31307,6 +31365,7 @@ mod tests {
                 default_effort: None,
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let matched = find_subagent_provider(&registry, &live_providers, "antigravity")
             .expect("alias matches agy");

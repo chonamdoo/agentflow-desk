@@ -1071,7 +1071,10 @@ pub struct ProviderAccountsViewState {
     pub cli_update_fetched_generation: Option<u64>,
     pub cli_update_fetched_providers: HashSet<String>,
     pub cli_update_errors: BTreeMap<String, String>,
+    pub cli_auto_update_errors: BTreeMap<String, String>,
+    pub cli_reinstall_errors: BTreeMap<String, String>,
     pub cli_reinstalling_root: Option<String>,
+    pub server_connected: bool,
     pub account_failover: BTreeMap<String, ProviderAccountFailoverPolicy>,
     pub account_capabilities_by_provider: BTreeMap<String, ProviderAccountCapabilities>,
     pub raw_providers_settings: Option<Value>,
@@ -1116,7 +1119,10 @@ impl Default for ProviderAccountsViewState {
             cli_update_triggering: HashSet::new(),
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
+            cli_auto_update_errors: BTreeMap::new(),
+            cli_reinstall_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
+            server_connected: true,
             cli_update_fetched_generation: None,
             cli_update_fetched_providers: HashSet::new(),
             account_failover: BTreeMap::new(),
@@ -1202,6 +1208,14 @@ impl ProviderAccountsViewState {
             || self.pending_impact.is_some()
     }
 
+    pub fn set_server_connected(&mut self, connected: bool) {
+        self.server_connected = connected;
+        if !connected {
+            self.cli_update_pending_confirm = None;
+            self.cli_auto_update_pending_consent = None;
+        }
+    }
+
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
@@ -1256,7 +1270,10 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_update_errors.clear();
             self.cli_auto_update_saving.clear();
+            self.cli_auto_update_errors.clear();
+            self.cli_reinstall_errors.clear();
             self.cli_update_pending_confirm = None;
             self.cli_auto_update_pending_consent = None;
             self.cli_update_triggering.clear();
@@ -3807,12 +3824,15 @@ fn render_provider_accounts_settings_observed_internal(
             ));
         }
         let inline_update = cli_status.filter(|status| {
-            !state.show_accounts()
+            state.server_connected
+                && !state.show_accounts()
                 && state.provider_supports_cli_lookup(&item.id)
                 && status.state == ProviderCliUpdateState::Idle
                 && status.last_update.is_none()
                 && !status.af_reinstall_needed
                 && !state.cli_update_errors.contains_key(&item.id)
+                && !state.cli_auto_update_errors.contains_key(&item.id)
+                && !state.cli_reinstall_errors.contains_key(&item.id)
                 && status.current_version.is_some()
                 && status.latest_version.is_some()
         });
@@ -4085,6 +4105,21 @@ fn render_provider_accounts_settings_observed_internal(
                     &item.id,
                     None,
                     cli_status,
+                    state,
+                    palette,
+                    on_action.clone(),
+                ),
+            );
+        } else if cli_status.is_none()
+            && state.cli_update_available
+            && let Some(err) = state.cli_update_errors.get(&item.id)
+        {
+            providers_card = providers_card.child(
+                crate::provider_cli_update_view::render_provider_cli_update_error_row(
+                    idx,
+                    &item.id,
+                    None,
+                    err,
                     state,
                     palette,
                     on_action.clone(),
@@ -5215,12 +5250,14 @@ mod tests {
                     display_name: "Claude".to_string(),
                     capabilities: Value::Null,
                     models: vec![json!({ "id": "opus" })],
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Value::Null,
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             accounts: vec![
@@ -6524,12 +6561,14 @@ exit 1
                     display_name: "Claude".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "codex".to_string(),
                     display_name: "Codex".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()
@@ -6587,6 +6626,17 @@ exit 1
         state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
         assert!(state.cli_update_pending_confirm.is_none());
         assert!(!state.cli_update_errors.contains_key("claude"));
+
+        state
+            .cli_auto_update_errors
+            .insert("claude".to_string(), "저장 실패: offline".to_string());
+        assert!(!state.cli_update_errors.contains_key("claude"));
+        state.cli_update_pending_confirm = Some("claude".to_string());
+        state.cli_auto_update_pending_consent = Some("claude".to_string());
+        state.set_server_connected(false);
+        assert!(!state.server_connected);
+        assert!(state.cli_update_pending_confirm.is_none());
+        assert!(state.cli_auto_update_pending_consent.is_none());
     }
 
     #[test]
@@ -7058,12 +7108,14 @@ exit 1
                     display_name: "Acme AI".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
                 ProviderInfo {
                     id: "unregistered".to_string(),
                     display_name: "Unregistered".to_string(),
                     capabilities: Default::default(),
                     models: Vec::new(),
+                    dropped_models: None,
                 },
             ],
             ..Default::default()

@@ -4667,6 +4667,7 @@ impl DeskApp {
                                 .update(cx, |control, cx| control.bind(None, cx));
                             app.settings_pane
                                 .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                            app.provider_accounts_state.set_server_connected(false);
                             app.remote_attach_progress = Some(failure.to_progress());
                             app.qa_pane.update(cx, |pane, cx| {
                                 pane.connected = false;
@@ -7598,7 +7599,10 @@ impl DeskApp {
             add_account_modal,
             show_add_account_modal: false,
             pending_add_account_focus: false,
-            provider_accounts_state: ProviderAccountsViewState::default(),
+            provider_accounts_state: ProviderAccountsViewState {
+                server_connected: false,
+                ..Default::default()
+            },
             provider_accounts_ever_loaded: false,
             host_login_recheck_state: None,
             host_login_unconfirmed: HashMap::new(),
@@ -10232,6 +10236,7 @@ impl DeskApp {
                     discovery_status: None,
                     discovery_error: None,
                     models: Vec::new(),
+                    dropped_models: Default::default(),
                 });
             }
         }
@@ -11580,6 +11585,7 @@ impl DeskApp {
             pane.set_permission_scope_connected(false, cx);
             pane.set_permission_scope_runtime_safety(None, None, cx);
         });
+        self.provider_accounts_state.set_server_connected(false);
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -13336,6 +13342,10 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.reset_for_connection_change(cx));
             self.settings_pane
                 .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
+            self.provider_accounts_state.set_server_connected(false);
+            self.provider_accounts_state.cli_update_errors.clear();
+            self.provider_accounts_state.cli_auto_update_errors.clear();
+            self.provider_accounts_state.cli_reinstall_errors.clear();
             self.health_studio_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane
@@ -13636,6 +13646,7 @@ impl DeskApp {
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.host_came_back();
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.provider_accounts_state.set_server_connected(true);
                 self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
@@ -13820,6 +13831,7 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                self.provider_accounts_state.set_server_connected(false);
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = false;
                     cx.notify();
@@ -13861,6 +13873,7 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                self.provider_accounts_state.set_server_connected(false);
                 self.automations_pane
                     .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                 let (dest, port) = match &self.connection_mode {
@@ -13919,6 +13932,7 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.invalidate_connection(cx));
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                self.provider_accounts_state.set_server_connected(false);
                 let remote_port =
                     (self.args.remote_attach_port != 0).then_some(self.args.remote_attach_port);
                 self.remote_attach_progress = Some(
@@ -13969,6 +13983,7 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.provider_accounts_state.set_server_connected(true);
                 self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 if was_disconnected && self.usage_overlay.open {
                     self.refresh_usage_overlay(cx);
@@ -14005,6 +14020,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.lost_transport(cx));
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                    self.provider_accounts_state.set_server_connected(false);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.on_work_items_connection_reset();
                         cx.notify();
@@ -14056,6 +14072,7 @@ impl DeskApp {
                             pane.set_permission_scope_connected(true, cx);
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        self.provider_accounts_state.set_server_connected(true);
                         self.surface_state.connection.reconnecting =
                             self.reconnect_ui_phase.on_connected();
                         if was_disconnected && self.usage_overlay.open {
@@ -14257,6 +14274,8 @@ impl DeskApp {
                     }
                 }
                 let is_connected = self.surface_state.connection.connected;
+                self.provider_accounts_state
+                    .set_server_connected(is_connected);
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
                     cx.notify();
@@ -21437,11 +21456,7 @@ impl DeskApp {
                     .project_defaults
                     .get(&project_id)
                     .and_then(|d| d.provider.clone())
-                    .filter(|p| {
-                        self.provider_registry
-                            .resolve(p)
-                            .is_some_and(|d| d.enabled && d.capabilities.af_coding_delegation)
-                    })
+                    .filter(|p| !p.trim().is_empty())
                     .or_else(|| {
                         self.provider_registry
                             .descriptors()
@@ -22670,6 +22685,9 @@ impl DeskApp {
                     self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 }
                 self.provider_accounts_state
+                    .cli_auto_update_errors
+                    .remove(&provider_id);
+                self.provider_accounts_state
                     .cli_auto_update_saving
                     .insert(provider_id);
                 cx.notify();
@@ -22701,6 +22719,9 @@ impl DeskApp {
                                     .cli_auto_update_settings
                                     .insert(provider_id.clone(), auto.enabled);
                             }
+                            self.provider_accounts_state
+                                .cli_auto_update_errors
+                                .remove(&provider_id);
                             self.provider_accounts_state.apply_cli_update_loaded(
                                 provider_id,
                                 Ok(status),
@@ -22721,7 +22742,7 @@ impl DeskApp {
                             let refresh_err = outcome
                                 .refresh_error
                                 .unwrap_or_else(|| "최신 상태를 불러오지 못했습니다".to_string());
-                            self.provider_accounts_state.cli_update_errors.insert(
+                            self.provider_accounts_state.cli_auto_update_errors.insert(
                                 provider_id,
                                 format!("저장됨 · 상태 새로고침 실패: {refresh_err}"),
                             );
@@ -22729,14 +22750,16 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.provider_accounts_state
-                            .cli_update_errors
+                            .cli_auto_update_errors
                             .insert(provider_id, format!("저장 실패: {err}"));
                     }
                 }
                 cx.notify();
             }
             BackendMsg::RequestProviderCliUpdateConfirm(provider_id) => {
-                self.provider_accounts_state.cli_update_pending_confirm = Some(provider_id);
+                if self.provider_accounts_state.server_connected {
+                    self.provider_accounts_state.cli_update_pending_confirm = Some(provider_id);
+                }
                 cx.notify();
             }
             BackendMsg::CancelProviderCliUpdateConfirm => {
@@ -22744,7 +22767,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RequestProviderCliAutoUpdateConsent(provider_id) => {
-                self.provider_accounts_state.cli_auto_update_pending_consent = Some(provider_id);
+                if self.provider_accounts_state.server_connected {
+                    self.provider_accounts_state.cli_auto_update_pending_consent =
+                        Some(provider_id);
+                }
                 cx.notify();
             }
             BackendMsg::CancelProviderCliAutoUpdateConsent => {
@@ -22769,10 +22795,17 @@ impl DeskApp {
                 {
                     self.provider_accounts_state.cli_reinstalling_root = None;
                 }
-                if let Err(err) = result {
-                    self.provider_accounts_state
-                        .cli_update_errors
-                        .insert(provider_id, err);
+                match result {
+                    Ok(()) => {
+                        self.provider_accounts_state
+                            .cli_reinstall_errors
+                            .remove(&provider_id);
+                    }
+                    Err(err) => {
+                        self.provider_accounts_state
+                            .cli_reinstall_errors
+                            .insert(provider_id, err);
+                    }
                 }
                 cx.notify();
             }
@@ -24193,10 +24226,20 @@ impl DeskApp {
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(info) => {
-                            p.notice = Some((
-                                format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status),
-                                info.status == "failed",
-                            ));
+                            let dropped = info.dropped_models_summary();
+                            let msg = if let Some(dropped_line) =
+                                crate::model_picker::format_dropped_models_notice(
+                                    &dropped,
+                                    p.display_lang,
+                                ) {
+                                format!(
+                                    "{} 모델 목록 새로고침 완료 ({}) · {dropped_line}",
+                                    info.id, info.status
+                                )
+                            } else {
+                                format!("{} 모델 목록 새로고침 완료 ({})", info.id, info.status)
+                            };
+                            p.notice = Some((msg, info.status == "failed"));
                         }
                         Err(err) => p.notice = Some((err, true)),
                     }
@@ -24444,6 +24487,7 @@ impl DeskApp {
         if matches!(state.connection, ConnectionState::Disconnected) {
             self.settings_pane
                 .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+            self.provider_accounts_state.set_server_connected(false);
         }
         self.thread_pane
             .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
@@ -24618,6 +24662,7 @@ impl DeskApp {
                 .lock()
                 .expect("project_default_accounts") = self.project_default_accounts.clone();
             self.provider_accounts_state.sync_from_snapshot(snap);
+            self.provider_accounts_state.set_server_connected(ws_open);
             self.provider_accounts_state
                 .sync_active_project(self.active_project_id.as_deref(), &snap.projects);
             let role_providers = self.enabled_picker_providers();
@@ -33567,6 +33612,7 @@ impl DeskApp {
                     .collect();
                 let ui_tx = self.backend.ui_tx.clone();
                 let search_tx = self.backend.ui_tx.clone();
+                let cli_server_connected = self.provider_accounts_state.server_connected;
                 let card = render_provider_accounts_settings_observed_with_search(
                     &self.provider_accounts_state,
                     &self.provider_account_search_state.search_query,
@@ -33673,29 +33719,40 @@ impl DeskApp {
                             backend.dismiss_account_login_command(view_generation);
                         }
                         ProviderSettingsAction::RequestProviderCliUpdateConfirm(id) => {
-                            let _ = ui_tx.try_send(BackendMsg::RequestProviderCliUpdateConfirm(id));
+                            if cli_server_connected {
+                                let _ =
+                                    ui_tx.try_send(BackendMsg::RequestProviderCliUpdateConfirm(id));
+                            }
                         }
                         ProviderSettingsAction::CancelProviderCliUpdateConfirm => {
                             let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
                         }
                         ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
                             let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
-                            backend.trigger_provider_cli_update(view_generation, id);
+                            if cli_server_connected {
+                                backend.trigger_provider_cli_update(view_generation, id);
+                            }
                         }
                         ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
-                            backend.reinstall_af_root(
-                                view_generation,
-                                provider_id,
-                                root,
-                                reinstall_provider_ids.clone(),
-                            );
+                            if cli_server_connected {
+                                backend.reinstall_af_root(
+                                    view_generation,
+                                    provider_id,
+                                    root,
+                                    reinstall_provider_ids.clone(),
+                                );
+                            }
                         }
                         ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
-                            backend.reload_provider_cli_update(view_generation, id);
+                            if cli_server_connected {
+                                backend.reload_provider_cli_update(view_generation, id);
+                            }
                         }
                         ProviderSettingsAction::RequestProviderCliAutoUpdateConsent(id) => {
-                            let _ =
-                                ui_tx.try_send(BackendMsg::RequestProviderCliAutoUpdateConsent(id));
+                            if cli_server_connected {
+                                let _ = ui_tx
+                                    .try_send(BackendMsg::RequestProviderCliAutoUpdateConsent(id));
+                            }
                         }
                         ProviderSettingsAction::CancelProviderCliAutoUpdateConsent => {
                             let _ = ui_tx.try_send(BackendMsg::CancelProviderCliAutoUpdateConsent);
@@ -33704,11 +33761,13 @@ impl DeskApp {
                             provider_id,
                             enabled,
                         } => {
-                            backend.set_provider_cli_auto_update(
-                                view_generation,
-                                provider_id,
-                                enabled,
-                            );
+                            if cli_server_connected {
+                                backend.set_provider_cli_auto_update(
+                                    view_generation,
+                                    provider_id,
+                                    enabled,
+                                );
+                            }
                         }
                         ProviderSettingsAction::SetOwnerAutoRotate {
                             provider_id,
@@ -42083,6 +42142,7 @@ mod tests {
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -42100,6 +42160,7 @@ mod tests {
                     default_effort: None,
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ];
         let make_desc =
@@ -43366,6 +43427,7 @@ mod tests {
                 default_effort: Some("medium".to_string()),
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let sel = ModelSelection {
             service_tier: None,
@@ -43550,6 +43612,7 @@ mod tests {
                 default_effort: None,
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let acme_sel = ModelSelection {
             service_tier: None,
@@ -47053,6 +47116,7 @@ mod tests {
                 }],
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }];
         let ctx = SessionModelContext {
             provider: "acme".to_string(),

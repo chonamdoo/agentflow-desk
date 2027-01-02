@@ -530,7 +530,11 @@ fn seed_project_and_verify_server_refusal(
         assert!(figure_out.clone_yaml.is_none());
         assert_eq!(
             cleared_list.kit.supports_custom_report_workflows,
-            cleared_list.kit.capabilities.iter().any(|c| c == "afdesk/12")
+            cleared_list
+                .kit
+                .capabilities
+                .iter()
+                .any(|c| c == "afdesk/12")
         );
         let mut delegate_state = crate::bot_delegate_af::DelegateAfState::default();
         delegate_state.sync_projects(
@@ -558,7 +562,11 @@ fn seed_project_and_verify_server_refusal(
                         || cleared_list.kit.supports_custom_report_workflows)
             })
             .count();
-        let expected_builtins = cleared_list.builtins.iter().filter(|item| item.valid).count();
+        let expected_builtins = cleared_list
+            .builtins
+            .iter()
+            .filter(|item| item.valid)
+            .count();
         assert_eq!(
             delegate_state.compositions.len(),
             expected_builtins + expected_customs
@@ -1898,6 +1906,50 @@ pub fn run() {
                         });
                     })
                     .expect("populate AfStartTaskModal title");
+
+                probe.lock().expect("probe").clear();
+                click_probe.borrow_mut().clear();
+                any_win
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .expect("draw open modal 2 with unsupported default provider");
+                cx.update(|cx| {
+                    trigger_rendered_click(
+                        any_win,
+                        &probe,
+                        &click_probe,
+                        "af-start-submit",
+                        cx,
+                    );
+                })
+                .expect("click af-start-submit while default provider unsupported");
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let st = &app.af_start_modal.read(cx).state;
+                        assert!(!st.submitting);
+                        assert_eq!(
+                            st.active_provider_unsupported_title_ko(),
+                            "기본 제공자 미지원"
+                        );
+                        assert!(st.active_provider_unsupported_reason_ko().is_some());
+                        assert!(st.validation_error_ko.is_some());
+                        assert!(!marker_path.is_file());
+                    })
+                    .expect("verify unsupported default provider blocks start");
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.af_start_modal.update(cx, |modal, cx| {
+                            modal
+                                .state
+                                .select_provider(AfStartProviderChoice::Provider(
+                                    "claude".to_string(),
+                                ));
+                            cx.notify();
+                        });
+                    })
+                    .expect("select supported provider claude");
 
                 probe.lock().expect("probe").clear();
                 click_probe.borrow_mut().clear();

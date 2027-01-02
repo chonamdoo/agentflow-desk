@@ -419,6 +419,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
             description: None,
             service_tiers: Vec::new(),
         }],
+        dropped_models: Default::default(),
     }]
 }
 

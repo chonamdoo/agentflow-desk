@@ -131,6 +131,7 @@ fn sample_snapshot(seq: u64, model_id: &str, with_af: bool) -> Snapshot {
                     "models": [{ "id": model_id, "label": model_id, "efforts": ["medium", "high"] }]
                 }),
                 models: Vec::new(),
+                dropped_models: None,
             }],
         },
         providers: Vec::new(),

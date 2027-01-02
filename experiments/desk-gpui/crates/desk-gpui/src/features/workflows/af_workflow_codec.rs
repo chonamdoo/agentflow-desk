@@ -1939,6 +1939,7 @@ mod tests {
                 default_effort: default_effort.map(str::to_string),
                 is_default: false,
             }],
+            dropped_models: Default::default(),
         }]
     }
 
@@ -2202,6 +2203,7 @@ edges:
                         is_default: false,
                     },
                 ],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".to_string(),
@@ -2219,6 +2221,7 @@ edges:
                     default_effort: None,
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ];
 
@@ -2338,6 +2341,7 @@ edges:
                     default_effort: Some("medium".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "codex".to_string(),
@@ -2355,6 +2359,7 @@ edges:
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
             PickerProvider {
                 id: "agy".to_string(),
@@ -2377,6 +2382,7 @@ edges:
                     default_effort: Some("high".to_string()),
                     is_default: true,
                 }],
+                dropped_models: Default::default(),
             },
         ];
 

@@ -24219,6 +24219,7 @@ Idle: 2
                 default_effort: Some("medium".to_string()),
                 is_default: true,
             }],
+            dropped_models: Default::default(),
         }]);
         state.sync_accounts(vec![ProviderAccountWithStatus {
             account: ProviderAccount {
