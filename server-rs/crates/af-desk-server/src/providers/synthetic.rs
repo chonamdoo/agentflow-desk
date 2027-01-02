@@ -176,6 +176,7 @@ impl ProviderAdapter for SyntheticAdapter {
         }),
         login_dir_rule: LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["SYNTHETIC_"],
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
             isolated_extra_env: &[],
             subscription_env_removals: &[],
@@ -433,6 +434,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
         team: crate::providers::team_records::TeamSpec::NONE,
         login_store: None,
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &[],
             profile_dir: ProfileDirEnv::Custom(""),
             isolated_extra_env: &[],
             subscription_env_removals: &[],

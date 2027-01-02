@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use af_desk_db::bot_workflows::{MAX_WORKFLOW_STEPS, workflow_has_model};
+use af_desk_db::bot_workflows::{MAX_WORKFLOW_STEPS, parallel, workflow_has_model};
 use af_desk_db::workflow_trials::{
     MODEL_CALL_LIMIT, MODEL_WALL_TIMEOUT_MS, compute_canonical_sha256, trial_wall_cap,
 };
@@ -123,10 +123,7 @@ fn conditional_approval(steps: &[Value], pos: usize) -> bool {
 
 fn effect_counts(steps: &[Value], pos: usize, model_trial: bool) -> BTreeMap<EffectClass, usize> {
     let mut counts = BTreeMap::new();
-    for class in steps[..pos]
-        .iter()
-        .filter_map(|s| tool_effect_class(s, model_trial))
-    {
+    for class in parallel::walk(&steps[..pos]).filter_map(|s| tool_effect_class(s, model_trial)) {
         *counts.entry(class).or_default() += 1;
     }
     counts
@@ -134,8 +131,7 @@ fn effect_counts(steps: &[Value], pos: usize, model_trial: bool) -> BTreeMap<Eff
 
 fn later_classes(steps: &[Value], pos: usize, model_trial: bool) -> BTreeSet<EffectClass> {
     let prior = effect_counts(steps, pos, model_trial);
-    steps[pos + 1..]
-        .iter()
+    parallel::walk(&steps[pos + 1..])
         .filter_map(|s| tool_effect_class(s, model_trial))
         .filter(|class| !prior.contains_key(class))
         .collect()
@@ -197,7 +193,7 @@ pub fn default_locked_spec(
     let mut allowed = BTreeSet::new();
     let mut protected = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
-        if let Some(tool) = required_tool_for_step(step) {
+        for tool in parallel::walk(std::slice::from_ref(step)).filter_map(required_tool_for_step) {
             allowed.insert(tool.to_string());
         }
         let kind = step.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -391,8 +387,7 @@ impl ProtectedStepOrder {
 
     fn permits(&self, steps: &[Value], pos: usize) -> bool {
         let model_trial = workflow_has_model(steps);
-        !steps[..pos]
-            .iter()
+        !parallel::walk(&steps[..pos])
             .filter_map(|s| tool_effect_class(s, model_trial))
             .any(|class| match self {
                 Self::AllEffects => true,
@@ -758,7 +753,11 @@ pub fn validate_locked_spec_and_steps(
     let mut reached = ReachedTargets::default();
     let mut first_approval_idx: Option<usize> = None;
 
-    for (idx, step) in steps.iter().enumerate() {
+    for (idx, step) in steps
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| parallel::walk(std::slice::from_ref(s)).map(move |child| (i, child)))
+    {
         let kind = step.get("kind").and_then(Value::as_str).unwrap_or("");
         let name = step.get("stepName").and_then(Value::as_str).unwrap_or("");
         let req_tool = required_tool_for_step(step);

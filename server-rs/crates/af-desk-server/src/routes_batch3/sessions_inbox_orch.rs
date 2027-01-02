@@ -10,6 +10,7 @@ use std::sync::Arc;
 use af_desk_db::material_refs::MATERIAL_REF_KEY;
 use af_desk_db::pm_swarm::{HomeTargetBinding, NewHomeTargetBinding, RoleTurnGuard};
 use af_desk_db::write::new_uuid;
+use af_desk_db::write_sessions::{InitialTurnConflict, TeamCommandSource};
 use af_desk_db::write_sessions::{
     TurnOrigin, new_session_provider_id, normalize_session_provider_id, patched_session_provider_id,
 };
@@ -52,7 +53,9 @@ use crate::project_materials::MaterialSendTarget;
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_cli_process::StopState;
-use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
+use crate::session_runner::{
+    SpawnTurnParams, cancel_active_turn, check_queued_team_command, team_command_text,
+};
 use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
 use crate::worktree_retirement::{
     SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRemovalOutcome, WorktreeRetirement,
@@ -1430,6 +1433,108 @@ async fn dispatch_session_turn_action_locked(
     .map(|(val, _)| val)
 }
 
+fn team_project<'a>(session: &'a SessionRecord, data_dir: &Path) -> Option<&'a String> {
+    session.project_id.as_ref().filter(|_| {
+        session.role == "pm"
+            && crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir))
+    })
+}
+
+struct PmTeamCommand {
+    project_id: String,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    account: Option<String>,
+    text: String,
+}
+
+impl PmTeamCommand {
+    fn record(
+        self,
+        db: &DeskDb,
+        sid: &str,
+        body: &Value,
+        auto_approve: bool,
+        role_guard: Option<&RoleTurnGuard>,
+        source: TeamCommandSource<'_>,
+    ) -> Result<Value, DbError> {
+        let Self {
+            project_id,
+            provider,
+            model,
+            effort,
+            account,
+            text,
+        } = self;
+        let plan_id = format!("team-{}", new_uuid());
+        let slice_id = format!("slice-{plan_id}");
+        let request_id = af_desk_db::plan_slice_request_id(&plan_id, "team", 1);
+        let title: String = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("팀 작업")
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        let body_json = json!({
+            "baseOid": "team",
+            "slices": [{
+                "ref": "team",
+                "task": text,
+                "ownedPaths": [],
+                "acceptanceCommand": "",
+                "provider": provider,
+                "model": model,
+                "effort": effort,
+                "accountId": account,
+                "composition": null,
+                "completion": "human_approval",
+                "kind": af_desk_db::TEAM_COMMAND_TASK_KIND,
+                "title": title,
+                "dependsOn": [],
+            }]
+        })
+        .to_string();
+        let plan_sha = raw_message_sha256(&body_json);
+        let (_, _, estop_epoch) = db.get_estop_state()?;
+        let task = af_desk_db::NewPmWorkTask {
+            slice: af_desk_db::NewPmSwarmSlice {
+                slice_id,
+                project_id: project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.clone()),
+                plan_sha: Some(plan_sha.clone()),
+                authorized_estop_epoch: estop_epoch,
+                request_id,
+                pinned_provider: provider,
+                pinned_model: model,
+                pinned_effort: effort,
+            },
+            completion: af_desk_db::WorkCompletion::HumanApproval,
+            kind: Some(af_desk_db::TEAM_COMMAND_TASK_KIND.to_string()),
+            title: Some(title),
+            depends_on: Vec::new(),
+        };
+        let tasks = [task];
+        let plan_input = af_desk_db::PmWorkPlanInput {
+            parent_session_id: sid,
+            project_id: &project_id,
+            plan_id: &plan_id,
+            plan_sha: &plan_sha,
+            body_json: &body_json,
+            tasks: &tasks,
+        };
+        let (_, val) =
+            db.create_pm_team_command_task(&plan_input, auto_approve, role_guard, body, source)?;
+
+        Ok(val)
+    }
+}
+
 async fn dispatch_session_turn_action_locked_inner(
     env: &TurnDispatchEnv<'_>,
     sid: String,
@@ -1500,6 +1605,7 @@ async fn dispatch_session_turn_action_locked_inner(
             Vec::new()
         };
         let mut pending_rotation_commit: Option<(String, i64, bool)> = None;
+        let mut team_command = None;
         let (role_guard, turn_grant) = if is_control {
             (None, None)
         } else {
@@ -1815,7 +1921,7 @@ async fn dispatch_session_turn_action_locked_inner(
             ) {
                 return Err(agy_ro_conflict_err());
             }
-            match granted {
+            let grants = match granted {
                 Some(grant) => (Some(grant.turn_guard()), Some(grant)),
                 None => ungranted_role_turn(
                     db,
@@ -1824,7 +1930,38 @@ async fn dispatch_session_turn_action_locked_inner(
                     current.project_id.as_deref(),
                     mint_user_grant,
                 )?,
+            };
+            if matches!(act.as_str(), "messages" | "steer")
+                && send_now_mid_for_db.is_none()
+                && let Some(text) = team_command_text(req_provider, &body, &act)?
+                && side_chat_delivery_for_db.is_none()
+                && let Some(project_id) = team_project(&current, &data_dir_for_db)
+                && (origin == TurnOrigin::Owner || grants.1.as_ref().is_some_and(|g| g.provenance() == WakeProvenance::User))
+            {
+                let effort = match selection.as_ref() {
+                    Some(sel) => sel.effort.clone().or_else(|| {
+                        current.effort.clone().filter(|_| !sel.clear_effort
+                            && current.provider == sel.provider && current.model.as_ref() == Some(&sel.model))
+                    }),
+                    None => match &effort_patch {
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged => current.effort.clone(),
+                        af_desk_db::write_sessions::TurnEffortPatch::Clear => None,
+                        af_desk_db::write_sessions::TurnEffortPatch::Set(eff) => Some(eff.clone()),
+                    },
+                };
+                team_command = Some(PmTeamCommand {
+                    project_id: project_id.clone(),
+                    provider: req_provider.to_owned(),
+                    model: req_model.filter(|m| !m.trim().is_empty()).unwrap_or("default").to_owned(),
+                    effort,
+                    account: fallback_req_account.or(effective_account),
+                    text,
+                });
+                if db.session_has_client_message(&sid_c, &body)? {
+                    pending_rotation_commit = None;
+                }
             }
+            grants
         };
         let pending_recall_audit = if !is_control {
             match crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
@@ -1864,6 +2001,15 @@ async fn dispatch_session_turn_action_locked_inner(
                     message: "Session account changed concurrently".to_string(),
                 });
             }
+        }
+        if let Some(command) = team_command {
+            let auto_approve = is_owner
+                || actor_for_db == crate::http_primitives::SCOPE_MOBILE_STANDARD
+                || turn_grant.as_ref().is_some_and(WakeGrant::may_start_sessions);
+            let val = command.record(
+                db, &sid_c, &body, auto_approve, role_guard.as_ref(), TeamCommandSource::Message(sender_device_for_db.as_ref()),
+            )?;
+            return Ok(Ok((val, None, Vec::new(), None)));
         }
         let calls_bot = !is_control
             && selection.is_some()
@@ -2282,6 +2428,16 @@ async fn dispatch_session_turn_action_locked_inner(
         }
     } else if claimed_queued.is_some() {
         sync_db_events_and_notify(env.db, env.realtime).await;
+    }
+    if action == "messages" && val.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        let team_command = val.get("teamCommand").and_then(Value::as_bool) == Some(true);
+        if team_command || origin == TurnOrigin::Owner {
+            crate::session_runner::clear_idle_team_turn_dirs(env.db, env.state, env.data_dir, &sid)
+                .await;
+        }
+        if team_command && let Some(host) = env.state.work_tasks_host.get() {
+            host.nudge();
+        }
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -3696,6 +3852,11 @@ pub async fn handle(
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
+        if let Some(provider) = body.get("provider").and_then(Value::as_str)
+            && let Err(err) = team_command_text(provider, &body, "messages")
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let guard_ctx = ctx.as_material_guard();
         let target_project_id = body
             .get("projectId")
@@ -4286,6 +4447,14 @@ pub async fn handle(
         if let Some(obj) = resolved.as_object_mut() {
             obj.remove("appliedQuotes");
         }
+        let initial_command = match team_command_text(
+            resolved["provider"].as_str().unwrap_or_default(),
+            &body,
+            "messages",
+        ) {
+            Ok(command) => command,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
         let create_project_id = resolved
             .get("projectId")
             .and_then(Value::as_str)
@@ -4429,7 +4598,66 @@ pub async fn handle(
         };
         let mut created_applied_quotes: Option<Value> = None;
         let mut created_planned_memory_ids: Vec<String> = Vec::new();
-        if has_initial_turn {
+        let mut created_command = None;
+        let turn_force = force.clone();
+        let turn_owner = conflicts::owner(ctx.actor)
+            .ok()
+            .map(|()| ctx.actor.to_owned());
+
+        if let Some(text) = initial_command
+            && let Some(project_id) = team_project(&session, ctx.data_dir)
+        {
+            let command = PmTeamCommand {
+                project_id: project_id.clone(),
+                provider: session.provider.clone(),
+                model: session
+                    .model
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "default".to_owned()),
+                account: session.account_id.clone(),
+                effort: session.effort.clone(),
+                text,
+            };
+            let lock = ctx.state.session_lock(&session.id);
+            let _guard = lock.lock().await;
+            let key = session.id.clone();
+            let approve = crate::http_primitives::is_owner_approval_actor(ctx.actor)
+                || ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD;
+            let data_dir = ctx.data_dir.to_path_buf();
+            let recorded = run_db(ctx.db, move |db| {
+                let source = TeamCommandSource::Initial(InitialTurnConflict {
+                    force: turn_force.as_ref(),
+                    owner: turn_owner.as_deref(),
+                });
+                let result =
+                    command.record(db, &key, &body, approve, initial_guard.as_ref(), source)?;
+                let mut refreshed = crate::completion_checks::show_approved_commands_on_db(
+                    db,
+                    checks_enabled,
+                    &data_dir,
+                    db.get_session(&key)?,
+                );
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db,
+                    &data_dir,
+                    &mut refreshed,
+                );
+                Ok((refreshed, result))
+            })
+            .await;
+            let (refreshed, result) = match recorded {
+                Ok(pair) => pair,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            session = refreshed;
+            seq = result["seq"].as_i64().unwrap_or(seq);
+            created_command = Some(result);
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            if let Some(host) = ctx.state.session.work_tasks_host.get() {
+                host.nudge();
+            }
+        } else if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
@@ -4458,10 +4686,6 @@ pub async fn handle(
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
             let recall_actor = ctx.actor.to_string();
-            let turn_force = force.clone();
-            let turn_owner = conflicts::owner(ctx.actor)
-                .ok()
-                .map(|()| ctx.actor.to_owned());
             let turn_res = run_db(ctx.db, move |db| {
                 let last_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
                 let last_val = create_provenance.encode();
@@ -4620,6 +4844,20 @@ pub async fn handle(
             "session": session_value,
             "seq": seq
         });
+        if let Some(result) = created_command {
+            for key in [
+                "taskId",
+                "planId",
+                "turnId",
+                "threadId",
+                "itemId",
+                "teamCommand",
+                "pmModelCalls",
+                "approved",
+            ] {
+                resp_payload[key] = result[key].clone();
+            }
+        }
         if let Some(applied) = created_applied_quotes {
             resp_payload["appliedQuotes"] = applied;
         }
@@ -5179,6 +5417,28 @@ pub async fn handle(
                 if action == "interrupt" && body.get("checkOnly") == Some(&Value::Bool(true)) {
                     return Some(handle_stop_check(ctx, &sid, &b1).await);
                 }
+                if matches!(action, "messages" | "steer")
+                    && let Some(text) = message_text(&body)
+                    && crate::providers::SupportedProvider::ALL
+                        .iter()
+                        .any(|p| p.descriptor().team.is_command(text))
+                {
+                    let key = sid.clone();
+                    let session = match run_db(ctx.db, move |db| db.get_session(&key)).await {
+                        Ok(session) => session,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let selection = match ctx.chat_model_selection(&body).await {
+                        Ok(selection) => selection,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let provider = selection
+                        .as_ref()
+                        .map_or(session.provider.as_str(), |sel| &sel.provider);
+                    if let Err(err) = team_command_text(provider, &body, action) {
+                        return Some(db_error_response(err, &b1));
+                    }
+                }
                 if matches!(action, "messages" | "steer") {
                     if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
@@ -5313,6 +5573,13 @@ pub async fn handle(
                     if archive {
                         cancel_active_turn(&state_task.session, &sid_task);
                         realtime_task.pty_sessions.kill_for_session(&sid_task).await;
+                        crate::session_runner::clear_idle_team_turn_dirs(
+                            &db_task,
+                            &state_task.session,
+                            &data_dir_archive,
+                            &sid_task,
+                        )
+                        .await;
                         let db_sr = Arc::clone(&db_task);
                         let sid_sr = sid_task.clone();
                         let vault_sr = state_task.vault();
@@ -7921,17 +8188,19 @@ async fn handle_queue(
     let b1 = ctx.as_batch1();
     let is_write = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
     let sid_role_check = sid.clone();
-    if let Err(err) = run_db(ctx.db, move |db| {
-        db.get_session(&sid_role_check)?.validate_wire_role()?;
+    let queue_session = match run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_role_check)?;
+        session.validate_wire_role()?;
         if is_write {
             super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_role_check)?;
         }
-        Ok(())
+        Ok(session)
     })
     .await
     {
-        return Some(db_error_response(err, &b1));
-    }
+        Ok(session) => session,
+        Err(err) => return Some(db_error_response(err, &b1)),
+    };
     if qrest.is_empty() && *method == Method::POST {
         let body = match ctx.parse_json() {
             Ok(v) => v,
@@ -7944,6 +8213,11 @@ async fn handle_queue(
             .get("sender")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        if let Err(err) =
+            check_queued_team_command(&queue_session, &queue_session.provider, &body, "queue")
+        {
+            return Some(db_error_response(err, &b1));
+        }
         let body_meta = body.clone();
         let mut raw_input = queued_input(body);
         if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, true) {
@@ -7986,6 +8260,8 @@ async fn handle_queue(
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
             let mut input_checked = input;
+            let session = db.get_session(&sid)?;
+            check_queued_team_command(&session, &session.provider, &input_checked, "queue")?;
             if let Err(recall_err) =
                 crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
                     db,
@@ -8346,6 +8622,11 @@ async fn handle_queue(
             if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
                 return Some(db_error_response(err, &b1));
             }
+            if let Err(err) =
+                check_queued_team_command(&queue_session, &queue_session.provider, &body, "queue")
+            {
+                return Some(db_error_response(err, &b1));
+            }
             let body_meta = body.clone();
             let mut raw_input = queued_input(body);
             if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, false) {
@@ -8377,6 +8658,13 @@ async fn handle_queue(
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
                 let mut input_checked = input;
+                let session = db.get_session(&sid)?;
+                if team_command_text(&session.provider, &input_checked, "queue")?.is_some() {
+                    let saved = db.peek_queued_message(&sid, &mid_owned)?;
+                    let mut merged = input_checked.clone();
+                    af_desk_db::write_sessions::retain_queued_files(&mut merged, &saved.input);
+                    check_queued_team_command(&session, &session.provider, &merged, "queue")?;
+                }
                 if let Err(recall_err) =
                     crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
                         db,

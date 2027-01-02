@@ -87,6 +87,7 @@ data class BotParityUiState(
             estopActive -> "긴급 정지가 켜져 있어 대시보드를 바꿀 수 없어요."
             hostMode == HostMode.BOOT_HOLD -> "컴퓨터가 재개 대기 상태라 대시보드를 바꿀 수 없어요."
             hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING -> "호스트 점검 중이라 대시보드를 바꿀 수 없어요."
+            hostMode == HostMode.UNKNOWN -> "호스트 상태를 확인할 수 없어 대시보드를 바꿀 수 없어요."
             crossProjectBlocked -> "다른 프로젝트에 속한 봇의 대시보드는 여기서 바꿀 수 없어요."
             else -> null
         }

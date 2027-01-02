@@ -357,6 +357,9 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
             let Some(obj) = bucket.as_object() else {
                 continue;
             };
+            if obj.get("disabled") == Some(&Value::Bool(true)) {
+                continue;
+            }
             let Some(used_percent) = extract_used_percent(bucket) else {
                 continue;
             };

@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.BotToneSnapshot
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
+import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.ProjectAddReceipt
 import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
@@ -864,6 +865,13 @@ class SessionParityRepositoryImpl @Inject constructor(
                 "action_hash_mismatch",
                 "승인 대상이 변경됐습니다. 최신 요청을 다시 확인하세요.",
                 isConflict = true,
+            )
+        }
+        if (normalizedDecision == "approve" && PlanApprovalGuard.isEmptyPlanApprovalBlocked(latest)) {
+            throw ParityFailureException(
+                "empty_plan_approval",
+                PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+                httpStatus = 400,
             )
         }
         val permitted = if (normalizedDecision == "approve") {

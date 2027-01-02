@@ -480,6 +480,89 @@ data class WorkflowDelegationProgress(
     val reason: String? = null,
 )
 
+enum class WorkflowStepDisplayState(
+    val wire: String,
+    val labelKo: String,
+    val tone: StatusTone,
+) {
+    SUCCEEDED("succeeded", "완료", StatusTone.DONE),
+    FAILED("failed", "실패", StatusTone.FAILED),
+    RUNNING("running", "실행 중", StatusTone.RUNNING),
+    SKIPPED("skipped", "건너뜀", StatusTone.IDLE),
+    NOT_RUN("not_run", "미실행", StatusTone.IDLE),
+    AWAITING_APPROVAL("awaiting_approval", "승인 대기", StatusTone.NEEDS),
+    CANCELLED("cancelled", "취소됨", StatusTone.IDLE);
+
+    companion object {
+        fun fromWire(raw: String?): WorkflowStepDisplayState {
+            val normalized = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.wire == normalized } ?: NOT_RUN
+        }
+
+        fun fromStepStatus(status: String?): WorkflowStepDisplayState = when (status?.trim()?.lowercase()) {
+            "succeeded" -> SUCCEEDED
+            "failed", "rejected" -> FAILED
+            "waiting_handoff" -> AWAITING_APPROVAL
+            "skipped" -> SKIPPED
+            else -> NOT_RUN
+        }
+    }
+}
+
+@Immutable
+data class WorkflowRunSnapshotNode(
+    val nodeId: String,
+    val stepIndex: Int,
+    val stepName: String = "",
+    val kind: String = "",
+    val outputKey: String? = null,
+    val branchCount: Int = 0,
+    val displayState: WorkflowStepDisplayState = WorkflowStepDisplayState.NOT_RUN,
+    val thenNextIndex: Int? = null,
+    val elseNextIndex: Int? = null,
+) {
+    val displayName: String
+        get() = stepName.trim().ifEmpty { "단계 ${stepIndex + 1}" }
+}
+
+@Immutable
+data class WorkflowRunSnapshot(
+    val version: Int,
+    val definitionSha256: String = "",
+    val behaviorSha256: String = "",
+    val nodes: ImmutableList<WorkflowRunSnapshotNode> = persistentListOf(),
+)
+
+@Immutable
+data class WorkflowStepExecution(
+    val stepIndex: Int,
+    val nodeId: String = "",
+    val attempt: Int = 1,
+    val stepName: String = "",
+    val kind: String = "",
+    val status: String = "",
+    val displayState: WorkflowStepDisplayState = WorkflowStepDisplayState.NOT_RUN,
+    val outputKey: String? = null,
+    val inputSummary: String = "",
+    val outputSummary: String = "",
+    val reasonCode: String? = null,
+    val branchCount: Int = 0,
+    val llmCalls: Int = 0,
+    val startedAtEpochMs: Long = 0L,
+    val endedAtEpochMs: Long = 0L,
+) {
+    val displayName: String
+        get() = stepName.trim().ifEmpty { "단계 ${stepIndex + 1}" }
+}
+
+@Immutable
+data class WorkflowRunStepsDetail(
+    val workflowRun: WorkflowRunSummary? = null,
+    val snapshot: WorkflowRunSnapshot? = null,
+    val steps: ImmutableList<WorkflowStepExecution> = persistentListOf(),
+    val handoffs: ImmutableList<WorkflowHandoffSummary> = persistentListOf(),
+)
+
 @Immutable
 data class WorkflowStepKindRecord(
     val stepIndex: Int,
@@ -501,9 +584,21 @@ data class WorkflowRunSummary(
     val updatedAtEpochMs: Long = 0L,
     val delegation: WorkflowDelegationProgress? = null,
     val verifiedStepIndexes: List<Int>? = null,
+    val definitionVersion: Int = 1,
+    val runNumber: Int? = null,
+    val definitionSha256: String = "",
+    val behaviorSha256: String? = null,
+    val snapshot: WorkflowRunSnapshot? = null,
+    val steps: ImmutableList<WorkflowStepExecution> = persistentListOf(),
 ) {
     val displayTitle: String
         get() = name.ifBlank { workflowId }
+
+    val runVersionLabel: String
+        get() = buildList {
+            runNumber?.takeIf { it > 0 }?.let { add("#$it") }
+            add("v${definitionVersion.coerceAtLeast(1)}")
+        }.joinToString(" · ")
 
     val progressFraction: Float
         get() = if (stepCount <= 0) 0f else (completedSteps.toFloat() / stepCount.toFloat()).coerceIn(0f, 1f)
@@ -1219,6 +1314,9 @@ data class ProjectSessionMessage(
     val sideChatDelivery: SideChatDelivery? = null,
     val threadId: String? = null,
     val contextHandoff: SessionContextHandoff? = null,
+    val errorCode: String? = null,
+    val errorRetryable: Boolean? = null,
+    val errorDetail: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

@@ -52,6 +52,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let autonomy: SessionAutonomy?
     public let sessionMode: String?
     public let hostLoginInUse: Bool
+    public let forkKind: String?
+    public let contextHandoff: SessionContextHandoff?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -77,6 +79,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         case autonomy
         case sessionMode
         case hostLoginInUse
+        case forkKind
+        case contextHandoff
     }
 
     public var isWorkTask: Bool {
@@ -125,13 +129,18 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         parentSessionId: String?,
         autonomy: SessionAutonomy?,
         sessionMode: String?,
-        hostLoginInUse: Bool
+        hostLoginInUse: Bool,
+        forkKind: String?,
+        contextHandoff: SessionContextHandoff?
     ) {
         self.autonomy = autonomy
         self.sessionMode = sessionMode
         let hasAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let hasProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         self.hostLoginInUse = hostLoginInUse && !hasAccountId && hasProvider
+        let cleanForkKind = forkKind?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.forkKind = (cleanForkKind?.isEmpty == false) ? cleanForkKind : nil
+        self.contextHandoff = contextHandoff
         self.purpose = purpose
         self.parentSessionId = parentSessionId
         self.id = id
@@ -179,7 +188,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         parentSessionId: String? = nil,
         autonomy: SessionAutonomy? = nil,
         sessionMode: String? = nil,
-        hostLoginInUse: Bool = false
+        hostLoginInUse: Bool = false,
+        forkKind: String? = nil,
+        contextHandoff: SessionContextHandoff? = nil
     ) {
         self.init(
             id: id,
@@ -206,7 +217,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -235,7 +248,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: try container.decodeIfPresent(String.self, forKey: .parentSessionId),
             autonomy: try container.decodeIfPresent(SessionAutonomy.self, forKey: .autonomy),
             sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
-            hostLoginInUse: try container.decodeIfPresent(Bool.self, forKey: .hostLoginInUse) ?? false
+            hostLoginInUse: try container.decodeIfPresent(Bool.self, forKey: .hostLoginInUse) ?? false,
+            forkKind: try container.decodeIfPresent(String.self, forKey: .forkKind),
+            contextHandoff: try container.decodeIfPresent(SessionContextHandoff.self, forKey: .contextHandoff)
         )
     }
 
@@ -324,7 +339,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -354,7 +371,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -384,7 +403,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -414,7 +435,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -457,7 +480,9 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: keepsHostLogin
+            hostLoginInUse: keepsHostLogin,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 
@@ -489,7 +514,41 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
             sessionMode: sessionMode,
-            hostLoginInUse: hostLoginInUse
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
+        )
+    }
+
+    public func withContextHandoff(_ contextHandoff: SessionContextHandoff?) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            accountId: accountId,
+            model: model,
+            effort: effort,
+            serviceTier: serviceTier,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            pinnedAtDate: pinnedAtDate,
+            createdAt: createdAt,
+            createdAtDate: createdAtDate,
+            isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
+            autonomy: autonomy,
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse,
+            forkKind: forkKind,
+            contextHandoff: contextHandoff
         )
     }
 }
@@ -759,6 +818,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let sideChatDeliveryStatus: SideChatDeliveryStatus?
     public let isNotice: Bool
     public let noticeLevel: String?
+    public let noticeCode: String?
+    public let contextHandoff: SessionContextHandoff?
 
     public var restorableUnsentText: String? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -782,7 +843,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         sideChatDelivery: SideChatDeliveryOrigin? = nil,
         sideChatDeliveryStatus: SideChatDeliveryStatus? = nil,
         isNotice: Bool = false,
-        noticeLevel: String? = nil
+        noticeLevel: String? = nil,
+        noticeCode: String? = nil,
+        contextHandoff: SessionContextHandoff? = nil
     ) {
         self.id = id
         self.threadId = threadId
@@ -801,6 +864,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.sideChatDeliveryStatus = sideChatDeliveryStatus
         self.isNotice = isNotice
         self.noticeLevel = noticeLevel
+        self.noticeCode = noticeCode
+        self.contextHandoff = contextHandoff
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -821,6 +886,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         case sideChatDeliveryStatus
         case isNotice
         case noticeLevel
+        case noticeCode
+        case contextHandoff
     }
 
     public init(from decoder: Decoder) throws {
@@ -842,6 +909,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         let sideChatDeliveryStatus = try container.decodeIfPresent(SideChatDeliveryStatus.self, forKey: .sideChatDeliveryStatus)
         let isNotice = try container.decodeIfPresent(Bool.self, forKey: .isNotice) ?? false
         let noticeLevel = try container.decodeIfPresent(String.self, forKey: .noticeLevel)
+        let noticeCode = try container.decodeIfPresent(String.self, forKey: .noticeCode)
+        let contextHandoff = try container.decodeIfPresent(SessionContextHandoff.self, forKey: .contextHandoff)
         self.init(
             id: id,
             threadId: threadId,
@@ -859,7 +928,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
             sideChatDelivery: sideChatDelivery,
             sideChatDeliveryStatus: sideChatDeliveryStatus,
             isNotice: isNotice,
-            noticeLevel: noticeLevel
+            noticeLevel: noticeLevel,
+            noticeCode: noticeCode,
+            contextHandoff: contextHandoff
         )
     }
 }

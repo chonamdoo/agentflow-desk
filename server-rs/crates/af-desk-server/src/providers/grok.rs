@@ -239,8 +239,12 @@ pub fn parse_grok_whoami_json(stdout: &str) -> Option<GrokWhoamiStatus> {
     let api_key_auth = auth_method
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("api_key") || m.eq_ignore_ascii_case("apiKey"));
+    let user = raw
+        .get("userInfo")
+        .filter(|v| v.is_object())
+        .unwrap_or(&raw);
     let account_id = non_empty_str_field(
-        &raw,
+        user,
         &[
             "userId",
             "user_id",
@@ -250,7 +254,7 @@ pub fn parse_grok_whoami_json(stdout: &str) -> Option<GrokWhoamiStatus> {
             "subject",
         ],
     );
-    let email = non_empty_str_field(&raw, &["email", "accountEmail", "account_email"]);
+    let email = non_empty_str_field(user, &["email", "accountEmail", "account_email"]);
     let org_id = non_empty_str_field(
         &raw,
         &[
@@ -262,6 +266,7 @@ pub fn parse_grok_whoami_json(stdout: &str) -> Option<GrokWhoamiStatus> {
             "organization_id",
         ],
     )
+    .or_else(|| non_empty_str_field(user, &["orgId", "organizationId", "teamId"]))
     .map(|v| v.to_ascii_lowercase());
     let message = non_empty_str_field(&raw, &["message", "error"]);
     Some(GrokWhoamiStatus {
@@ -491,6 +496,8 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const QUESTION_MCP: Option<super::question_mcp::Channel> =
+        Some(super::question_mcp::Channel::Acp);
     const TEXT_ONLY_ONE_SHOT_EFFORT: Option<&'static str> = Some("low");
     const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
         super::runtime_settings::AllowedArgRule::Bool("--verbose"),
@@ -505,7 +512,7 @@ impl ProviderAdapter for GrokAdapter {
             isolated_multi_profile: true,
             individual_logout: true,
             concurrent_multi_account: true,
-            per_account_usage_source: false,
+            per_account_usage_source: true,
             latest_version_check: true,
             opt_in_auto_update: false,
         };
@@ -551,13 +558,13 @@ impl ProviderAdapter for GrokAdapter {
             bot_self_read_root_files: &[],
         },
         models: ModelPolicy {
-            refresh: ModelRefreshPolicy::BackgroundStale,
+            refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: true,
             strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::EveryModel,
             boxing_decision: VisualDecisionSupport::Unsupported,
         },
-        quota_refresh: QuotaRefreshPolicy::NotTracked,
+        quota_refresh: QuotaRefreshPolicy::ManualOnly,
         limit_scope: REGISTRATION.limit_scope,
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: Some(CliSyncSpec {
@@ -580,6 +587,7 @@ impl ProviderAdapter for GrokAdapter {
         login_store: None,
         login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs, write_dirs),
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["GROK_", "XAI_"],
             profile_dir: ProfileDirEnv::Custom(GROK_HOME_ENV),
             isolated_extra_env: &[],
             subscription_env_removals: GROK_API_KEY_ENV_REMOVALS,
@@ -614,7 +622,7 @@ impl ProviderAdapter for GrokAdapter {
             deliver_now: false,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
-            interactive_question: false,
+            interactive_question: true,
             subagents: true,
             fork_handoff: true,
             images: true,
@@ -883,13 +891,7 @@ impl ProviderAdapter for GrokAdapter {
             let subject_hash = status
                 .account_id
                 .as_deref()
-                .map(|id| grok_sha256_prefixed("acct", id))
-                .or_else(|| {
-                    status
-                        .email
-                        .as_deref()
-                        .map(|email| grok_sha256_prefixed("email", email))
-                });
+                .map(|id| grok_sha256_prefixed("acct", id));
             let Some(identity_subject) = subject_hash else {
                 return unverified_grok_outcome(
                     AccountIsolationStatus::Unverified,
@@ -1229,6 +1231,7 @@ impl TurnLauncher for GrokAdapter {
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                question_mcp: None,
                 secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: (matches!(
@@ -1633,15 +1636,13 @@ async fn discover_grok_acp_models(
         "stdio",
     ]);
     cmd.current_dir(&scratch_dir);
-    for key in OTHER_TOOLS_MCP_ENVS {
-        cmd.env(key, "false");
-    }
     apply_child_discovery_env(&mut cmd, ctx.child_env);
     if let Some(extra) = ctx.extra_env {
         for (k, v) in extra {
             cmd.env(k, v);
         }
     }
+    isolate_grok_discovery(&mut cmd);
     let cwd = scratch_dir.display().to_string();
     run_discovery_rpc(&mut cmd, timeout, async |mut stdin, reader| {
         let mut partial = Vec::new();
@@ -1696,7 +1697,59 @@ async fn discover_grok_acp_models(
     .await
 }
 
+fn contains_payment_status(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|s| s == "402")
+}
+
+fn payment_required(value: &Value) -> bool {
+    value["error"].as_str().is_some_and(contains_payment_status)
+        || value["error"]["message"]
+            .as_str()
+            .is_some_and(contains_payment_status)
+        || [value, &value["error"]].into_iter().any(|part| {
+            ["status", "statusCode", "code"]
+                .into_iter()
+                .any(|key| part[key] == 402 || part[key] == "402")
+        })
+}
+
 pub fn parse_grok_usage_output(stdout: &str) -> Option<Vec<CliRateLimitWindow>> {
+    if stdout.trim_start().starts_with('{') {
+        let value: Value = serde_json::from_str(stdout).ok()?;
+        if !value["error"].is_null()
+            || !value["partialFailure"].is_null()
+            || payment_required(&value)
+            || matches!(value["status"].as_str(), Some("error" | "failed"))
+        {
+            return None;
+        }
+        let used = value["usedPercent"]
+            .as_f64()
+            .filter(|v| (0.0..=100.0).contains(v))?;
+        let resets_at = match &value["resetsAt"] {
+            Value::Null => None,
+            Value::String(iso) => {
+                chrono::DateTime::parse_from_rfc3339(iso).ok()?;
+                Some(iso.to_owned())
+            }
+            Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => return None,
+        };
+        return Some(vec![CliRateLimitWindow {
+            window_id: "plan".to_owned(),
+            used_percent: Some(used),
+            resets_at,
+            status: if used >= 100.0 {
+                "limited"
+            } else if used >= 80.0 {
+                "warning"
+            } else {
+                "ok"
+            }
+            .to_owned(),
+            window_minutes: None,
+        }]);
+    }
     let mut percent: Option<f64> = None;
     let mut resets_at: Option<String> = None;
     let mut plan: Option<String> = None;
@@ -1835,6 +1888,13 @@ impl ModelDiscoverer for GrokAdapter {
     }
 }
 
+fn isolate_grok_discovery(cmd: &mut tokio::process::Command) {
+    for key in OTHER_TOOLS_MCP_ENVS {
+        cmd.env(key, "false");
+    }
+    cmd.env("GROK_DISABLE_AUTO_UPDATE", "1");
+}
+
 async fn discover_grok_cli_models(
     ctx: &DiscoveryContext<'_>,
     remaining: Duration,
@@ -1858,6 +1918,7 @@ async fn discover_grok_cli_models(
             cmd.env(k, v);
         }
     }
+    isolate_grok_discovery(&mut cmd);
     let stdout = run_discovery_cli(&mut cmd, remaining).await?;
     let batch = parse_grok_models_output_with_omissions(&stdout)?;
     if batch.models.is_empty() && batch.omitted.total_omitted() == 0 {
@@ -1867,6 +1928,68 @@ async fn discover_grok_cli_models(
 }
 
 impl QuotaProbe for GrokAdapter {
+    async fn probe_manual_quota(
+        &self,
+        ctx: &AccountIdentityProbeContext<'_>,
+        subject: &str,
+        org: Option<&str>,
+    ) -> super::ManualQuotaResult {
+        use super::DiscardQuota;
+
+        if crate::mcp_schema_compat::is_class_b_off() {
+            return Ok(None);
+        }
+        let bin =
+            find_executable(Self::DESCRIPTOR.binary_name, ctx.probe_env).ok_or(DiscardQuota)?;
+        let (mut extra, remove) = grok_account_cmd_env(ctx.data_dir, ctx.profile_dir);
+        for key in OTHER_TOOLS_MCP_ENVS {
+            extra.insert(key.to_owned(), "false".to_owned());
+        }
+        extra.insert("GROK_DISABLE_AUTO_UPDATE".to_owned(), "1".to_owned());
+        let mut identity_args = vec![
+            "whoami".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+        ];
+        let mut usage_args = vec!["usage".to_owned(), "--json".to_owned()];
+        append_leader_socket(&mut identity_args, ctx.profile_dir).map_err(|_| DiscardQuota)?;
+        append_leader_socket(&mut usage_args, ctx.profile_dir).map_err(|_| DiscardQuota)?;
+        let verify = || async {
+            let run =
+                run_grok_account_command(&bin, &identity_args, ctx.probe_env, &extra, &remove)
+                    .await;
+            let status = parse_grok_whoami_json(&run.stdout).ok_or(DiscardQuota)?;
+            if run.code != Some(0)
+                || !status.authenticated
+                || status.api_key_auth
+                || status.org_id.as_deref() != org
+                || grok_sha256_prefixed("acct", status.account_id.as_deref().ok_or(DiscardQuota)?)
+                    != subject
+            {
+                return Err(DiscardQuota);
+            }
+            Ok(())
+        };
+        verify().await?;
+        let run = run_grok_account_command(&bin, &usage_args, ctx.probe_env, &extra, &remove).await;
+        verify().await?;
+        if serde_json::from_str::<Value>(&run.stdout).map_or_else(
+            |_| {
+                run.stdout.lines().any(|line| {
+                    line.trim_start().starts_with("HTTP ") && contains_payment_status(line)
+                })
+            },
+            |v| payment_required(&v),
+        ) || (run.code != Some(0) && contains_payment_status(&run.stderr))
+        {
+            return Err(DiscardQuota);
+        }
+        if run.code != Some(0) || !run.stdout.trim_start().starts_with('{') {
+            return Ok(None);
+        }
+        Ok(parse_grok_usage_output(&run.stdout))
+    }
+
     async fn probe_quota(
         &self,
         _data_dir: &Path,
@@ -2457,14 +2580,14 @@ mod tests {
         assert!(caps.isolated_multi_profile);
         assert!(caps.individual_logout);
         assert!(caps.concurrent_multi_account);
-        assert!(!caps.per_account_usage_source);
+        assert!(caps.per_account_usage_source);
         assert!(caps.latest_version_check);
         assert!(!caps.opt_in_auto_update);
         assert_eq!(
             crate::providers::validate_account_descriptor_invariants(desc, caps),
             Ok(())
         );
-        assert_eq!(desc.quota_refresh, QuotaRefreshPolicy::NotTracked);
+        assert_eq!(desc.quota_refresh, QuotaRefreshPolicy::ManualOnly);
         assert!(desc.setup.remote_login_args.is_empty());
         assert_eq!(
             desc.setup.remote_login_interaction,
@@ -3122,6 +3245,7 @@ esac
         let script = format!(
             concat!(
                 "#!/bin/sh\n",
+                "[ \"$GROK_DISABLE_AUTO_UPDATE:$GROK_CLAUDE_MCPS_ENABLED:$GROK_CURSOR_MCPS_ENABLED\" = 1:false:false ] || exit 3\n",
                 "if [ \"$4\" = agent ] && [ \"$6\" = stdio ]; then\n",
                 "  while IFS= read -r line; do\n",
                 "    case \"$line\" in\n",
@@ -3162,7 +3286,7 @@ esac
         assert_eq!(models[0]["efforts"], json!(["low", "high"]));
         assert_eq!(models[0]["defaultEffort"], "high");
 
-        let fallback_script = "#!/bin/sh\nif [ \"$1\" = models ]; then\n  printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n'\n  exit 0\nfi\nexit 1\n";
+        let fallback_script = "#!/bin/sh\n[ \"$GROK_DISABLE_AUTO_UPDATE:$GROK_CLAUDE_MCPS_ENABLED:$GROK_CURSOR_MCPS_ENABLED\" = 1:false:false ] || exit 3\nif [ \"$1\" = models ]; then\n  printf 'Available models:\\n* grok-4.7 (default)\\n- grok-4.6\\n'\n  exit 0\nfi\nexit 1\n";
         fs::write(&bin, fallback_script).expect("write fallback fake grok");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
         let fallback_models = GrokAdapter

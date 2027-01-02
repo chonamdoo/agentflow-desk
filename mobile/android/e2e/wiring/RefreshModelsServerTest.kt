@@ -1,7 +1,10 @@
 package com.agentflow.mobile.e2e
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -16,8 +19,13 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowModelPickerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.DroppedModelsSummary
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OmittedModelReasonSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
+import com.agentflow.mobile.core.model.ProviderDiscoveryFormatter
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
+import com.agentflow.mobile.core.model.ProviderDiscoveryNoticeKind
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -28,6 +36,7 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.ChatModelPicker
 import com.agentflow.mobile.ui.components.LocalProviderDirectory
+import com.agentflow.mobile.ui.components.LocalProviderDiscovery
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,6 +46,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -51,20 +62,35 @@ class RefreshModelsServerTest : WiringServerCase() {
     @Before
     override fun startServer() {
         val desk = startDesk()
+        val modeFile = File(desk.root, "agy.mode").absolutePath
         File(desk.root, "bin/agy").apply {
             writeText(
                 listOf(
                     "#!/bin/sh",
-                    "while IFS= read -r line; do",
-                    "  case \"\$line\" in",
-                    "    *'\"method\":\"initialize\"'*)",
-                    "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'",
-                    "      ;;",
-                    "    *'\"method\":\"session/new\"'*)",
-                    "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"refresh-1\",\"configOptions\":[{\"id\":\"model\",\"currentValue\":\"gemini-4-neon\",\"options\":[{\"value\":\"gemini-4-neon\",\"name\":\"Gemini 4 Neon\"}]},{\"id\":\"thought_level\",\"currentValue\":\"high\",\"options\":[{\"value\":\"low\"},{\"value\":\"high\"}]}]}}'",
-                    "      ;;",
-                    "  esac",
-                    "done",
+                    "mode=partial",
+                    "if [ -f '$modeFile' ]; then read -r mode < '$modeFile'; fi",
+                    "if [ \"\$mode\" = \"auth_required\" ]; then",
+                    "  echo 'Authentication required: please log in first' >&2",
+                    "  exit 1",
+                    "fi",
+                    "if [ \"\$mode\" = \"unavailable\" ]; then",
+                    "  echo 'daemon socket connection refused' >&2",
+                    "  exit 1",
+                    "fi",
+                    "if [ \"\$1\" = \"acp\" ]; then exit 1; fi",
+                    "if [ \"\$mode\" = \"all_omitted\" ]; then",
+                    "  printf '\\tEmpty\\n'",
+                    "  printf 'bad id!\\tInvalid\\n'",
+                    "  printf 'MODEL_PLACEHOLDER_M18\\tPlaceholder\\n'",
+                    "  exit 0",
+                    "fi",
+                    "printf 'gemini-4-neon\\tGemini 4 Neon\\n'",
+                    "printf 'gemini-4-neon\\tGemini 4 Neon Dup\\n'",
+                    "printf '\\tEmpty\\n'",
+                    "printf 'bad id!\\tInvalid\\n'",
+                    "printf 'MODEL_PLACEHOLDER_M18\\tPlaceholder\\n'",
+                    "printf 'broken-entry-no-tab\\n'",
+                    "exit 0",
                 ).joinToString("\n", postfix = "\n"),
             )
             setExecutable(true)
@@ -152,8 +178,12 @@ class RefreshModelsServerTest : WiringServerCase() {
         )
         val loadCount = AtomicInteger(0)
         compose.setContent {
+            val discoveryMap by ownerViewModel.providerDiscovery.collectAsState()
             AgentFlowTheme {
-                CompositionLocalProvider(LocalProviderDirectory provides agyDirectory) {
+                CompositionLocalProvider(
+                    LocalProviderDirectory provides agyDirectory,
+                    LocalProviderDiscovery provides discoveryMap,
+                ) {
                     ChatModelPicker(
                         threadId = "s-live",
                         selected = null,
@@ -197,5 +227,91 @@ class RefreshModelsServerTest : WiringServerCase() {
         val (status, models) = snapshotModels("agy")
         assertEquals("live", status)
         assertTrue(models.any { it.model == "gemini-4-neon" && it.label == "Gemini 4 Neon" })
+
+        val refreshDiscovery = requireNotNull(ownerViewModel.providerDiscovery.value["agy"])
+        assertEquals("live", refreshDiscovery.status)
+        assertNull(refreshDiscovery.failureKind)
+        assertTrue("expected omitted models >= 4, got $refreshDiscovery", (refreshDiscovery.omittedModelCount ?: 0) >= 4)
+        assertTrue(refreshDiscovery.omittedModelReasons.any { it.reason == "duplicate_id" && "gemini-4-neon" in it.samples })
+        assertTrue(refreshDiscovery.omittedModelReasons.any { it.reason == "unsupported_model" })
+        assertTrue(refreshDiscovery.omittedModelReasons.any { it.reason == "empty_id" })
+        assertTrue(refreshDiscovery.omittedModelReasons.any { it.reason == "invalid_id" })
+        assertTrue(refreshDiscovery.omittedModelReasons.any { it.reason == "invalid_entry" })
+
+        val liveSnapshot = runBlocking { owner.snapshots.fetchSnapshot().getOrThrow() }
+        val snapshotDiscovery = requireNotNull(liveSnapshot.providers.entry("agy")?.discovery)
+        assertEquals(refreshDiscovery.omittedModelCount, snapshotDiscovery.omittedModelCount)
+        assertEquals(refreshDiscovery.omittedModelReasons, snapshotDiscovery.omittedModelReasons)
+
+        val modelsEndpointDiscovery = runBlocking { ownerRepo.providerModelsDiscovery(owner.host).getOrThrow() }["agy"]
+        requireNotNull(modelsEndpointDiscovery)
+        assertEquals(refreshDiscovery.omittedModelCount, modelsEndpointDiscovery.omittedModelCount)
+        assertEquals(refreshDiscovery.omittedModelReasons, modelsEndpointDiscovery.omittedModelReasons)
+
+        compose.onNodeWithTag("model-picker-discovery-notice").assertIsDisplayed()
+        compose.onNodeWithText("목록에서 빠진 모델 ${refreshDiscovery.omittedModelCount}개", substring = true).assertIsDisplayed()
+
+        File(root, "agy.mode").writeText("all_omitted")
+        val allOmitted = runBlocking { ownerRepo.refreshProviderModelsDetail(owner.host, "agy").getOrThrow() }
+        assertEquals("failed", allOmitted.status)
+        assertEquals("all_omitted", allOmitted.failureKind)
+        assertTrue((allOmitted.omittedModelCount ?: 0) > 0)
+        val allOmittedNotice = ProviderDiscoveryFormatter.resolveNotice(allOmitted)
+        assertEquals(ProviderDiscoveryNoticeKind.ALL_OMITTED, allOmittedNotice.kind)
+        assertTrue(allOmittedNotice.lineKo.contains("모두 제외"))
+        assertFalse(allOmittedNotice.lineKo.contains("로그인"))
+
+        File(root, "agy.mode").writeText("auth_required")
+        val authRequired = runBlocking { ownerRepo.refreshProviderModelsDetail(owner.host, "agy").getOrThrow() }
+        assertEquals("failed", authRequired.status)
+        assertEquals("auth_required", authRequired.failureKind)
+        assertNull(authRequired.omittedModelCount)
+        val authWithStaleOmitted = authRequired.copy(
+            omittedModelCount = 7,
+            omittedModelReasons = persistentListOf(OmittedModelReasonSummary("invalid_id", 7)),
+        )
+        val authNotice = ProviderDiscoveryFormatter.resolveNotice(authWithStaleOmitted)
+        assertEquals(ProviderDiscoveryNoticeKind.AUTH_REQUIRED, authNotice.kind)
+        assertTrue(authNotice.lineKo.contains("로그인"))
+        assertFalse(authNotice.lineKo.contains("제외"))
+
+        File(root, "agy.mode").writeText("unavailable")
+        val unavailable = runBlocking { ownerRepo.refreshProviderModelsDetail(owner.host, "agy").getOrThrow() }
+        assertEquals("failed", unavailable.status)
+        assertEquals("unavailable", unavailable.failureKind)
+        assertNull(unavailable.omittedModelCount)
+        val unavailableNotice = ProviderDiscoveryFormatter.resolveNotice(
+            unavailable.copy(omittedModelCount = 5),
+        )
+        assertEquals(ProviderDiscoveryNoticeKind.UNAVAILABLE, unavailableNotice.kind)
+        assertFalse(unavailableNotice.lineKo.contains("제외"))
+
+        val allSixReasonCodes = listOf(
+            "invalid_entry",
+            "empty_id",
+            "invalid_id",
+            "duplicate_id",
+            "unsupported_model",
+            "policy_blocked",
+        )
+        val allSixReasons = kotlinx.collections.immutable.persistentListOf<OmittedModelReasonSummary>().builder().apply {
+            allSixReasonCodes.forEach { code -> add(OmittedModelReasonSummary(reason = code, count = 1)) }
+        }.build()
+        val sixNotice = ProviderDiscoveryFormatter.resolveNotice(
+            ProviderDiscoveryInfo(
+                status = "live",
+                omittedModelCount = 6,
+                omittedModelReasons = allSixReasons,
+            ),
+        )
+        assertEquals(ProviderDiscoveryNoticeKind.PARTIAL_OMITTED, sixNotice.kind)
+        assertTrue(sixNotice.lineKo.contains("목록에서 빠진 모델 6개"))
+        assertTrue(
+            listOf("형식 오류", "ID 비어 있음", "허용되지 않은 ID", "중복 ID", "미지원 모델", "정책·상한 제외")
+                .all { it in sixNotice.lineKo },
+        )
+        val clientDropped = DroppedModelsSummary(count = 2, fallbackReason = "알 수 없는 프로바이더")
+        assertFalse(sixNotice.lineKo.contains("8개"))
+        assertEquals(2, clientDropped.count)
     }
 }

@@ -23,6 +23,7 @@ pub fn remove_deleted_session_files(data_dir: &Path, session_id: &str) {
     }
     let _ = std::fs::remove_file(session_skill_receipts_path(data_dir, session_id));
     crate::agy_account::remove_private_chat_gemini_dir(data_dir, session_id);
+    crate::agy_account::remove_private_team_turns_for_session(data_dir, session_id);
 }
 
 pub(super) async fn handle_delete_session(

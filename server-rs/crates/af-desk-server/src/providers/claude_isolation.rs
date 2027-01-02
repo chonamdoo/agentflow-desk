@@ -792,7 +792,11 @@ pub fn validate_and_build_claude_session_isolation(
         {
             crate::turn_control_wire::CLAUDE_AUTO_EDIT_ASK_TOOLS
         }
-        _ => &[],
+        crate::cli_turn_types::TurnPermissionPolicy::ReadOnly
+        | crate::cli_turn_types::TurnPermissionPolicy::UnattendedReject
+        | crate::cli_turn_types::TurnPermissionPolicy::BotWorkspaceWrite
+        | crate::cli_turn_types::TurnPermissionPolicy::WorkspaceAutoEdit
+        | crate::cli_turn_types::TurnPermissionPolicy::FullBypass => &[],
     };
     let settings_json = build_claude_session_isolation_settings_json_for_env_with_ask(
         synthetic_home.as_deref(),

@@ -231,6 +231,14 @@ fun HostModeBanner(
                 tone = NoticeTone.WARN,
             )
         }
+        HostMode.UNKNOWN -> {
+            NoticeBox(
+                modifier = modifier,
+                title = "호스트 상태 미확인",
+                body = "서버 호스트 상태를 확인할 수 없어 변경 동작이 잠겼습니다. 연결과 서버 버전을 확인해 주세요.",
+                tone = NoticeTone.DANGER,
+            )
+        }
         HostMode.NORMAL -> {
             if (RemoteAlivePolicy.shouldShow(current)) {
                 DsCard(modifier = modifier, onClick = onOpenDetail) {
@@ -416,6 +424,15 @@ fun HostModeDetailScreen(
                         title = "복원 인수 진행 중",
                         body = "복원 정화가 끝나면 재개 대기 상태로 올라옵니다. 그 전에는 재개할 수 없습니다.",
                         tone = NoticeTone.WARN,
+                    )
+                }
+            }
+            HostMode.UNKNOWN -> {
+                item {
+                    NoticeBox(
+                        title = "호스트 상태 미확인",
+                        body = "알 수 없는 호스트 상태가 보고되어 안전을 위해 변경 동작을 잠갔습니다.",
+                        tone = NoticeTone.DANGER,
                     )
                 }
             }

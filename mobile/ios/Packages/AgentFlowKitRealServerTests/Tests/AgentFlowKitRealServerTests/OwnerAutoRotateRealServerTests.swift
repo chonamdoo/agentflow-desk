@@ -66,7 +66,8 @@ final class OwnerAutoRotateRealServerTests: XCTestCase {
         for id in ["acc-work", "acc-spare"] {
             probes[id] = [
                 "authState": "ready", "lastCheckedAt": "2026-12-28T00:00:00Z", "verificationState": "verified",
-                "isolationStatus": "isolated_verified", "authGeneration": 1
+                "isolationStatus": "isolated_verified", "authGeneration": 1, "identitySource": "official_cli",
+                "identitySubject": id, "boundSubject": id, "identityOrg": "org-\(id)", "boundOrg": "org-\(id)"
             ]
         }
         probes["acc-work"]?["failureClass"] = workFailure

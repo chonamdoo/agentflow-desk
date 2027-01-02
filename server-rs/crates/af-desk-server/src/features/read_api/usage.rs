@@ -17,6 +17,59 @@ use crate::budget_alerts::{budget_periods_in, budget_storage_ids};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
+fn retain_current_windows(
+    limits: &mut af_desk_db::RateLimitsResponse,
+    accounts: &[af_desk_db::read::UsageAccount],
+    meta: &std::collections::HashMap<
+        (String, String, String),
+        crate::quota_summary::WindowScopeMeta,
+    >,
+    dir: &std::path::Path,
+    setup: &crate::setup_status::SetupStatusCache,
+) {
+    let probes = crate::provider_secrets_store::read_probes_map(dir);
+    let now = Utc::now();
+    let disabled = af_desk_db::read_disabled_providers(dir);
+    limits.windows.retain(|w| {
+        let provider = crate::providers::SupportedProvider::from_id(&w.provider);
+        let Some(scope) = crate::quota_summary::window_meta_lookup(meta, w) else {
+            return false;
+        };
+        if !crate::quota_summary::window_is_current(w, scope, now)
+            || af_desk_db::is_provider_disabled(&w.provider, &disabled)
+        {
+            return false;
+        }
+        let probe = probes.get(&w.account_id);
+        if let Some(account) = accounts.iter().find(|a| a.id == w.account_id) {
+            return account.active
+                && account.auth_mode == "subscription_cli"
+                && provider.is_ok_and(|p| p.account_capabilities().per_account_usage_source)
+                && crate::quota_summary::quota_identity_matches(
+                    probe,
+                    scope.auth_generation,
+                    account.profile_isolation == "isolated_dir",
+                    now,
+                );
+        }
+        let Ok(provider) = provider else {
+            return scope.auth_generation == 0;
+        };
+        scope.auth_generation == 0
+            && (!provider.manual_account_quota()
+                || crate::quota_summary::quota_identity_matches(probe, 0, false, now))
+            && setup.cached_host_provider_ready(provider) != Some(false)
+            && setup.host_observation_current(provider, &w.observed_at)
+            && !super::usage_summary::host_probe_signed_out(
+                &probes,
+                provider,
+                &format!("default:{}", provider.id()),
+                &format!("host:{}", provider.id()),
+                now,
+            )
+    });
+}
+
 pub async fn handle(
     path: &str,
     ctx: &Batch1Context<'_>,
@@ -288,6 +341,7 @@ pub async fn handle(
                 .map(ToString::to_string);
             let data_dir_db = ctx.data_dir.to_owned();
             let owned_host_id = ctx.host_state.host_id().map(ToString::to_string);
+            let setup = setup.clone();
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let storage_project_id = req_project_id.map(|mut id| {
@@ -304,9 +358,10 @@ pub async fn handle(
                         message: "Project access denied for headroom query".to_string(),
                     });
                 }
-                let (limits, accounts) = db.usage_limits_with_accounts()?;
+                let (mut limits, accounts) = db.usage_limits_with_accounts()?;
                 let (window_meta, _) =
                     crate::quota_summary::load_active_window_meta_and_generations(db)?;
+                retain_current_windows(&mut limits, &accounts, &window_meta, &data_dir_db, &setup);
                 let window_account_meta = super::usage_summary::classify_window_account_meta(
                     &accounts,
                     &limits.windows,
@@ -350,25 +405,14 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_owned();
         let setup = std::sync::Arc::clone(setup);
-        let host_providers: Vec<crate::providers::SupportedProvider> =
-            crate::providers::SupportedProvider::ALL
-                .into_iter()
-                .filter(
-                    |&provider| match setup.cached_host_provider_ready(provider) {
-                        Some(ready) => ready,
-                        None => ctx
-                            .model_discovery
-                            .is_some_and(|cache| cache.has_verified_host_provider(provider)),
-                    },
-                )
-                .collect();
+        let probe_setup = setup.clone();
         let data_dir_db = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             let (mut limits, accounts) = db.usage_limits_with_accounts()?;
             let (mut window_meta, account_generations) =
                 crate::quota_summary::load_active_window_meta_and_generations(db)?;
             if let Some(observation) =
-                crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir_db, &setup)
+                crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir_db, &probe_setup)
             {
                 let obs_at = observation.observed_at.clone();
                 let appended = crate::providers::agy_usage_probe::append_host_usage(
@@ -396,7 +440,20 @@ pub async fn handle(
         })
         .await;
         return Some(match res {
-            Ok((limits, accounts, window_meta, account_generations)) => {
+            Ok((mut limits, accounts, window_meta, account_generations)) => {
+                let host_providers: Vec<crate::providers::SupportedProvider> =
+                    crate::providers::SupportedProvider::ALL
+                        .into_iter()
+                        .filter(
+                            |&provider| match setup.cached_host_provider_ready(provider) {
+                                Some(ready) => ready,
+                                None => ctx.model_discovery.is_some_and(|cache| {
+                                    cache.has_verified_host_provider(provider)
+                                }),
+                            },
+                        )
+                        .collect();
+                retain_current_windows(&mut limits, &accounts, &window_meta, &data_dir, &setup);
                 if let Some(cache) = ctx.model_discovery {
                     cache.trigger_host_quota_probe_if_needed(
                         ctx.db,

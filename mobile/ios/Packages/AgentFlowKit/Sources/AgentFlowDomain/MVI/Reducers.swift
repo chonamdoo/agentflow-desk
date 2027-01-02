@@ -3407,6 +3407,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var hasPendingResync: Bool
     public var loadGeneration: Int
     public var isSending: Bool
+    public var isContextHandoffInFlight: Bool = false
     public var isInterrupting: Bool
     public var isAwaitingReply: Bool
     public var awaitingReplyBaselineCount: Int?
@@ -3590,7 +3591,7 @@ public struct ProjectSessionState: Sendable, Equatable {
 
     public var isSendBusy: Bool {
         if case .busy = compactionStatusBySessionId[sessionId]?.phase { return true }
-        return isSending || sessionsSendingElsewhere.contains(sessionId)
+        return isSending || isContextHandoffInFlight || sessionsSendingElsewhere.contains(sessionId)
     }
 
     public var isTurnInFlight: Bool {
@@ -3677,6 +3678,12 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case queuedMessageCancelled(sessionId: String, messageId: String, restoredText: String, attachmentCount: Int = 0, remaining: [QueuedSessionMessage]?)
     case queuedMessageActionFailed(sessionId: String, messageId: String, code: String?, message: String)
     case selectModel(ComposerModel?)
+    case setContextHandoffInFlight(Bool)
+    case contextHandoffSucceeded(
+        session: ProjectSessionSummary,
+        contextHandoff: SessionContextHandoff,
+        noticeItem: ProjectSessionMessage?
+    )
     case updateComposer(String)
     case updateAttachments([ChatAttachmentDraft])
     case attachMaterial(AttachedMaterialDraft)
@@ -3906,6 +3913,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.activeSendDefaultReset = false
                 next.lastChoiceSendFailure = nil
                 next.isSending = false
+                next.isContextHandoffInFlight = false
                 next.isInterrupting = false
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil
@@ -4261,6 +4269,35 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .selectModel(let model):
             next.selectedModel = model
+            return ReduceResult(state: next)
+
+        case .setContextHandoffInFlight(let inFlight):
+            next.isContextHandoffInFlight = inFlight
+            return ReduceResult(state: next)
+
+        case .contextHandoffSucceeded(let updatedSession, let handoff, let noticeItem):
+            guard next.sessionId == updatedSession.id else {
+                return ReduceResult(state: next)
+            }
+            next.isContextHandoffInFlight = false
+            next.selectedModel = nil
+            next.errorMessage = nil
+            next.failoverNotice = nil
+            next.failoverRetryPayload = nil
+            let mergedSession = updatedSession.contextHandoff == nil
+                ? updatedSession.withContextHandoff(handoff)
+                : updatedSession
+            let resolvedCardState = mergedSession.linkedCardState ?? (
+                next.session?.afRun != nil && next.session?.afRun == mergedSession.afRun
+                    ? next.session?.linkedCardState
+                    : nil
+            )
+            next.session = resolvedCardState == mergedSession.linkedCardState
+                ? mergedSession
+                : mergedSession.withLinkedCardState(resolvedCardState)
+            if let noticeItem, !next.messages.contains(where: { $0.id == noticeItem.id }) {
+                next.messages.append(noticeItem)
+            }
             return ReduceResult(state: next)
 
         case .updateComposer(let text):

@@ -203,6 +203,8 @@ interface Workspace {
     suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
         Result.success(ChannelPairingsOverview())
     suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
+    suspend fun flowRunSteps(host: HostProfile, runId: String): Result<com.agentflow.mobile.core.model.WorkflowRunStepsDetail> =
+        Result.failure(UnsupportedOperationException("워크플로 단계 조회를 지원하지 않습니다."))
     suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
     suspend fun generalSettings(host: HostProfile): Result<DeskGeneralSettings> =
@@ -243,6 +245,15 @@ interface Workspace {
         Result.failure(UnsupportedOperationException("메모 승격을 지원하지 않습니다."))
     suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("모델 목록 새로 받기를 지원하지 않습니다."))
+    suspend fun refreshProviderModelsDetail(
+        host: HostProfile,
+        providerId: String,
+    ): Result<com.agentflow.mobile.core.model.ProviderDiscoveryInfo> =
+        refreshProviderModels(host, providerId).map { com.agentflow.mobile.core.model.ProviderDiscoveryInfo(status = "live") }
+    suspend fun providerModelsDiscovery(
+        host: HostProfile,
+    ): Result<Map<String, com.agentflow.mobile.core.model.ProviderDiscoveryInfo>> =
+        Result.success(emptyMap())
     suspend fun sessionGithub(host: HostProfile, sessionId: String): Result<SessionGithubLinks> =
         Result.success(SessionGithubLinks())
 }

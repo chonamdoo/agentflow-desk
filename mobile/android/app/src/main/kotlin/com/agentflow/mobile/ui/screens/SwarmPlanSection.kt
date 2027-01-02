@@ -50,6 +50,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.PlanApprovalGuard
 import com.agentflow.mobile.core.model.PlanCompositionInfo
 import com.agentflow.mobile.core.model.SwarmBatch
 import com.agentflow.mobile.core.model.SwarmBatchState
@@ -79,8 +80,12 @@ internal fun swarmPlanBlockedReason(
     authExpired -> "기기 인증이 만료되어 계획을 변경할 수 없습니다."
     isOffline -> "오프라인 상태에서는 계획을 변경할 수 없습니다."
     isArchived -> "보관된 대화에서는 계획을 변경하거나 재시도할 수 없습니다."
-    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
-        "호스트 점검 중에는 계획을 변경할 수 없습니다."
+    hostMode.isRestricted ->
+        if (hostMode == HostMode.UNKNOWN) {
+            "호스트 상태를 확인할 수 없어 계획을 변경할 수 없습니다."
+        } else {
+            "호스트 점검 중에는 계획을 변경할 수 없습니다."
+        }
     !canEdit -> "보기만 권한(mobile:readonly)에서는 계획 조회만 가능합니다."
     estopActive -> "전체 정지 중에는 계획을 승인·수정·재시도할 수 없습니다."
     hostMode == HostMode.BOOT_HOLD ->
@@ -150,7 +155,7 @@ private class SliceEditDraft(
 
     val isValid: Boolean
         get() {
-            val baseValid = task.trim().isNotEmpty() &&
+            val baseValid = PlanApprovalGuard.hasNonEmptyPlanText(task) &&
                 provider.trim().isNotEmpty() &&
                 model.trim().isNotEmpty() &&
                 (effortMode != OptionalEditMode.SET || effortText.trim().isNotEmpty())
@@ -674,6 +679,14 @@ private fun SwarmPlanCard(
             batch.state != SwarmBatchState.COMPLETED &&
             bulkRetryRefs.isNotEmpty()
         if (batch.canApproveOrReviseOrReject) {
+            if (!batch.hasApprovablePlan) {
+                NoticeBox(
+                    title = "빈 계획 승인 차단",
+                    body = PlanApprovalGuard.EMPTY_PLAN_BLOCKED_REASON_KO,
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier.testTag("swarm-plan-empty-guard-${batch.batchId}"),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -682,6 +695,7 @@ private fun SwarmPlanCard(
                     label = if (inFlight) "처리 중…" else "승인",
                     onClick = onApprove,
                     enabled = canApproveOrReviseOrRetry &&
+                        batch.hasApprovablePlan &&
                         !batch.hasUnstartableSlice &&
                         (!batch.hasAnyComposition || compositionsDisplayed),
                     modifier = Modifier

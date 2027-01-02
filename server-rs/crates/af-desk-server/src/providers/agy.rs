@@ -183,6 +183,8 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
 }
 
 impl ProviderAdapter for AgyAdapter {
+    const QUESTION_MCP: Option<super::question_mcp::Channel> =
+        Some(super::question_mcp::Channel::Acp);
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
     const MCP_CALL_DEADLINE: super::McpCallDeadline =
@@ -306,6 +308,7 @@ impl ProviderAdapter for AgyAdapter {
         }),
         login_dir_rule: LoginDirRule::AcpSettings,
         account_env: AccountEnvSpec {
+            catalog_env_prefixes: &["GEMINI_", "AGY_"],
             profile_dir: ProfileDirEnv::AgyHome,
             isolated_extra_env: &[(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, "1")],
             subscription_env_removals: &[
@@ -353,7 +356,7 @@ impl ProviderAdapter for AgyAdapter {
             deliver_now: true,
             live_tool_approval: true,
             auto_edit_tool_approval: true,
-            interactive_question: false,
+            interactive_question: true,
             subagents: false,
             fork_handoff: true,
             images: true,
@@ -754,6 +757,7 @@ impl TurnLauncher for AgyAdapter {
                     .allows_fallback_todo_mcp(request.isolation))
             .then(|| request.fallback_todo_mcp.clone().map(Box::new))
             .flatten(),
+            question_mcp: None,
             secret_request_mcp: (matches!(request.isolation, IsolationScope::Session)
                 && request
                     .permission

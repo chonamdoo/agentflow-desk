@@ -982,6 +982,20 @@ fn find_snapshot_model_visual_decision(
         .as_bool()
 }
 
+async fn refresh_manual_models(port: u16) {
+    for id in ["grok", "agy"] {
+        let (status, result) = http_req_port(
+            port,
+            Method::POST,
+            &format!("/api/providers/{id}/refresh-models"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["status"], "live", "{result}");
+    }
+}
+
 async fn wait_snapshot_model_visual_decision(port: u16, provider_id: &str, model_id: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -1029,6 +1043,7 @@ async fn grok_and_unlisted_agy_visual_decision_contract_and_guards() {
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{bot}");
+    refresh_manual_models(f.server.port()).await;
     let (_, catalog) = f
         .request(
             Method::GET,
@@ -1211,6 +1226,7 @@ async fn visual_decision_acp_text_validation_closes_when_class_b_off() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "{set_var}=1 {bot}");
+        refresh_manual_models(port).await;
         let (_, catalog) = http_req_port(
             port,
             Method::GET,
@@ -1326,6 +1342,7 @@ async fn visual_decision_acp_text_validation_closes_when_class_b_off() {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "{bot}");
+        refresh_manual_models(port).await;
         let (_, catalog) = http_req_port(
             port,
             Method::GET,

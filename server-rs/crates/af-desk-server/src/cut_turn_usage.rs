@@ -68,6 +68,7 @@ pub async fn keep_open_turn(db: &Arc<DeskDb>, usage_turn_id: &str, turn: OpenTur
     })
     .await;
     if let Err(err) = kept {
+        crate::session_runner::turn_db_failed();
         eprintln!("Failed to keep the open turn's usage marker: {err}");
     }
 }
@@ -82,6 +83,7 @@ pub async fn close_open_turn(db: &Arc<DeskDb>, session_id: &str, usage_turn_id: 
     })
     .await;
     if let Err(err) = closed {
+        crate::session_runner::turn_db_failed();
         eprintln!("Failed to clear the closed turn's usage marker: {err}");
     }
 }
@@ -94,6 +96,7 @@ pub async fn recover_cut_turns(db: &Arc<DeskDb>, session_id: Option<&str>) {
     let left_open = match run_db(db, move |d| load_left_open(d, &prefix)).await {
         Ok(left_open) => left_open,
         Err(err) => {
+            crate::session_runner::turn_db_failed();
             eprintln!("Failed to list turns whose usage was cut: {err}");
             return;
         }
@@ -114,6 +117,7 @@ pub async fn recover_cut_turns(db: &Arc<DeskDb>, session_id: Option<&str>) {
         .ok()
         .flatten();
         if let Err(err) = run_db(db, move |d| settle(d, &left, recovered.as_ref())).await {
+            crate::session_runner::turn_db_failed();
             eprintln!("Failed to recover the usage of a cut turn: {err}");
         }
     }

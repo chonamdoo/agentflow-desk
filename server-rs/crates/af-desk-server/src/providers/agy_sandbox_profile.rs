@@ -1185,17 +1185,32 @@ fn is_direct_profile_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
 }
 
 fn is_private_chat_state_dir_ci(candidate: &Path, desk_dir: &Path) -> bool {
-    let chats_dir = desk_dir
-        .join(crate::agy_account::REVIEW_HOME_DIR)
-        .join(crate::agy_account::PRIVATE_CHAT_DIRS_SUBDIR);
+    let review_root = desk_dir.join(crate::agy_account::REVIEW_HOME_DIR);
+    let chats_dir = review_root.join(crate::agy_account::PRIVATE_CHAT_DIRS_SUBDIR);
     let Some(parent) = candidate.parent() else {
         return false;
     };
-    path_eq_ci(parent, &chats_dir)
+    let is_chat_dir = path_eq_ci(parent, &chats_dir)
         && candidate
             .file_name()
             .and_then(|name| name.to_str())
+            .is_some_and(crate::agy_account::is_valid_private_chat_gemini_dir_name);
+    if is_chat_dir {
+        return true;
+    }
+    let team_turns_dir = review_root.join(crate::agy_account::PRIVATE_TEAM_TURN_DIRS_SUBDIR);
+    let Some(session_dir) = parent.parent() else {
+        return false;
+    };
+    path_eq_ci(session_dir, &team_turns_dir)
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
             .is_some_and(crate::agy_account::is_valid_private_chat_gemini_dir_name)
+        && candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(crate::agy_account::is_valid_private_team_turn_gemini_dir_name)
 }
 
 fn is_scoped_attachment_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
@@ -1748,10 +1763,9 @@ pub fn prepare_agy_pm_sandbox_command(
                 return Err(AgyPmSandboxError::InvalidPath {
                     field: "private_state_dir",
                     detail: format!(
-                        "private_state_dir ({}) must be a valid chat directory under data_dir/{}/{}",
+                        "private_state_dir ({}) must be a valid chat or team-turn directory under data_dir/{}",
                         resolved.display(),
-                        crate::agy_account::REVIEW_HOME_DIR,
-                        crate::agy_account::PRIVATE_CHAT_DIRS_SUBDIR
+                        crate::agy_account::REVIEW_HOME_DIR
                     ),
                 });
             }

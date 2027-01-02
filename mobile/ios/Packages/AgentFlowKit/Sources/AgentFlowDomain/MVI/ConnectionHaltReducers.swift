@@ -37,9 +37,15 @@ public enum HostEnvironmentState: Sendable, Equatable {
 public struct ConnectionState: Sendable, Equatable {
     public var profiles: [RemoteHostProfile]
     public var activeProfileId: String? {
-        didSet { if activeProfileId != oldValue { computerChanges &+= 1 } }
+        didSet {
+            if activeProfileId != oldValue {
+                computerChanges &+= 1
+                connectionGeneration &+= 1
+            }
+        }
     }
     private var computerChanges: UInt64 = 0
+    public private(set) var connectionGeneration: UInt64 = 0
 
     public var computerKey: String {
         guard let activeProfile else { return "none-\(computerChanges)" }
@@ -66,6 +72,11 @@ public struct ConnectionState: Sendable, Equatable {
 
     mutating func didPair() {
         pairedGeneration &+= 1
+        connectionGeneration &+= 1
+    }
+
+    mutating func bumpConnectionGeneration() {
+        connectionGeneration &+= 1
     }
 
     mutating func startNewPairingAttempt() {
@@ -635,6 +646,7 @@ public struct ConnectionReducer: MviReducer {
 
         case .sessionUnauthorized:
             next.requiresRepair = true
+            next.bumpConnectionGeneration()
             next.healthProbeGeneration &+= 1
             next.isCheckingHealth = false
             next.isSigningOut = false
@@ -648,6 +660,7 @@ public struct ConnectionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.requiresRepair = true
+            next.bumpConnectionGeneration()
             next.healthProbeGeneration &+= 1
             next.isCheckingHealth = false
             next.isSigningOut = false
@@ -688,6 +701,7 @@ public struct ConnectionReducer: MviReducer {
             next.disconnectError = nil
             next.profiles.removeAll { $0.id == id }
             guard previousId == id else { return ReduceResult(state: next) }
+            next.bumpConnectionGeneration()
             next.activeProfileId = next.profiles.first?.id
             return Self.startUsingActiveProfile(next)
         }

@@ -15,6 +15,7 @@ use af_desk_db_core::team_budget::{
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_REQUEST_TURN_FLAG_NAME: &str = "pm_work_req_turn";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
+pub const TEAM_COMMAND_TASK_KIND: &str = "team_command";
 pub const WORK_RUN_FAILED_SUFFIX: &str = "run_failed";
 pub const MCP_ROLE_SESSION_WORK_TASK: &str = "session_work_task";
 pub const PAUSED_BY_USER: &str = "user";
@@ -82,6 +83,20 @@ pub struct PmWorkPlanInput<'a> {
 }
 
 impl PmWorkPlanInput<'_> {
+    fn reject_reserved_kind(&self) -> Result<(), DbError> {
+        if self
+            .tasks
+            .iter()
+            .any(|task| task.kind.as_deref() == Some(TEAM_COMMAND_TASK_KIND))
+        {
+            return Err(DbError::InvalidInput {
+                code: "reserved_task_kind",
+                message: "Task kind `team_command` is reserved".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn slices(&self) -> Vec<NewPmSwarmSlice> {
         self.tasks.iter().map(|task| task.slice.clone()).collect()
     }
@@ -205,6 +220,10 @@ pub struct PmWorkTask {
 impl PmWorkTask {
     pub fn runs_in_session(&self) -> bool {
         self.completion != WorkCompletion::Checks
+    }
+
+    pub fn is_team_command(&self) -> bool {
+        self.kind.as_deref() == Some(TEAM_COMMAND_TASK_KIND)
     }
 
     pub fn is_start_refused(&self) -> bool {
@@ -2320,6 +2339,7 @@ impl SessionsDb<'_> {
         input: &PmWorkPlanInput<'_>,
         validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        input.reject_reserved_kind()?;
         self.with_write_tx(|conn| {
             check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
             let created = create_plan_on_conn(
@@ -2336,12 +2356,67 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn create_pm_team_command_task(
+        &self,
+        input: &PmWorkPlanInput<'_>,
+        auto_approve: bool,
+        validate_provider: fn(&str) -> Result<(), DbError>,
+        before_on_tx: impl FnOnce(&Connection) -> Result<Option<Value>, DbError>,
+        after_on_tx: impl FnOnce(&Connection, &PmWorkTask) -> Result<Value, DbError>,
+    ) -> Result<(Option<PmWorkTask>, Value), DbError> {
+        if input.tasks.len() != 1
+            || input.tasks[0].completion != WorkCompletion::HumanApproval
+            || input.tasks[0].kind.as_deref() != Some(TEAM_COMMAND_TASK_KIND)
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_team_command_task",
+                message: "A team command creates exactly one team_command work task".to_string(),
+            });
+        }
+        self.with_write_tx(|conn| {
+            check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
+            if let Some(existing) = before_on_tx(conn)? {
+                return Ok((None, existing));
+            }
+            let created = create_plan_on_conn(
+                conn,
+                input.project_id,
+                input.plan_id,
+                input.plan_sha,
+                input.body_json,
+                &input.slices(),
+                validate_provider,
+            )?;
+            write_plan_columns(conn, input.parent_session_id, input.tasks)?;
+            let slice_id = &created[0].slice_id;
+            if auto_approve {
+                if is_estop_on_conn(conn)? {
+                    return Err(conflict("estop_active", "Nara emergency stop is active"));
+                }
+                if is_project_paused_on_conn(conn, input.project_id)? {
+                    return Err(conflict("project_paused", "Project is paused"));
+                }
+                approve_pm_plan(conn, input.project_id, input.plan_id, input.plan_sha)?;
+                if let Committed::Refused(err) =
+                    consume_pm_plan_approval(conn, input.project_id, input.plan_id, input.plan_sha)?
+                {
+                    return Err(err);
+                }
+                transition_slice_on_conn(conn, slice_id, SliceState::Scoped, SliceState::Approved)?;
+            }
+            let task = require_work_task(conn, slice_id)?;
+            let extra = after_on_tx(conn, &task)?;
+            Ok((Some(task), extra))
+        })
+    }
+
     pub fn revise_pm_work_plan(
         &self,
         input: &PmWorkPlanInput<'_>,
         expected_plan_sha: Option<&str>,
         validate_provider: fn(&str) -> Result<(), DbError>,
     ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
+        input.reject_reserved_kind()?;
         self.with_write_tx(|conn| {
             check_parent_on_conn(conn, input.project_id, input.parent_session_id, false)?;
             let revised = revise_plan_on_conn(
@@ -2876,21 +2951,49 @@ impl SessionsDb<'_> {
             if let Committed::Refused(err) = claim_slot_on_conn(conn, task_id, None)? {
                 return Ok(Committed::Refused(err));
             }
+            let mut session_body = json!({
+                "projectId": task.slice.project_id,
+                "role": "worker",
+                "parentSessionId": task.parent_session_id,
+                "startedBy": { "kind": "user" },
+                "purpose": WORK_SESSION_PURPOSE,
+                "workKey": format!("work-task:{task_id}"),
+                "title": task.title.as_deref().unwrap_or(&task.slice_ref),
+                "provider": task.slice.pinned_provider,
+                "model": task.slice.pinned_model,
+                "effort": task.slice.pinned_effort,
+                "autonomy": "read_only",
+            });
+            if task.is_team_command() {
+                let plan = require_plan(conn, task.slice.plan_id.as_deref().unwrap_or_default())?;
+                let body: Value = serde_json::from_str(&plan.body_json)?;
+                if let Some(account) = body.pointer("/slices/0/accountId").and_then(Value::as_str) {
+                    let row: Option<(String, Option<String>)> = conn.query_row(
+                        "SELECT provider_kind, archived_at FROM provider_accounts WHERE id = ?1",
+                        [account], |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).optional()?;
+                    let Some((kind, None)) = row else {
+                        return Err(conflict(
+                            "account_unavailable",
+                            "Pinned account is unavailable",
+                        ));
+                    };
+                    if af_desk_db_core::normalize_provider_id(&kind.to_ascii_lowercase())
+                        != af_desk_db_core::normalize_provider_id(
+                            &task.slice.pinned_provider.to_ascii_lowercase(),
+                        )
+                    {
+                        return Err(conflict(
+                            "account_provider_mismatch",
+                            "Pinned account belongs to another provider",
+                        ));
+                    }
+                    session_body["accountId"] = json!(account);
+                }
+            }
             let (session, _) = create_session(
                 conn,
-                &json!({
-                    "projectId": task.slice.project_id,
-                    "role": "worker",
-                    "parentSessionId": task.parent_session_id,
-                    "startedBy": { "kind": "user" },
-                    "purpose": WORK_SESSION_PURPOSE,
-                    "workKey": format!("work-task:{task_id}"),
-                    "title": task.title.as_deref().unwrap_or(&task.slice_ref),
-                    "provider": task.slice.pinned_provider,
-                    "model": task.slice.pinned_model,
-                    "effort": task.slice.pinned_effort,
-                    "autonomy": "read_only",
-                }),
+                &session_body,
                 data_dir.as_deref(),
                 UsageInitiatorKind::Owner,
             )?;

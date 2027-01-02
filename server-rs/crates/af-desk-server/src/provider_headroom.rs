@@ -34,7 +34,12 @@ impl HeadroomProviderPolicy {
         let normalized = normalize_provider_key(provider);
         let not_tracked = SupportedProvider::from_id(&normalized)
             .ok()
-            .is_some_and(|kind| kind.descriptor().quota_refresh == QuotaRefreshPolicy::NotTracked);
+            .is_some_and(|kind| {
+                matches!(
+                    kind.descriptor().quota_refresh,
+                    QuotaRefreshPolicy::NotTracked | QuotaRefreshPolicy::LastTurnObserved
+                )
+            });
         Self {
             disabled: is_provider_disabled(&normalized, disabled_providers),
             not_tracked,
@@ -478,7 +483,7 @@ fn looks_like_non_secret_subject(raw: &str) -> bool {
     !trimmed.is_empty() && !af_redact::contains_known_plaintext_secret_prefix(trimmed)
 }
 
-fn verify_account_identity(
+pub(crate) fn verify_account_identity(
     probe: Option<&AccountProbeSnapshot>,
     db_auth_generation: i64,
     now: DateTime<Utc>,
@@ -537,13 +542,7 @@ fn verify_account_identity(
     if bound_subject != subject {
         return Err(HeadroomReason::IdentityUnverified);
     }
-    if let Some(bound_org) = snap
-        .bound_org
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && snap.identity_org.as_deref().map(str::trim) != Some(bound_org)
-    {
+    if snap.bound_org.as_deref().map(str::trim) != snap.identity_org.as_deref().map(str::trim) {
         return Err(HeadroomReason::IdentityUnverified);
     }
     match snap.auth_generation {

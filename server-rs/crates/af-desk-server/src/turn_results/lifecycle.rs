@@ -475,6 +475,7 @@ async fn register_copied_artifacts(
         Ok(inserted_any) => inserted_any,
         Err(err) => {
             cleanup_newly_created_files(results_dir, &copied);
+            crate::session_runner::turn_db_failed();
             eprintln!("turn_results db registration failed for {session_id}:{turn_id}: {err}");
             false
         }

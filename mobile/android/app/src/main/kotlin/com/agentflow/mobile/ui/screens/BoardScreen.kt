@@ -438,6 +438,16 @@ private fun BoardCardRow(
             },
             onClick = if (clickable) onClick else null,
         )
+        card.securityWarning?.takeIf { it.isNotBlank() }?.let { warning ->
+            ToolApprovalSecurityWarningBanner(
+                warning = warning,
+                modifier = Modifier.padding(
+                    start = AgentFlowSpacing.s8u,
+                    end = AgentFlowSpacing.s2u,
+                    bottom = AgentFlowSpacing.s2u,
+                ),
+            )
+        }
         card.parallelReview?.let { review ->
             Column(
                 modifier = Modifier

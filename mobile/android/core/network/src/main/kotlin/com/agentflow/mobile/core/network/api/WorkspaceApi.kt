@@ -118,6 +118,9 @@ data class RefreshModelsResponseDto(
     val status: String = "",
     val error: String? = null,
     val fetchedAt: String? = null,
+    val discoveryFailureKind: String? = null,
+    val omittedModelCount: Int? = null,
+    val omittedModelReasons: List<com.agentflow.mobile.core.network.dto.OmittedModelReasonDto>? = null,
 )
 
 @Serializable
@@ -220,6 +223,16 @@ interface WorkspaceApi {
 
     @GET("/api/bots/{botId}/workflows")
     suspend fun flows(@Tag host: HostBinding, @Path("botId") bot: String): Response<com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto>
+
+    @GET("/api/bots/workflows/{runId}/steps")
+    suspend fun flowRunSteps(
+        @Tag host: HostBinding,
+        @Path("runId") runId: String,
+        @Query("includeDelegation") includeDelegation: Int = 1,
+    ): Response<com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto>
+
+    @GET("/api/providers/models")
+    suspend fun providerModels(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.ProviderModelsResponseDto>
 
     @GET("/api/images/engines")
     suspend fun imageEngines(@Tag host: HostBinding): Response<ImageEnginesDto>

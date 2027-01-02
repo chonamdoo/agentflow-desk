@@ -473,7 +473,7 @@ impl WorkSnapshot {
 
     fn session_lacks_mcp(&self, task: &PmWorkTask) -> bool {
         SupportedProvider::from_id(self.effective_provider(task)).is_ok_and(|provider| {
-            !provider.supports_session_work_tools_mcp()
+            (!task.is_team_command() && !provider.supports_session_work_tools_mcp())
                 || self.read_only_blocked_providers.contains(provider.id())
         })
     }

@@ -1558,13 +1558,17 @@ fn cli_sync_rejects_symlinks_for_every_spec() {
             .and_then(|n| n.to_str())
             .expect("backup file name");
         let expected_bak_prefix = format!("{}.bak-", spec.file_name);
-        let suffix = backup_name
+        let (timestamp, nonce) = backup_name
             .strip_prefix(&expected_bak_prefix)
-            .expect("backup file must follow <file>.bak-<unix_ms>");
+            .and_then(|suffix| suffix.split_once('-'))
+            .expect("backup file must follow <file>.bak-<unix_ms>-<uuid>");
         assert!(
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
-            "backup timestamp suffix must be unix_ms digits, got {backup_name}"
+            !timestamp.is_empty() && timestamp.bytes().all(|b| b.is_ascii_digit()),
+            "backup timestamp must be unix_ms digits, got {backup_name}"
         );
+        let uuid = uuid::Uuid::parse_str(nonce).expect("backup UUID");
+        assert_eq!(uuid.get_version_num(), 4);
+        assert_eq!(uuid.to_string(), nonce);
         assert_eq!(
             fs::read_to_string(backup_path).expect("read backup"),
             "prior-content\n"

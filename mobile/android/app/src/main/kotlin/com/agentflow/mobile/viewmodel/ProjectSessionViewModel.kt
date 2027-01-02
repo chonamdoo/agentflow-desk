@@ -1623,6 +1623,9 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.SessionLifecycleChanged -> {
                         if (!mutableState.value.isDeleted && (event.sessionId.isEmpty() || event.sessionId == sessionId)) {
+                            if (event.eventType == "session.needs_input") {
+                                mutableToolApprovalChanges.tryEmit(sessionId)
+                            }
                             val isTurnStart = event.eventType == "agent.turn.started"
                             val needsRefresh = isTurnStart ||
                                 event.eventType == "session.todo_plan.changed" ||

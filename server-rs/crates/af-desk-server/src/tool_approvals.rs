@@ -132,34 +132,40 @@ fn sanitize_security_warning(raw: &str) -> String {
 
 pub fn parse_security_warning_value(value: &Value) -> Option<String> {
     match value {
-        Value::Null | Value::Bool(false) | Value::Number(_) => None,
-        Value::Bool(true) => Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()),
-        Value::String(s) => (!s.trim().is_empty()).then(|| s.clone()),
-        Value::Object(map) => {
-            if map.is_empty() {
-                return None;
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) | Value::Number(_) => Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+            } else {
+                Some(s.clone())
             }
-            ["message", "reason", "text"]
-                .into_iter()
-                .find_map(|key| {
-                    map.get(key)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                })
-                .or_else(|| Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string()))
         }
+        Value::Object(map) => ["message", "reason", "text"]
+            .into_iter()
+            .find_map(|key| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())),
         Value::Array(items) => {
             let mut parts = Vec::new();
             let mut seen = HashSet::new();
             for item in items {
                 if let Some(warning) = parse_security_warning_value(item)
+                    && warning != DEFAULT_SECURITY_WARNING_FALLBACK
                     && seen.insert(warning.clone())
                 {
                     parts.push(warning);
                 }
             }
-            (!parts.is_empty()).then(|| parts.join("; "))
+            if parts.is_empty() {
+                Some(DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+            } else {
+                Some(parts.join("; "))
+            }
         }
     }
 }
@@ -610,10 +616,13 @@ impl TurnToolApprovalContext {
             shown_cell.clone(),
         );
 
-        let raw_warning = input
-            .security_warning
-            .filter(|warning| !warning.trim().is_empty())
-            .map(str::to_string);
+        let raw_warning = input.security_warning.map(|warning| {
+            if warning.trim().is_empty() {
+                DEFAULT_SECURITY_WARNING_FALLBACK.to_string()
+            } else {
+                warning.to_string()
+            }
+        });
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c, warn_c) = (
             approval_id.clone(),
             self.session_id.clone(),
@@ -807,6 +816,7 @@ impl TurnToolApprovalContext {
         request_id: &str,
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
+        limit: Option<Duration>,
     ) -> (Value, ToolApprovalVerdict) {
         if self.attempt.is_closed() || cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
             return (json!({}), ToolApprovalVerdict::Cancelled);
@@ -859,7 +869,8 @@ impl TurnToolApprovalContext {
         };
         let normalized_questions = validated.to_normalized_db_questions();
         let (title, body) = validated.inbox_title_and_body();
-        let expires_at = Utc::now() + self.broker.effective_ttl();
+        let ttl = self.broker.effective_ttl();
+        let expires_at = Utc::now() + limit.map_or(ttl, |budget| ttl.min(budget));
 
         let (sid_c, tid_c, req_c, title_c, body_c, questions_c) = (
             self.session_id.clone(),
@@ -955,13 +966,17 @@ impl TurnToolApprovalContext {
                 return (json!({}), ToolApprovalVerdict::Cancelled);
             }
             WaitOutcome::TimedOut => {
-                self.expire_question_and_notify(req_id, "expired").await;
-                return (
-                    json!({}),
-                    ToolApprovalVerdict::Deny {
-                        message: "User question request expired without a response".to_string(),
-                    },
-                );
+                let (settled, done) = oneshot::channel();
+                self.clone()
+                    .expire_owned(
+                        Expiry::Question(req_id.to_owned()),
+                        "expired".to_owned(),
+                        Some(settled),
+                    )
+                    .await;
+                if !done.await.unwrap_or(false) {
+                    return (json!({}), ToolApprovalVerdict::Cancelled);
+                }
             }
             WaitOutcome::Signalled => {}
         }
@@ -1774,6 +1789,10 @@ fn validate_question_id_str(raw: &str) -> Result<String, &'static str> {
         return Err("User question identifier is invalid");
     }
     Ok(raw.to_string())
+}
+
+pub(crate) fn valid_user_question_input(input: &Value) -> bool {
+    parse_claude_ask_user_question_input(input).is_ok()
 }
 
 fn parse_claude_ask_user_question_input(
@@ -2705,6 +2724,7 @@ mod tests {
                         ]
                     }),
                     None,
+                    None,
                 )
                 .await
         });
@@ -2794,7 +2814,10 @@ mod tests {
             let input = json!({
                 "questions": [{ "question": "유지할까요?", "options": [{ "label": "유지" }] }]
             });
-            return ctx.request_user_question("req-q", &input, None).await.1;
+            return ctx
+                .request_user_question("req-q", &input, None, None)
+                .await
+                .1;
         }
         ctx.request_approval(
             LiveToolApprovalInput {

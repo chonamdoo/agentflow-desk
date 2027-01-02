@@ -354,6 +354,7 @@ pub(crate) async fn interrupt_preserving_held(
     match res {
         Ok(non_held_ids) => remove_queued_turn_wakes(state, session_id, &non_held_ids),
         Err(err) => {
+            crate::session_runner::turn_db_failed();
             eprintln!("held_queue: interrupt preserving held failed for {session_id}: {err}");
         }
     }
@@ -385,6 +386,7 @@ pub(crate) async fn interrupt_for_policy(
     })
     .await;
     if let Err(err) = stopped {
+        crate::session_runner::turn_db_failed();
         eprintln!("held_queue: stopping the spent team failed for {session_id}: {err}");
     }
     sync_db_events_and_notify(db, realtime).await;

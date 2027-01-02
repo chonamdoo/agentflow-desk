@@ -5,6 +5,8 @@ import com.agentflow.mobile.core.model.AccountNameRules
 import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProviderDiscoveryFormatter
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
 import com.agentflow.mobile.core.model.SessionCheckpoint
 import com.agentflow.mobile.core.model.SessionDerivedContext
 import com.agentflow.mobile.core.model.SessionGithubLinks
@@ -23,6 +25,8 @@ import com.agentflow.mobile.data.mapper.ConnectionsCapabilitiesMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
 import com.agentflow.mobile.data.mapper.SessionOverviewMapper
+import com.agentflow.mobile.data.mapper.mapOmittedModelReasons
+import com.agentflow.mobile.data.mapper.mapProviderDiscoveryInfo
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -430,6 +434,14 @@ class WorkspaceRepository @Inject constructor(
         api.flowRuns(binding).value().workflows.map { DeskMappers.mapWorkflowRun(it) }
     }
 
+    override suspend fun flowRunSteps(host: HostProfile, runId: String) = request(host) { binding ->
+        val cleanRunId = runId.trim()
+        if (cleanRunId.isEmpty() || cleanRunId.contains('/') || cleanRunId.contains('\\')) {
+            throw Rejected("워크플로 실행을 확인할 수 없습니다.")
+        }
+        DeskMappers.mapWorkflowRunSteps(api.flowRunSteps(binding, cleanRunId).value())
+    }
+
     override suspend fun flows(host: HostProfile, bot: String) = request(host) { binding ->
         api.flows(binding, bot).value().workflows.map {
             if (it.botId != bot) throw Rejected("봇이 바뀌었습니다. 목록을 새로 고치세요.")
@@ -458,15 +470,48 @@ class WorkspaceRepository @Inject constructor(
             dto.pinnedAt?.trim()?.takeIf { it.isNotEmpty() }
         }
 
-    override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+    override suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> =
+        request(host) { binding ->
+            val response = api.providerModels(binding).value()
+            buildMap {
+                response.providers.forEach { entry ->
+                    val id = entry.id.trim().lowercase()
+                    if (id.isEmpty()) return@forEach
+                    mapProviderDiscoveryInfo(entry.capabilities)?.let { put(id, it) }
+                }
+            }
+        }
+
+    override suspend fun refreshProviderModelsDetail(
+        host: HostProfile,
+        providerId: String,
+    ): Result<ProviderDiscoveryInfo> =
         request(host, write = true) { binding ->
             val id = providerId.trim()
             if (id.isEmpty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.any { it.isWhitespace() || it == '\u0000' }) {
                 throw Rejected("프로바이더를 확인할 수 없습니다.")
             }
             val payload = api.refreshProviderModels(binding, id).value()
-            if (payload.status == "failed") throw Rejected(payload.error?.trim()?.ifEmpty { null })
-            if (payload.status != "live") throw Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.")
+            val status = payload.status.trim().lowercase()
+            if (status != "live" && status != "failed") {
+                throw Rejected("서버 응답을 확인할 수 없습니다. 목록을 새로 고치세요.")
+            }
+            ProviderDiscoveryInfo(
+                status = status,
+                error = payload.error?.trim()?.takeIf { it.isNotEmpty() },
+                failureKind = payload.discoveryFailureKind?.trim()?.takeIf { it.isNotEmpty() },
+                omittedModelCount = payload.omittedModelCount?.takeIf { it >= 0 },
+                omittedModelReasons = mapOmittedModelReasons(payload.omittedModelReasons),
+                fetchedAt = payload.fetchedAt?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+
+    override suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
+        refreshProviderModelsDetail(host, providerId).mapCatching { info ->
+            if (info.status == "failed") {
+                val notice = ProviderDiscoveryFormatter.resolveNotice(info)
+                throw Rejected(notice.lineKo.takeIf { it.isNotBlank() } ?: info.error)
+            }
         }
 
     override suspend fun edit(host: HostProfile, change: WorkspaceEdit) = request(host, write = true) { binding ->

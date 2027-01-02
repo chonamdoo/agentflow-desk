@@ -525,5 +525,6 @@ work pause / resume: 108 schedules, 0 counterexamples, 3/3 mutations
   변이 검출: 14 / 14
 U18 bounded_repair 상태 69개, 반례 0건, 변이 검출 21/21
 U18 effect_send 상태 95개, 반례 0건, 변이 검출 11/11
+U18 parallel 상태 1209개, 반례 0건, 변이 검출 33/33
 
 결과: 기대대로

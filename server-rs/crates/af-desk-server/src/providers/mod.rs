@@ -26,6 +26,7 @@ pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
 pub mod mcp_call_deadline;
+pub mod question_mcp;
 pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
@@ -139,6 +140,12 @@ macro_rules! supported_providers {
             pub const fn supervised_shell_notice(self) -> Option<&'static str> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPERVISED_SHELL_NOTICE),+
+                }
+            }
+
+            pub const fn question_mcp(self) -> Option<question_mcp::Channel> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::QUESTION_MCP),+
                 }
             }
 
@@ -528,6 +535,17 @@ macro_rules! supported_providers {
                             .await
                         }
                     ),+
+                }
+            }
+
+            pub fn manual_account_quota(self) -> bool {
+                self.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly
+                    && self.account_capabilities().per_account_usage_source
+            }
+
+            pub async fn probe_manual_quota(self, ctx: &AccountIdentityProbeContext<'_>, subject: &str, org: Option<&str>) -> ManualQuotaResult {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.probe_manual_quota(ctx, subject, org).await),+
                 }
             }
 
@@ -1375,7 +1393,9 @@ impl ProviderDescriptor {
                 LoginVerification::DeferredToSession => true,
             },
             manual_refresh_only: match self.quota_refresh {
-                QuotaRefreshPolicy::NotTracked | QuotaRefreshPolicy::AutomaticProbe => false,
+                QuotaRefreshPolicy::NotTracked
+                | QuotaRefreshPolicy::LastTurnObserved
+                | QuotaRefreshPolicy::AutomaticProbe => false,
                 QuotaRefreshPolicy::ManualOnly => true,
             },
             model_refresh: match self.models.refresh {
@@ -1402,7 +1422,8 @@ impl ProviderDescriptor {
                 per_account_usage_source: multi.per_account_usage_source,
                 latest_version_check: multi.latest_version_check,
                 opt_in_auto_update: multi.opt_in_auto_update,
-                interactive_question: self.capabilities.interactive_question,
+                interactive_question: self.capabilities.interactive_question
+                    && question_mcp::available(self.id),
                 subagent_stop: self.capabilities.subagent_stop
                     && !crate::mcp_schema_compat::is_class_b_disabled(),
                 history_hide: self.capabilities.history_hide,
@@ -1689,6 +1710,7 @@ pub enum ModelRefreshPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaRefreshPolicy {
     NotTracked,
+    LastTurnObserved,
     AutomaticProbe,
     ManualOnly,
 }
@@ -1721,6 +1743,7 @@ pub struct LoginStoreSpec {
 /// Environment variable bindings for isolated profiles, subscription auth, and API keys.
 #[derive(Debug, Clone, Copy)]
 pub struct AccountEnvSpec {
+    pub catalog_env_prefixes: &'static [&'static str],
     pub profile_dir: ProfileDirEnv,
     pub isolated_extra_env: &'static [(&'static str, &'static str)],
     pub subscription_env_removals: &'static [&'static str],
@@ -1737,6 +1760,28 @@ pub enum SubscriptionGuard {
 }
 
 impl AccountEnvSpec {
+    pub(crate) fn is_catalog_env(self, key: &str) -> bool {
+        self.subscription_env_removals.contains(&key)
+            || key == self.profile_dir.env_var_name()
+            || key == self.api_key.api_key_var
+            || Some(key) == self.api_key.base_url_var
+            || self.api_key.clear_vars_without_endpoint.contains(&key)
+            || self.api_key.always_clear_vars.contains(&key)
+            || (self
+                .catalog_env_prefixes
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+                && [
+                    "_API_KEY",
+                    "_AUTH_TOKEN",
+                    "_ACCESS_TOKEN",
+                    "_BASE_URL",
+                    "_ENDPOINT",
+                ]
+                .iter()
+                .any(|suffix| key.ends_with(suffix)))
+    }
+
     /// Returns subscription-auth environment keys to strip for host-default or isolated runs.
     pub fn subscription_removals(self, isolated: bool) -> Vec<String> {
         self.subscription_env_removals
@@ -2353,8 +2398,23 @@ pub trait ModelDiscoverer {
     > + Send;
 }
 
+#[derive(Debug)]
+pub struct DiscardQuota;
+
+pub type ManualQuotaResult =
+    Result<Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>, DiscardQuota>;
+
 /// Probes live quota / rate-limit windows for a provider account when supported.
 pub trait QuotaProbe {
+    fn probe_manual_quota(
+        &self,
+        _ctx: &AccountIdentityProbeContext<'_>,
+        _subject: &str,
+        _org: Option<&str>,
+    ) -> impl Future<Output = ManualQuotaResult> + Send {
+        async { Ok(None) }
+    }
+
     fn probe_quota(
         &self,
         data_dir: &Path,
@@ -2448,6 +2508,7 @@ pub struct RouteSubscriptionProbeInput<'a> {
 }
 
 pub struct SubscriptionTurnPreflightError {
+    pub identity_mismatch: bool,
     pub code: &'static str,
     pub message: String,
     pub clears_existing_login: bool,
@@ -2462,6 +2523,7 @@ pub struct RouteSubscriptionProbeOutcome {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const QUESTION_MCP: Option<question_mcp::Channel> = None;
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = None;
     const MCP_CALL_DEADLINE: McpCallDeadline = McpCallDeadline::Unverified;
@@ -4556,7 +4618,7 @@ pub(crate) mod tests {
         assert!(claude.supports_multi_account());
         assert!(claude.supports_individual_logout());
         assert!(claude.supports_concurrent_multi_account());
-        assert!(!claude.per_account_usage_source);
+        assert!(claude.per_account_usage_source);
         assert!(claude.latest_version_check);
         assert!(!claude.opt_in_auto_update);
 
@@ -4750,6 +4812,7 @@ pub(crate) mod tests {
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {
+                    catalog_env_prefixes: &["NEXT_"],
                     profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
                     isolated_extra_env: &[],
                     subscription_env_removals: &[],

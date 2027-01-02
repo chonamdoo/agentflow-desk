@@ -259,12 +259,31 @@ fun RoomThreadScreen(
     val room = state.room
     val canMutate = MobileScope.isMobileOwner(scope) &&
         !estopActive &&
-        hostMode != HostMode.QUARANTINE &&
-        hostMode != HostMode.ADOPTING
+        !hostMode.isRestricted
     val canStartDelivery = state.delivery != null && state.delivery?.roomId == state.roomId && state.pending == null
     val connectionLost = state.isConnectionLost || HomeBriefingHelpers.isConnectivityError(state.errorMessage)
-    var showEditMembersSheet by remember { mutableStateOf(false) }
+    var showEditMembersSheet by remember(room?.roomId) { mutableStateOf(false) }
+    var awaitingEditSave by remember(room?.roomId) { mutableStateOf(false) }
+    var editSaveSeenInFlight by remember(room?.roomId) { mutableStateOf(false) }
+    var editSaveError by remember(room?.roomId) { mutableStateOf<String?>(null) }
     val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
+    LaunchedEffect(awaitingEditSave, state.isUpdating, state.errorMessage) {
+        if (!awaitingEditSave) return@LaunchedEffect
+        if (state.isUpdating) {
+            editSaveSeenInFlight = true
+            return@LaunchedEffect
+        }
+        if (editSaveSeenInFlight) {
+            awaitingEditSave = false
+            editSaveSeenInFlight = false
+            if (state.errorMessage.isNullOrBlank()) {
+                editSaveError = null
+                showEditMembersSheet = false
+            } else {
+                editSaveError = state.errorMessage
+            }
+        }
+    }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
     val memberBots = remember(room?.members, room?.memberDetails, room?.isRunning, room?.isHalted, room?.turnOwner, installedBots, estopActive) {
@@ -483,7 +502,12 @@ fun RoomThreadScreen(
                             NaraHeadAction(
                                 contentDescription = "멤버 편집",
                                 icon = DsIcons.EditNote,
-                                onClick = { showEditMembersSheet = true },
+                                onClick = {
+                                    editSaveError = null
+                                    awaitingEditSave = false
+                                    editSaveSeenInFlight = false
+                                    showEditMembersSheet = true
+                                },
                             ),
                         )
                     } else {
@@ -814,10 +838,20 @@ fun RoomThreadScreen(
             room = room,
             installedBots = installedBots,
             isSaving = state.isUpdating,
-            onDismiss = { showEditMembersSheet = false },
+            errorMessage = editSaveError,
+            onDismiss = {
+                if (!state.isUpdating) {
+                    awaitingEditSave = false
+                    editSaveSeenInFlight = false
+                    editSaveError = null
+                    showEditMembersSheet = false
+                }
+            },
             onSave = { nextName, nextBotIds, nextMode ->
+                editSaveError = null
+                editSaveSeenInFlight = false
+                awaitingEditSave = true
                 onUpdateRoom(nextName, nextBotIds, nextMode)
-                showEditMembersSheet = false
             },
         )
     }
@@ -871,9 +905,11 @@ internal fun buildRoomProgressWorkingCard(
     val stage = when (progress.phase.trim().lowercase()) {
         "writing", "streaming", "output" -> WorkingStage.WRITING
         "tool", "tools", "executing", "running_tool" -> WorkingStage.USING_TOOL
+        "waiting_tool", "waiting_workspace", "waiting" -> WorkingStage.WAITING
         else -> WorkingStage.THINKING
     }
-    val stepLabel = progress.label.trim().takeIf { it.isNotEmpty() }
+    val explicitLabel = progress.label.trim().takeIf { it.isNotEmpty() }
+    val stepLabel = explicitLabel
         ?: if (progress.maxHops > 0) {
             "${progress.hop}/${progress.maxHops}단계 응답 준비 중"
         } else {
@@ -892,7 +928,7 @@ internal fun buildRoomProgressWorkingCard(
             WorkingStep(
                 id = "room-progress-step-${progress.botId}",
                 kind = WorkingStepKind.GENERIC,
-                label = WorkingCopy.sanitizeStepLabel(stepLabel),
+                label = explicitLabel ?: WorkingCopy.sanitizeStepLabel(stepLabel),
                 detail = detailBadge,
                 state = WorkingStepState.RUNNING,
             ),
@@ -902,7 +938,7 @@ internal fun buildRoomProgressWorkingCard(
         } else {
             null
         },
-        liveHeartbeatLabel = progress.label.trim().takeIf { it.isNotEmpty() },
+        liveHeartbeatLabel = explicitLabel,
     )
 }
 
@@ -2029,22 +2065,22 @@ fun CreateRoomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RoomMembersEditSheet(
+internal fun RoomMembersEditSheet(
     room: RoomSummary,
     installedBots: ImmutableList<BotSummary>,
     isSaving: Boolean,
+    errorMessage: String? = null,
     onDismiss: () -> Unit,
     onSave: (name: String?, botIds: List<String>, mode: String?) -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
-    var roomName by remember(room.roomId, room.name) { mutableStateOf(room.name) }
-    val initialCanonicalMode = remember(room.roomId, room.mode) {
+    var roomName by remember(room.roomId) { mutableStateOf(room.name) }
+    val initialCanonicalMode = remember(room.roomId) {
         CANONICAL_ROOM_MODE_OPTIONS.firstOrNull { it.first == room.mode }?.first
     }
-    var selectedMode by remember(room.roomId, room.mode) {
+    var selectedMode by remember(room.roomId) {
         mutableStateOf(initialCanonicalMode ?: "")
     }
-    var selectedBotIds by remember(room.roomId, room.members) {
+    var selectedBotIds by remember(room.roomId) {
         mutableStateOf(room.members.toSet())
     }
     val canSubmit = selectedBotIds.size >= 2 && !isSaving
@@ -2066,6 +2102,14 @@ private fun RoomMembersEditSheet(
             onSave(roomName.trim().takeIf { it.isNotEmpty() }, ordered, modeToSend)
         },
     ) {
+        if (!errorMessage.isNullOrBlank()) {
+            NoticeBox(
+                title = "그룹 변경 실패",
+                body = errorMessage,
+                tone = NoticeTone.DANGER,
+                modifier = Modifier.testTag("room-members-edit-error"),
+            )
+        }
         RoomEditorSheetBody(
             subtitle = "참여 봇은 최소 2명 이상 유지해야 합니다.",
             roomName = roomName,

@@ -575,7 +575,7 @@ pub fn upsert_item_search_text_on_conn(
     Ok(())
 }
 
-fn upsert_item_search_on_conn(
+pub(crate) fn upsert_item_search_on_conn(
     conn: &Connection,
     session_id: &str,
     item_id: &str,
@@ -1170,9 +1170,34 @@ pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
     bool,
 );
 
-struct InitialTurnConflict<'a> {
-    force: Option<&'a conflicts::Force>,
-    owner: Option<&'a str>,
+pub struct InitialTurnConflict<'a> {
+    pub force: Option<&'a conflicts::Force>,
+    pub owner: Option<&'a str>,
+}
+
+impl InitialTurnConflict<'_> {
+    pub(crate) fn check(&self, tx: &rusqlite::Connection, sid: &str) -> Result<(), DbError> {
+        conflicts::check_initial_turn(tx, sid, self.owner, self.force)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        tx: &rusqlite::Connection,
+        session: &SessionRecord,
+        payload: &Value,
+        seq: i64,
+    ) -> Result<i64, DbError> {
+        if let Some(force) = self.force {
+            return Ok(conflicts::finish_force(tx, force, &session.id)?.unwrap_or(seq));
+        }
+        conflicts::dismiss_replaced(tx, session.project_id.as_deref(), self.owner, payload)?;
+        Ok(seq)
+    }
+}
+
+pub enum TeamCommandSource<'a> {
+    Initial(InitialTurnConflict<'a>),
+    Message(Option<&'a crate::held_queue::VerifiedSenderDevice>),
 }
 
 type ClaimedQueuedMessage = (Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>);
@@ -2893,6 +2918,16 @@ pub fn extract_message_text(body: &Value) -> String {
         .to_string()
 }
 
+pub fn retain_queued_files(patch: &mut Value, existing: &Value) {
+    if let Some(fields) = patch.as_object_mut() {
+        for key in ["attachments", crate::material_refs::MATERIAL_REF_KEY] {
+            if let Some(kept) = existing.get(key) {
+                fields.entry(key).or_insert_with(|| kept.clone());
+            }
+        }
+    }
+}
+
 pub fn extract_message_attachments(body: &Value) -> Vec<Value> {
     body.get("input")
         .and_then(|v| v.get("attachments"))
@@ -2939,7 +2974,7 @@ pub fn reject_reserved_client_message_id(body: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
+pub(crate) fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     let Some(raw) = body
         .get("clientMessageId")
         .or_else(|| body.get("client_message_id"))
@@ -2970,15 +3005,15 @@ fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     }
 }
 
-struct ExistingClientMessageTurn {
-    item_id: String,
-    thread_id: String,
-    turn_id: String,
-    status: String,
-    data_raw: String,
+pub(crate) struct ExistingClientMessageTurn {
+    pub(crate) item_id: String,
+    pub(crate) thread_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) status: String,
+    pub(crate) data_raw: String,
 }
 
-fn find_turn_by_client_message_id_on_conn(
+pub(crate) fn find_turn_by_client_message_id_on_conn(
     tx: &Connection,
     session_id: &str,
     client_message_id: &str,
@@ -5760,7 +5795,7 @@ impl DeskDb {
                 }
 
                 if let Some(initial) = &initial_conflict {
-                    conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
+                    initial.check(tx, &sid)?;
                 } else if session.status == "idle" {
                     let has_prior_turn: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1)",
@@ -6192,16 +6227,7 @@ impl DeskDb {
                     &json!({ "session": updated_val }),
                 )?;
                 if let Some(initial) = &initial_conflict {
-                    if let Some(force) = initial.force {
-                        seq = conflicts::finish_force(tx, force, &sid)?.unwrap_or(seq);
-                    } else {
-                        conflicts::dismiss_replaced(
-                            tx,
-                            updated.project_id.as_deref(),
-                            initial.owner,
-                            &payload,
-                        )?;
-                    }
+                    seq = initial.finish(tx, &updated, &payload, seq)?;
                 }
                 let mut response = json!({
                     "ok": true,
@@ -8845,17 +8871,8 @@ impl DeskDb {
                     });
                 };
                 let mut merged = patch_input.clone();
-                if let (Ok(existing_val), Some(merged_obj)) = (
-                    serde_json::from_str::<Value>(&existing_raw),
-                    merged.as_object_mut(),
-                ) {
-                    for key in ["attachments", crate::material_refs::MATERIAL_REF_KEY] {
-                        if let Some(kept) = existing_val.get(key) {
-                            merged_obj
-                                .entry(key)
-                                .or_insert_with(|| kept.clone());
-                        }
-                    }
+                if let Ok(existing) = serde_json::from_str::<Value>(&existing_raw) {
+                    retain_queued_files(&mut merged, &existing);
                 }
                 let input_json = serde_json::to_string(&merged)?;
                 tx.execute(

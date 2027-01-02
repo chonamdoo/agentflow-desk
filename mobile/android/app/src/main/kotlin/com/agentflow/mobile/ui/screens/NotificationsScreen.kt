@@ -187,6 +187,12 @@ fun NotificationsScreen(
                 },
                 onClick = route?.let { { onOpenRoute(it) } },
             )
+            entry.securityWarning?.takeIf { it.isNotBlank() }?.let { warning ->
+                ToolApprovalSecurityWarningBanner(
+                    warning = warning,
+                    testTag = "inbox-security-warning-${entry.id}",
+                )
+            }
             if (canResolveInboxEntry(entry) && onResolve != null) {
                 val busy = entry.id in busyIds
                 Row(

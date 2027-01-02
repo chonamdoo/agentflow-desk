@@ -20,6 +20,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.data.repository.LoginCallbackRelayPolicy
 
 @Composable
 internal fun LoginCallbackRelayField(
@@ -28,7 +29,9 @@ internal fun LoginCallbackRelayField(
     notice: String?,
     error: String?,
     onRelay: (String) -> Unit,
+    disabled: Boolean = LoginCallbackRelayPolicy.isClassBDisabled,
 ) {
+    if (disabled) return
     val tokens = AgentFlowTokens.colors
     var pasted by remember(attemptId) { mutableStateOf("") }
     LaunchedEffect(notice) {

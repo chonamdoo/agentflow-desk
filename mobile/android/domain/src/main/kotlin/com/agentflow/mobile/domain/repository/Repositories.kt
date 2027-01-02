@@ -73,6 +73,7 @@ import com.agentflow.mobile.core.model.HillClimbRunsReport
 import com.agentflow.mobile.core.model.OncallReproPlan
 import com.agentflow.mobile.core.model.OncallReproRunsReport
 import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
+import com.agentflow.mobile.core.model.WorkflowRunStepsDetail
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.flow.Flow
@@ -482,6 +483,8 @@ interface BotOperationsRepository {
         approved: Boolean,
         reason: String? = null,
     ): Result<WorkflowRunSummary>
+    suspend fun loadWorkflowRunSteps(runId: String): Result<WorkflowRunStepsDetail> =
+        Result.failure(UnsupportedOperationException("loadWorkflowRunSteps not supported"))
     suspend fun loadTemplates(): Result<Pair<List<BotTemplateCategory>, List<BotTemplateSummary>>>
     suspend fun loadConnectors(): Result<List<ConnectorHealthSummary>>
     suspend fun loadBotIntegrations(botId: String): Result<List<BotIntegrationSummary>> =

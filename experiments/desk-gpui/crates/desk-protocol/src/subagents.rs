@@ -103,6 +103,7 @@ pub struct SubagentReturnBreadcrumb {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentChildProjection {
     pub item_id: String,
+    pub turn_id: String,
     pub session_id: String,
     pub parent_thread_id: String,
     pub child_thread_id: String,
@@ -176,6 +177,7 @@ pub struct SubagentParentProjection {
     pub parent_tool_calls: Vec<SubagentChildToolSummary>,
     pub parent_final_result: Option<String>,
     pub children: Vec<SubagentChildProjection>,
+    child_entries: Vec<SubagentChildProjection>,
 }
 
 fn clean_non_empty(raw: Option<&str>) -> Option<String> {
@@ -322,6 +324,7 @@ impl SubagentParentProjection {
         let parent_tool_calls = tools_by_thread.remove(&root_thread_id).unwrap_or_default();
 
         let mut children: Vec<SubagentChildProjection> = Vec::new();
+        let mut child_entries: Vec<SubagentChildProjection> = Vec::new();
         let mut seen_child_ids: HashMap<String, usize> = HashMap::new();
 
         for rec in &snapshot.items {
@@ -373,6 +376,7 @@ impl SubagentParentProjection {
 
             let projection = SubagentChildProjection {
                 item_id: sub.id,
+                turn_id: rec.turn_id.clone(),
                 session_id: session_id.clone(),
                 parent_thread_id: resolved_parent,
                 child_thread_id: sub.child_thread_id.clone(),
@@ -388,6 +392,7 @@ impl SubagentParentProjection {
                 autonomy: child_autonomy,
             };
 
+            child_entries.push(projection.clone());
             if let Some(&existing_ix) = seen_child_ids.get(&sub.child_thread_id) {
                 children[existing_ix] = projection;
             } else {
@@ -407,6 +412,7 @@ impl SubagentParentProjection {
             parent_tool_calls,
             parent_final_result,
             children,
+            child_entries,
         }
         .validated_controls()
     }
@@ -416,7 +422,11 @@ impl SubagentParentProjection {
         for target in self.children.iter().filter_map(|c| c.control.control_id()) {
             *targets.entry(target.trim().to_owned()).or_insert(0usize) += 1;
         }
-        for child in &mut self.children {
+        for child in self
+            .children
+            .iter_mut()
+            .chain(self.child_entries.iter_mut())
+        {
             if let Some(target) = child.control.control_id() {
                 let target = target.trim();
                 if target.is_empty()
@@ -436,6 +446,40 @@ impl SubagentParentProjection {
             .find(|c| c.child_thread_id == child_thread_id)
     }
 
+    pub fn child_by_item_id(&self, item_id: &str) -> Option<&SubagentChildProjection> {
+        let wanted = item_id.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        self.child_entries
+            .iter()
+            .rev()
+            .find(|c| c.item_id == wanted)
+    }
+
+    pub fn child_for_target(
+        &self,
+        item_id: Option<&str>,
+        turn_id: Option<&str>,
+        child_thread_id: &str,
+    ) -> Option<&SubagentChildProjection> {
+        if let Some(wanted_item) = item_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self.child_by_item_id(wanted_item)
+        {
+            return Some(found);
+        }
+        if let Some(wanted_turn) = turn_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self
+                .child_entries
+                .iter()
+                .rev()
+                .find(|c| c.child_thread_id == child_thread_id && c.turn_id == wanted_turn)
+        {
+            return Some(found);
+        }
+        self.child(child_thread_id)
+    }
+
     pub fn running_children_count(&self) -> usize {
         self.children
             .iter()
@@ -448,6 +492,7 @@ impl SubagentParentProjection {
 pub struct SubagentControlCoordinator {
     projection: SubagentParentProjection,
     active_child_thread_id: Option<String>,
+    active_child_item_id: Option<String>,
     pending_stop_children: HashMap<String, Arc<SubagentStopPlan>>,
     side_effect_count: usize,
     connected: bool,
@@ -467,6 +512,7 @@ impl SubagentControlCoordinator {
                 parent_autonomy,
             ),
             active_child_thread_id: None,
+            active_child_item_id: None,
             pending_stop_children: HashMap::new(),
             side_effect_count: 0,
             connected: true,
@@ -478,6 +524,7 @@ impl SubagentControlCoordinator {
         Self {
             projection: projection.validated_controls(),
             active_child_thread_id: None,
+            active_child_item_id: None,
             pending_stop_children: HashMap::new(),
             side_effect_count: 0,
             connected: true,
@@ -522,6 +569,7 @@ impl SubagentControlCoordinator {
     pub fn open_child(&mut self, child_thread_id: &str) -> Option<SubagentReturnBreadcrumb> {
         let child = self.projection.child(child_thread_id)?;
         self.active_child_thread_id = Some(child.child_thread_id.clone());
+        self.active_child_item_id = None;
         Some(SubagentReturnBreadcrumb {
             session_id: child.session_id.clone(),
             parent_thread_id: child.parent_thread_id.clone(),
@@ -531,9 +579,40 @@ impl SubagentControlCoordinator {
         })
     }
 
-    pub fn active_return_breadcrumb(&self) -> Option<SubagentReturnBreadcrumb> {
+    pub fn open_child_target(
+        &mut self,
+        item_id: Option<&str>,
+        turn_id: Option<&str>,
+        child_thread_id: &str,
+    ) -> Option<SubagentReturnBreadcrumb> {
+        let child = self
+            .projection
+            .child_for_target(item_id, turn_id, child_thread_id)?;
+        self.active_child_thread_id = Some(child.child_thread_id.clone());
+        let pinned_specific = item_id.is_some_and(|s| !s.trim().is_empty())
+            || turn_id.is_some_and(|s| !s.trim().is_empty());
+        self.active_child_item_id = pinned_specific.then(|| child.item_id.clone());
+        Some(SubagentReturnBreadcrumb {
+            session_id: child.session_id.clone(),
+            parent_thread_id: child.parent_thread_id.clone(),
+            parent_title: self.projection.parent_title.clone(),
+            child_thread_id: child.child_thread_id.clone(),
+            child_title: child.title.clone(),
+        })
+    }
+
+    pub fn active_child(&self) -> Option<&SubagentChildProjection> {
+        if let Some(active_item) = self.active_child_item_id.as_deref()
+            && let Some(found) = self.projection.child_by_item_id(active_item)
+        {
+            return Some(found);
+        }
         let active_id = self.active_child_thread_id.as_deref()?;
-        let child = self.projection.child(active_id)?;
+        self.projection.child(active_id)
+    }
+
+    pub fn active_return_breadcrumb(&self) -> Option<SubagentReturnBreadcrumb> {
+        let child = self.active_child()?;
         Some(SubagentReturnBreadcrumb {
             session_id: child.session_id.clone(),
             parent_thread_id: child.parent_thread_id.clone(),
@@ -545,6 +624,7 @@ impl SubagentControlCoordinator {
 
     pub fn return_to_parent(&mut self) {
         self.active_child_thread_id = None;
+        self.active_child_item_id = None;
     }
 
     pub fn request_stop_child(
@@ -621,10 +701,17 @@ impl SubagentControlCoordinator {
         if next.session_id != prev_session {
             self.expired_controls.clear();
             self.active_child_thread_id = None;
+            self.active_child_item_id = None;
             self.pending_stop_children.clear();
         } else {
             if next.snapshot_seq < self.projection.snapshot_seq {
                 return;
+            }
+            if let Some(active_item) = self.active_child_item_id.as_deref()
+                && next.child_by_item_id(active_item).is_none()
+            {
+                self.active_child_item_id = None;
+                self.active_child_thread_id = None;
             }
             let by_id: HashMap<_, _> = next
                 .children
@@ -637,7 +724,10 @@ impl SubagentControlCoordinator {
                     child.parent_thread_id == previous.parent_thread_id
                         && child.item_id == previous.item_id
                 });
-                if same_item.is_none() && self.active_child_thread_id.as_deref() == Some(id) {
+                if same_item.is_none()
+                    && self.active_child_item_id.is_none()
+                    && self.active_child_thread_id.as_deref() == Some(id)
+                {
                     self.active_child_thread_id = None;
                 }
                 let Some(control) = previous.control.control_id().map(str::trim) else {

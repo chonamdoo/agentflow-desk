@@ -735,6 +735,7 @@ public protocol RoomRealtimeClient: Sendable {
     func streamWorkspaceEvents() -> AsyncStream<DeskWorkspaceRealtimeEvent>
     func streamHostResourcesEvents() -> AsyncStream<HostResourcesRealtimeEvent>
     func streamWorkTasksEvents(sessionId: String?) -> AsyncStream<PmWorkTasksStreamEvent>
+    func streamSessionAgentsEvents(sessionId: String?) -> AsyncStream<SessionAgentsStreamEvent>
 }
 
 public extension RoomRealtimeClient {
@@ -773,6 +774,28 @@ public extension RoomRealtimeClient {
             continuation.finish()
         }
     }
+
+    func streamSessionAgentsEvents(sessionId: String? = nil) -> AsyncStream<SessionAgentsStreamEvent> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+}
+
+public protocol SessionAgentsRepository: Sendable {
+    func fetchSessionAgents(
+        sessionId: String,
+        scope: SessionAgentsScope,
+        limit: Int,
+        cursor: String?
+    ) async throws -> SessionAgentsPage
+}
+
+public protocol SessionContextHandoffRepository: Sendable {
+    func performSessionContextHandoff(
+        sessionId: String,
+        request: ContextHandoffRequest
+    ) async throws -> SessionContextHandoffResult
 }
 
 public protocol AccountFailoverRepository: Sendable {

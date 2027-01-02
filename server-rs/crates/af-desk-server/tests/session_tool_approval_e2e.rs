@@ -493,6 +493,15 @@ impl ApprovalFixture {
     }
 
     async fn wait_pending_approval(&self, session_id: &str, expected_tool: &str) -> Value {
+        self.wait_matching_approval(session_id, |name| name == expected_tool)
+            .await
+    }
+
+    async fn wait_matching_approval(
+        &self,
+        session_id: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         loop {
             let (st, body) = send_json(
@@ -509,7 +518,7 @@ impl ApprovalFixture {
                 .as_array()
                 .and_then(|arr| {
                     arr.iter()
-                        .find(|a| a["toolName"].as_str() == Some(expected_tool))
+                        .find(|a| a["toolName"].as_str().is_some_and(&matches))
                 })
                 .cloned()
             {
@@ -517,17 +526,21 @@ impl ApprovalFixture {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for pending tool approval '{expected_tool}', last={body}"
+                "timed out waiting for matching tool approval, last={body}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
     async fn wait_turn_done(&self, session_id: &str) -> Value {
+        Self::wait_turn_done_at(self.port, session_id).await
+    }
+
+    async fn wait_turn_done_at(port: u16, session_id: &str) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (st, snap) = send_json(
-                self.port,
+                port,
                 "GET",
                 &format!("/api/sessions/{session_id}"),
                 None,
@@ -2984,6 +2997,365 @@ async fn codex_supervised_turn_skips_locked_projection_registry_lookup() {
     let _ = fs::remove_dir_all(&stage);
 }
 
+fn write_question_cli(path: &Path) {
+    write_executable(
+        path,
+        r#"#!/usr/bin/env python3
+import json, sys, urllib.request, urllib.error
+
+def emit(msg):
+    print(json.dumps(msg), flush=True)
+
+def ask(url, auth):
+    def call(method, params, token=auth):
+        body = json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}).encode()
+        req = urllib.request.Request(url, body, {"Content-Type":"application/json","Authorization":token})
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return json.load(response)["result"]
+    tools = call("tools/list", {})["tools"]
+    assert [tool["name"] for tool in tools] == ["request_user_question"]
+    params = {"name":tools[0]["name"],"arguments":{"question":"Choose a color", "options":["Amber","Violet"]}}
+    if "stop" in json.dumps(current_prompt):
+        params["arguments"]["question"] += " Bearer ghp_fixture4951fixture4951fixture4951fix"
+    try:
+        call("tools/call", params, "Bearer wrong")
+        raise AssertionError("accepted wrong token")
+    except urllib.error.HTTPError as error:
+        assert error.code in (401,403)
+    forged = dict(params, arguments=dict(params["arguments"],sessionId="another"))
+    assert call("tools/call", forged)["isError"] is True
+    def permit(rid, tool, meta):
+        emit({"jsonrpc":"2.0","id":rid,"method":"session/request_permission","params":{
+            "sessionId":"lead","toolCall":dict(tool,toolCallId=f"question-{rid}"),"_meta":meta,
+            "options":[{"optionId":"once","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}})
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == rid
+        return reply["result"]["outcome"]["optionId"]
+    args = params["arguments"]
+    tool = {"kind":"other","rawInput":args}
+    if "--no-memory" in sys.argv:
+        tool.update(title=server["name"]+"__request_user_question", _meta={"x.ai/requestingSessionId":"lead"})
+        if "check-boundaries" in json.dumps(current_prompt):
+            task = {"subagentInput":{"description":tool["title"],"prompt":"Review the file"}}
+            old = "afdesk_question__request_user_question"
+            cases = [
+                (tool, task),
+                (dict(tool,rawInput={"prompt":"Review the file"}), {}),
+                (dict(tool,rawInput=dict(args,command="pwd")), {}),
+                (dict(tool,locations=[{"path":"notes.txt"}]), {}),
+                (dict(tool,rawInput=dict(args,options=["Amber"])), {}),
+                (dict(tool,rawInput=dict(args,options=list(map(str,range(25))))), {}),
+                ({"kind":"other","title":tool["title"]}, {}),
+                (dict(tool,title=old), {}),
+                ({"kind":"other","title":old}, {"subagentInput":{"description":old,"prompt":"Review"}})
+            ]
+            for rid, (candidate, meta) in enumerate(cases, 501):
+                assert permit(rid, candidate, meta) == "deny", rid
+            return "boundaries-checked"
+    else:
+        tool.update(name="mcp_"+server["name"]+"_request_user_question")
+    assert permit(401, tool, {}) == "once"
+    result = call("tools/call", params)
+    if "expire-question" in json.dumps(current_prompt):
+        assert result["isError"] is True
+        return "question-expired"
+    assert result["isError"] is False
+    return "chosen-" + result["content"][0]["text"]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    result = {}
+    if method == "initialize":
+        result = {"protocolVersion":1, "agentCapabilities":{"mcpCapabilities":{"http":True}}}
+    elif method == "session/new":
+        server = next((s for s in msg["params"]["mcpServers"] if s["name"].startswith("afdesk_question_")), None)
+        result = {"sessionId":"lead","modes":{"availableModes":[{"id":"default"},{"id":"plan"}]}}
+    elif method == "session/set_mode":
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
+            "update":{"sessionUpdate":"current_mode_update","currentModeId":msg["params"]["modeId"]}}})
+    elif method == "_x.ai/hooks/list":
+        result = {"result":{"hooks":[{"name":"plugin/desk-ask-first/", "matcher":m, "disabled":False}
+            for m in ("^Bash$", "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$")]}}
+    elif method == "session/prompt":
+        current_prompt = msg["params"]
+        answer = "no-question-tool"
+        if server:
+            auth = next(h["value"] for h in server["headers"] if h["name"].lower()=="authorization")
+            answer = ask(server["url"],auth)
+        emit({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lead",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}}})
+        result = {"stopReason":"end_turn"}
+    if "id" in msg:
+        emit({"jsonrpc":"2.0","id":msg["id"],"result":result})
+"#,
+    );
+}
+
+#[tokio::test]
+async fn question_mcp_spoofed_titles_require_user_approval() {
+    let stage = temp_dir("question-boundary");
+    let bin = stage.join("grok");
+    write_question_cli(&bin);
+    let fx = ApprovalFixture::start("question-boundary", bin, None).await;
+    let sid = fx.create_supervised_session("grok").await;
+    fx.send_message(&sid, "check-boundaries").await;
+    for _ in 0..9 {
+        let card = fx
+            .wait_matching_approval(&sid, |name| name.ends_with("__request_user_question"))
+            .await;
+        let (status, body) = decide_card(&fx, &sid, &card, "deny").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let snapshot = fx.wait_turn_done(&sid).await;
+    assert!(
+        snapshot["items"].to_string().contains("boundaries-checked"),
+        "{snapshot}"
+    );
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
+}
+
+#[tokio::test]
+async fn question_mcp_returns_the_choice_and_interrupt_closes_the_card() {
+    use af_desk_server::providers::SupportedProvider;
+    let stage = temp_dir("question-mcp");
+    let providers: Vec<_> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| {
+            provider.question_mcp().is_some()
+                && provider.descriptor().capabilities.interactive_question
+        })
+        .collect();
+    assert!(!providers.is_empty());
+    for provider in providers {
+        let bin = stage.join(provider.id());
+        write_question_cli(&bin);
+        let fx = ApprovalFixture::start(provider.id(), bin, None).await;
+        for stop in [false, true] {
+            let sid = fx.create_supervised_session(provider.id()).await;
+            fx.send_message(
+                &sid,
+                if stop {
+                    "Ask before stop"
+                } else {
+                    "Ask me to choose a color"
+                },
+            )
+            .await;
+            let path = format!("/api/inbox?status=open&sessionId={sid}");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let card = loop {
+                let (status, inbox) =
+                    send_json(fx.port, "GET", &path, None, Some(TEST_TOKEN), None).await;
+                assert_eq!(status, StatusCode::OK);
+                if let Some(card) = inbox
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["kind"] == "question")
+                {
+                    break card.clone();
+                }
+                let db = fx.server.state().db.clone().unwrap();
+                assert!(
+                    tokio::time::Instant::now() < deadline
+                        && db.get_session(&sid).unwrap().status == "running",
+                    "{provider:?} missing question: {:?}",
+                    db.list_turns(&sid).unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            };
+            let approvals = fx
+                .server
+                .state()
+                .db
+                .as_ref()
+                .unwrap()
+                .list_session_tool_approvals(
+                    Some(&sid),
+                    Some("all"),
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .unwrap();
+            assert!(approvals.is_empty(), "{approvals:?}");
+            assert!(!card.to_string().contains("ghp_fixture4951"));
+            let options = &card["questions"][0]["options"];
+            assert_eq!(options[1]["label"], "Violet");
+            let answer = json!({"requestId":card["requestId"],"response":{"kind":"answer","answers":{"q0":[options[1]["id"]]}}});
+            let respond = format!("/api/sessions/{sid}/respond");
+            if stop {
+                let (status, body) = send_json(
+                    fx.port,
+                    "POST",
+                    &format!("/api/sessions/{sid}/interrupt"),
+                    None,
+                    Some(TEST_TOKEN),
+                    Some(&json!({})),
+                )
+                .await;
+                assert!(status.is_success(), "{body}");
+                let snapshot = wait_turns_terminal(&fx, &sid, 1).await;
+                assert_eq!(snapshot["turns"][0]["status"], "interrupted");
+            }
+            let (status, inbox) =
+                send_json(fx.port, "GET", &path, None, Some(TEST_TOKEN), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                inbox.as_array().unwrap().len(),
+                usize::from(!stop),
+                "{provider:?} {inbox}"
+            );
+            let (status, result) = send_json(
+                fx.port,
+                "POST",
+                &respond,
+                None,
+                Some(TEST_TOKEN),
+                Some(&answer),
+            )
+            .await;
+            if stop {
+                assert_eq!(status, StatusCode::CONFLICT, "{result}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{result}");
+                let snapshot = fx.wait_turn_done(&sid).await;
+                assert_eq!(snapshot["turns"].as_array().unwrap().len(), 1);
+                assert_eq!(snapshot["turns"][0]["status"], "completed", "{snapshot}");
+                assert!(
+                    snapshot["items"].to_string().contains("chosen-Violet"),
+                    "{snapshot}"
+                );
+            }
+        }
+        fx.server
+            .set_test_tool_approval_ttl(Some(Duration::from_millis(250)));
+        let sid = fx.create_supervised_session(provider.id()).await;
+        fx.send_message(&sid, "expire-question").await;
+        let snap = fx.wait_turn_done(&sid).await;
+        assert!(
+            snap["items"].to_string().contains("question-expired"),
+            "{snap}"
+        );
+        let (status, inbox) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/inbox?sessionId={sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inbox[0]["status"], "dismissed", "{inbox}");
+        assert_eq!(inbox[0]["resolution"]["reason"], "expired", "{inbox}");
+        fx.finish().await;
+    }
+    fs::remove_dir_all(stage).unwrap();
+}
+
+async fn enable_read_only_sandbox(fx: &ApprovalFixture) {
+    let (st_opt_in, opt_in_resp) = send_json(
+        fx.port,
+        "PATCH",
+        "/api/settings",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "providers": { "agyReadOnlySandbox": true } })),
+    )
+    .await;
+    assert_eq!(st_opt_in, StatusCode::OK, "{opt_in_resp}");
+}
+
+async fn question_post(port: u16, path: &str, body: Value) -> Value {
+    let (status, result) = send_json(port, "POST", path, None, Some(TEST_TOKEN), Some(&body)).await;
+    assert!(status.is_success(), "{path} {result}");
+    result
+}
+
+async fn assert_no_question_tool(port: u16, session: &Value) {
+    let sid = session["sessionId"].as_str().expect("sessionId");
+    let snap = ApprovalFixture::wait_turn_done_at(port, sid).await;
+    assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        snap["items"].to_string().contains("no-question-tool"),
+        "{snap}"
+    );
+}
+
+#[tokio::test]
+async fn question_mcp_stays_closed_for_read_only_automation_and_class_b_off() {
+    use af_desk_server::providers::SupportedProvider;
+    let stage = temp_dir("question-policy");
+    let bin = stage.join("provider");
+    write_question_cli(&bin);
+    let off = IsolatedServerProcess::start("question-off", bin.clone(), true).await;
+    let (status, snapshot) = send_json(
+        off.port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let providers = snapshot["providers"].as_array().expect("providers");
+    for provider in SupportedProvider::ALL {
+        let row = providers.iter().find(|p| p["id"] == provider.id()).unwrap();
+        let native = provider.descriptor().capabilities.interactive_question
+            && provider.question_mcp().is_none();
+        assert_eq!(row["capabilities"]["interactiveQuestion"], native, "{row}");
+        if provider.question_mcp().is_none() {
+            continue;
+        }
+        let fx = ApprovalFixture::start("question-policy", bin.clone(), None).await;
+        enable_read_only_sandbox(&fx).await;
+        for (port, cwd, autonomy) in [
+            (off.port, &off.workspace, "supervised"),
+            (fx.port, &fx.workspace, "read_only"),
+        ] {
+            let session = question_post(
+                port,
+                "/api/sessions",
+                json!({"provider":provider.id(),"role":"worker","autonomy":autonomy,"cwd":cwd}),
+            )
+            .await;
+            let sid = session["sessionId"].as_str().unwrap();
+            question_post(
+                port,
+                &format!("/api/sessions/{sid}/messages"),
+                json!({"text":"inspect available tools"}),
+            )
+            .await;
+            assert_no_question_tool(port, &session).await;
+        }
+        let project = question_post(
+            fx.port,
+            "/api/projects",
+            json!({"name":"Question policy","path":fx.workspace}),
+        )
+        .await;
+        let project_id = &project["project"]["id"];
+        let automation = question_post(fx.port, "/api/automations", json!({
+            "name":"Question policy","enabled":true,"trigger":{"type":"manual"},
+            "action":{"type":"start_session","provider":provider.id(),"prompt":"inspect available tools"},
+            "target":{"projectId":project_id}
+        })).await;
+        let id = automation["id"].as_str().unwrap();
+        let run = question_post(
+            fx.port,
+            &format!("/api/automations/{id}/run"),
+            json!({"projectId":project_id}),
+        )
+        .await;
+        assert_no_question_tool(fx.port, &run).await;
+        fx.finish().await;
+    }
+    drop(off);
+    fs::remove_dir_all(stage).unwrap();
+}
+
 fn write_fake_claude_ask_user_question_script(path: &Path, reply_log: &Path, steps: &Value) {
     let steps_json = serde_json::to_string(steps).expect("steps json");
     let script = r#"#!/usr/bin/env python3
@@ -3413,7 +3785,7 @@ impl Drop for IsolatedServerProcess {
 }
 
 impl IsolatedServerProcess {
-    async fn start(label: &str, provider_bin: PathBuf) -> Self {
+    async fn start(label: &str, provider_bin: PathBuf, class_b_off: bool) -> Self {
         let root = temp_dir(label);
         let home_dir = root.join("home");
         let lock_dir = root.join("lock");
@@ -3439,12 +3811,12 @@ impl IsolatedServerProcess {
             provider_bin,
             port: 0,
         };
-        fx.spawn_child();
+        fx.spawn_child(class_b_off);
         fx.wait_healthy().await;
         fx
     }
 
-    fn spawn_child(&mut self) {
+    fn spawn_child(&mut self, class_b_off: bool) {
         let stderr_file = fs::File::create(self.root.join("server.stderr")).expect("stderr log");
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
@@ -3459,7 +3831,7 @@ impl IsolatedServerProcess {
         .env_remove("AF_BIN")
         .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AGY_HOME")
-        .env_remove("AFDESK_B_OFF")
+        .env("AFDESK_B_OFF", if class_b_off { "1" } else { "0" })
         .args([
             "--host",
             "127.0.0.1",
@@ -3524,7 +3896,7 @@ impl IsolatedServerProcess {
 
     async fn restart(&mut self) {
         self.terminate_server();
-        self.spawn_child();
+        self.spawn_child(false);
         self.wait_healthy().await;
     }
 }
@@ -3653,7 +4025,7 @@ async fn claude_supervised_ask_user_question_restart_expires_orphaned_once_and_p
     ]);
     write_fake_claude_ask_user_question_script(&fake_claude, &reply_log, &steps);
 
-    let mut fx = IsolatedServerProcess::start("claude-uq-restart", fake_claude).await;
+    let mut fx = IsolatedServerProcess::start("claude-uq-restart", fake_claude, false).await;
 
     let (st_bot, bot_resp) = send_json(
         fx.port,
@@ -4171,7 +4543,13 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     let long_secret_marker = stage.join("long_secret.marker");
     let split_secret_marker = stage.join("split_secret.marker");
     let osc_flood_marker = stage.join("osc_flood.marker");
+    let empty_str_warn_marker = stage.join("empty_str_warn.marker");
     let blank_warn_marker = stage.join("blank_warn.marker");
+    let empty_obj_warn_marker = stage.join("empty_obj_warn.marker");
+    let empty_arr_warn_marker = stage.join("empty_arr_warn.marker");
+    let number_warn_marker = stage.join("number_warn.marker");
+    let null_warn_marker = stage.join("null_warn.marker");
+    let false_warn_marker = stage.join("false_warn.marker");
     let fake_agy = stage.join("bin/agy");
     let secret_token = "sk-ant-api03-SecretValue1234567890abcdefghijklmnop";
     let far_secret = "ghp_1234567890abcdef1234567890abcdef1234";
@@ -4311,6 +4689,16 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 },
             },
             {
+                "tool_call_id": "tc-empty-str-warn-5a",
+                "title": "EmptyStrWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_str_warn_marker.to_str().unwrap() },
+                "marker_file": empty_str_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": ""
+                },
+            },
+            {
                 "tool_call_id": "tc-blank-warn-5",
                 "title": "BlankWarnEdit",
                 "kind": "edit",
@@ -4318,6 +4706,56 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
                 "marker_file": blank_warn_marker.to_str().unwrap(),
                 "params_meta": {
                     "agy.security.warning": "   "
+                },
+            },
+            {
+                "tool_call_id": "tc-empty-obj-warn-5b",
+                "title": "EmptyObjWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_obj_warn_marker.to_str().unwrap() },
+                "marker_file": empty_obj_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": {}
+                },
+            },
+            {
+                "tool_call_id": "tc-empty-arr-warn-5c",
+                "title": "EmptyArrWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": empty_arr_warn_marker.to_str().unwrap() },
+                "marker_file": empty_arr_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": []
+                },
+            },
+            {
+                "tool_call_id": "tc-number-warn-5d",
+                "title": "NumberWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": number_warn_marker.to_str().unwrap() },
+                "marker_file": number_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": 0
+                },
+            },
+            {
+                "tool_call_id": "tc-null-warn-5e",
+                "title": "NullWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": null_warn_marker.to_str().unwrap() },
+                "marker_file": null_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": null
+                },
+            },
+            {
+                "tool_call_id": "tc-false-warn-5f",
+                "title": "FalseWarnEdit",
+                "kind": "edit",
+                "input": { "file_path": false_warn_marker.to_str().unwrap() },
+                "marker_file": false_warn_marker.to_str().unwrap(),
+                "params_meta": {
+                    "agy.security.warning": false
                 },
             },
         ]),
@@ -4540,6 +4978,26 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
     .await;
     assert_eq!(st_flood_deny, StatusCode::OK);
 
+    for (title, decision) in [
+        ("EmptyStrWarnEdit", "approve"),
+        ("BlankWarnEdit", "deny"),
+        ("EmptyObjWarnEdit", "deny"),
+        ("EmptyArrWarnEdit", "deny"),
+        ("NumberWarnEdit", "deny"),
+    ] {
+        let card = fx.wait_pending_approval(&sid_full, title).await;
+        assert_eq!(
+            card["securityWarning"],
+            af_desk_server::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK,
+            "empty/non-false warning key must expose default fallback for {title}"
+        );
+        assert_eq!(
+            decide_card(&fx, &sid_full, &card, decision).await.0,
+            StatusCode::OK,
+            "{title}"
+        );
+    }
+
     let snap_full = fx.wait_turn_done(&sid_full).await;
     assert_eq!(snap_full["turns"][0]["status"], "completed", "{snap_full}");
     assert!(!blank_msg_marker.exists());
@@ -4566,8 +5024,46 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
         "approved option warning must execute"
     );
     assert!(
-        blank_warn_marker.exists(),
-        "whitespace-only warning must auto-allow"
+        empty_str_warn_marker.exists(),
+        "approved empty-string warning must execute via allow_once"
+    );
+    assert!(
+        !blank_warn_marker.exists(),
+        "denied whitespace-only warning must block"
+    );
+    assert!(
+        !empty_obj_warn_marker.exists(),
+        "denied empty-object warning must block"
+    );
+    assert!(
+        !empty_arr_warn_marker.exists(),
+        "denied empty-array warning must block"
+    );
+    assert!(
+        !number_warn_marker.exists(),
+        "denied numeric warning must block"
+    );
+    assert!(
+        null_warn_marker.exists(),
+        "null warning must still auto-allow"
+    );
+    assert!(
+        false_warn_marker.exists(),
+        "false warning must still auto-allow"
+    );
+    assert!(
+        snap_full["items"].as_array().unwrap().iter().any(|row| {
+            row["item"]["text"].as_str().is_some_and(|text| {
+                text.contains("tc-empty-str-warn-5a:allow_once")
+                    && text.contains("tc-blank-warn-5:opt-reject-once")
+                    && text.contains("tc-empty-obj-warn-5b:opt-reject-once")
+                    && text.contains("tc-empty-arr-warn-5c:opt-reject-once")
+                    && text.contains("tc-number-warn-5d:opt-reject-once")
+                    && text.contains("tc-null-warn-5e:allow_once")
+                    && text.contains("tc-false-warn-5f:allow_once")
+            })
+        }),
+        "{snap_full}"
     );
 
     let (st_all, all_approvals) = send_json(
@@ -4587,7 +5083,17 @@ async fn agy_security_warning_bypasses_auto_allow_sanitizes_and_persists_across_
         .filter_map(|a| a["toolName"].as_str())
         .collect();
     assert!(!tool_names.contains(&"NormalEdit"), "{tool_names:?}");
-    assert!(!tool_names.contains(&"BlankWarnEdit"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"NullWarnEdit"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"FalseWarnEdit"), "{tool_names:?}");
+    for expected_card in [
+        "EmptyStrWarnEdit",
+        "BlankWarnEdit",
+        "EmptyObjWarnEdit",
+        "EmptyArrWarnEdit",
+        "NumberWarnEdit",
+    ] {
+        assert!(tool_names.contains(&expected_card), "{tool_names:?}");
+    }
 
     let events = fetch_ws_events(fx.port, 0).await;
     assert!(
@@ -4911,6 +5417,54 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
             "{profile:?}/{policy:?}/{kind} must reject security_warning"
         );
     }
+    for empty_warning in [
+        json!(""),
+        json!("   "),
+        json!({}),
+        json!([]),
+        json!(0),
+        json!(true),
+        json!([null, false]),
+        json!({ "reason": "" }),
+    ] {
+        let mut p = warned_params.clone();
+        p["_meta"] = json!({ "agy.security.warning": empty_warning });
+        for policy in [
+            TurnPermissionPolicy::FullBypass,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+        ] {
+            assert_eq!(
+                permission_outcome_for_policy(ToolProfile::WriteWorker, policy, &p)["optionId"],
+                "reject-once",
+                "{policy:?} must reject empty/non-false warning {empty_warning}"
+            );
+        }
+        let mut opt_p = normal_params.clone();
+        opt_p["options"][1]["_meta"] = json!({ "agy.security.warning": empty_warning });
+        assert_eq!(
+            permission_outcome_for_policy(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::FullBypass,
+                &opt_p
+            )["optionId"],
+            "reject-once",
+            "allow_always option with empty/non-false warning {empty_warning} must reject"
+        );
+    }
+    for ignored_warning in [Value::Null, json!(false)] {
+        let mut p = warned_params.clone();
+        p["_meta"] = json!({ "agy.security.warning": ignored_warning });
+        for policy in [
+            TurnPermissionPolicy::FullBypass,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+        ] {
+            assert_eq!(
+                permission_outcome_for_policy(ToolProfile::WriteWorker, policy, &p)["optionId"],
+                "allow-once",
+                "{policy:?} must ignore {ignored_warning}"
+            );
+        }
+    }
     assert_eq!(
         permission_outcome_for_policy(
             ToolProfile::WriteWorker,
@@ -4971,16 +5525,7 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
             },
         ]),
     );
-    let (st_opt_in, opt_in_resp) = send_json(
-        fx.port,
-        "PATCH",
-        "/api/settings",
-        None,
-        Some(TEST_TOKEN),
-        Some(&json!({ "providers": { "agyReadOnlySandbox": true } })),
-    )
-    .await;
-    assert_eq!(st_opt_in, StatusCode::OK, "{opt_in_resp}");
+    enable_read_only_sandbox(&fx).await;
     let sid_ro = fx.create_session("agy", "read_only", None).await;
     fx.send_message(&sid_ro, "run readonly warning check").await;
     let ro_read_card = fx.wait_pending_approval(&sid_ro, "ReadOnlyWarnRead").await;

@@ -3,6 +3,8 @@ package com.agentflow.mobile.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderDiscoveryFormatter
+import com.agentflow.mobile.core.model.ProviderDiscoveryInfo
 import com.agentflow.mobile.core.model.SessionCheckpoint
 import com.agentflow.mobile.core.model.SessionDerivedContext
 import com.agentflow.mobile.core.model.SessionPromoteOutcome
@@ -29,7 +31,11 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 
 private object UnavailableStarterIssuesRepository : StarterIssuesRepository {
@@ -69,6 +75,8 @@ class WorkspaceViewModel @Inject constructor(
     internal val pinCoordinator = SessionPinCoordinator()
     private val messageChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
+    private val mutableProviderDiscovery = MutableStateFlow<Map<String, ProviderDiscoveryInfo>>(emptyMap())
+    val providerDiscovery: StateFlow<Map<String, ProviderDiscoveryInfo>> = mutableProviderDiscovery.asStateFlow()
 
     internal val mutationScope: CoroutineScope
         get() = viewModelScope
@@ -85,6 +93,10 @@ class WorkspaceViewModel @Inject constructor(
 
     internal fun forgetNotesOutside(host: HostProfile?) {
         editors.keys.filter { it.first != host }.forEach { editors.remove(it)?.clear() }
+    }
+
+    internal fun clearProviderDiscovery() {
+        mutableProviderDiscovery.value = emptyMap()
     }
 
     fun pins(host: HostProfile) = prefs.pinnedSessions(host.id)
@@ -133,6 +145,11 @@ class WorkspaceViewModel @Inject constructor(
     suspend fun channelPairings(host: HostProfile) = repository.channelPairings(host)
 
     suspend fun flowRuns(host: HostProfile) = repository.flowRuns(host)
+    suspend fun flowRunSteps(host: HostProfile, runId: String) = repository.flowRunSteps(host, runId)
+    suspend fun providerModelsDiscovery(host: HostProfile): Result<Map<String, ProviderDiscoveryInfo>> =
+        repository.providerModelsDiscovery(host).onSuccess { map ->
+            mutableProviderDiscovery.value = map
+        }
     suspend fun codingFlows(host: HostProfile, project: String) = repository.codingFlows(host, project)
     suspend fun saveCodingFlow(host: HostProfile, project: String, id: String, yaml: String, expectedSha256: String?) =
         repository.saveCodingFlow(host, project, id, yaml, expectedSha256)
@@ -168,8 +185,19 @@ class WorkspaceViewModel @Inject constructor(
     ): List<Pair<String, String?>> = coroutineScope {
         providerIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().map { id ->
             async {
-                val result = repository.refreshProviderModels(host, id)
-                result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
+                val result = repository.refreshProviderModelsDetail(host, id)
+                val info = result.getOrNull()
+                if (info != null) {
+                    mutableProviderDiscovery.update { it + (id to info) }
+                    if (info.status == "failed") {
+                        val notice = ProviderDiscoveryFormatter.resolveNotice(info)
+                        (providerNames[id] ?: id) to (notice.lineKo.takeIf { it.isNotBlank() } ?: info.error)
+                    } else {
+                        null
+                    }
+                } else {
+                    result.exceptionOrNull()?.let { (providerNames[id] ?: id) to it.message?.trim()?.ifEmpty { null } }
+                }
             }
         }.awaitAll().filterNotNull()
     }

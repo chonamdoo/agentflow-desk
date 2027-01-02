@@ -1666,6 +1666,12 @@ async fn run_codex_app_server_probe(
         cmd.env_remove(key);
     }
     cmd.arg("app-server")
+        .args([
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "check_for_update_on_startup=false",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1833,6 +1839,12 @@ async fn run_codex_app_server_logout(
         cmd.env_remove(key);
     }
     cmd.arg("app-server")
+        .args([
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "check_for_update_on_startup=false",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

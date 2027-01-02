@@ -15,6 +15,7 @@ public struct ProjectSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.composerUsageSource) private var usageSource
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.composerAccountDirectory) private var accountDirectory
     @State private var conflictSnapshot: WorktreeConflictSnapshot?
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
@@ -59,6 +60,9 @@ public struct ProjectSessionView: View {
     private let hasPendingApproval: Bool
     private let liveSurfaceClient: (any LiveSurfaceClientProtocol)?
     private let secretRequestRepository: (any SecretRequestRepository)?
+    private let pendingAgentTarget: (target: SessionAgentTarget, nonce: Int)?
+    private let onConsumePendingAgentTarget: (() -> Void)?
+    private let onOpenAgentSession: ((String) -> Void)?
     @FocusState private var composerFocused: Bool
     @State private var scrollToEnd = ScrollToEndTracker()
     @State private var lastSeenMessageScope: String = ""
@@ -101,7 +105,10 @@ public struct ProjectSessionView: View {
         followupsSettings: FollowupsSettings? = nil,
         hasPendingApproval: Bool = false,
         liveSurfaceClient: (any LiveSurfaceClientProtocol)? = nil,
-        secretRequestRepository: (any SecretRequestRepository)? = nil
+        secretRequestRepository: (any SecretRequestRepository)? = nil,
+        pendingAgentTarget: (target: SessionAgentTarget, nonce: Int)? = nil,
+        onConsumePendingAgentTarget: (() -> Void)? = nil,
+        onOpenAgentSession: ((String) -> Void)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -138,6 +145,9 @@ public struct ProjectSessionView: View {
         self.hasPendingApproval = hasPendingApproval
         self.liveSurfaceClient = liveSurfaceClient
         self.secretRequestRepository = secretRequestRepository
+        self.pendingAgentTarget = pendingAgentTarget
+        self.onConsumePendingAgentTarget = onConsumePendingAgentTarget
+        self.onOpenAgentSession = onOpenAgentSession
     }
 
     public struct SideActionRequestContext: Equatable, Sendable {
@@ -347,8 +357,15 @@ public struct ProjectSessionView: View {
     @State private var showWorkTasksSheet = false
     @State private var activeWorkTasksSheetId: String?
     @State private var inspectingWorkTaskId: String?
+    @State private var inspectingWorkTaskPmSessionId: String?
     @State private var activeWorkTaskDetailSheetId: String?
     @State private var showStopConfirm = false
+    @State private var contextHandoffGeneration: UInt64 = 0
+    @State private var latestContextHandoff: SessionContextHandoff?
+    @State private var contextHandoffFailure: ContextHandoffFailureState?
+    @State private var contextHandoffBlockedNotice: String?
+    @State private var selectedSubagentItemId: String?
+    @State private var pendingTeammateTarget: SessionAgentTarget?
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
     @State private var htmlArtifactsModel = SessionHtmlArtifactsModel()
@@ -627,21 +644,31 @@ public struct ProjectSessionView: View {
         onUnblockWorkTask?(target, resolvedProjectId)
     }
 
-    private func openWorkTaskDetailSheet(taskId: String) {
+    private func openWorkTaskDetailSheet(taskId: String, pmSessionIdOverride: String? = nil) {
         closeWorkTasksSheet()
         composerFocused = false
+        let resolvedPmSessionId = pmSessionIdOverride ?? workTaskParentSessionId
         inspectingWorkTaskId = taskId
+        inspectingWorkTaskPmSessionId = resolvedPmSessionId
         pmWorkTasksModel.setInspectedTaskId(taskId)
         if let coordinator = sheetCoordinator, coordinator.presentSheet(id: Self.workTaskDetailSheetId) {
             activeWorkTaskDetailSheetId = Self.workTaskDetailSheetId
         }
         Task {
-            await pmWorkTasksModel.loadDetail(taskId: taskId, repository: pmWorkTasksRepository)
+            await pmWorkTasksModel.loadDetail(
+                taskId: taskId,
+                pmSessionIdOverride: resolvedPmSessionId,
+                hostIdOverride: hostId,
+                authContextKeyOverride: workItemsAuthContextKey,
+                currentSessionIdOverride: sessionId,
+                repository: pmWorkTasksRepository
+            )
         }
     }
 
     private func closeWorkTaskDetailSheet() {
         inspectingWorkTaskId = nil
+        inspectingWorkTaskPmSessionId = nil
         pmWorkTasksModel.setInspectedTaskId(nil)
         if let id = activeWorkTaskDetailSheetId {
             activeWorkTaskDetailSheetId = nil
@@ -674,9 +701,90 @@ public struct ProjectSessionView: View {
 
     private func closeDetailSheet() {
         activeWorkItemsDestination = nil
+        selectedSubagentItemId = nil
         detailSheet = nil
         for sheet in [DetailSheet.queue, .subagents, .info] {
             sheetCoordinator?.dismissSheet(id: sheet.id)
+        }
+    }
+
+    private func handleAgentTarget(_ target: SessionAgentTarget) {
+        guard target.isNavigable else { return }
+        switch target {
+        case .run, .unknown:
+            return
+        case .session(let targetSessionId):
+            closeDetailSheet()
+            showsPushedInfo = false
+            if targetSessionId != sessionId {
+                if let onOpenAgentSession {
+                    onOpenAgentSession(targetSessionId)
+                } else {
+                    openMovedSession?(targetSessionId)
+                }
+            }
+        case .task(let targetSessionId, let taskId):
+            closeDetailSheet()
+            showsPushedInfo = false
+            if targetSessionId == sessionId || targetSessionId == workTaskParentSessionId {
+                Task { @MainActor in
+                    await Task.yield()
+                    openWorkTaskDetailSheet(taskId: taskId, pmSessionIdOverride: targetSessionId)
+                }
+            } else if let onOpenAgentSession {
+                onOpenAgentSession(targetSessionId)
+            } else {
+                openMovedSession?(targetSessionId)
+            }
+        case .teammate(let targetSessionId, let threadId, let turnId, let itemId):
+            closeDetailSheet()
+            showsPushedInfo = false
+            if targetSessionId == sessionId {
+                let subagents = Self.currentSubagents(state: store.state)
+                let resolvedId = SessionAgentTargetResolver.resolveTeammateSubagentId(
+                    targetItemId: itemId,
+                    targetTurnId: turnId,
+                    targetThreadId: threadId,
+                    in: subagents
+                )
+                if resolvedId != nil || !subagents.isEmpty {
+                    pendingTeammateTarget = nil
+                    selectedSubagentItemId = resolvedId
+                    Task { @MainActor in
+                        await Task.yield()
+                        openDetailSheet(.subagents)
+                    }
+                } else if store.state.isLoading || store.state.isFetching {
+                    pendingTeammateTarget = target
+                }
+            } else if let onOpenAgentSession {
+                onOpenAgentSession(targetSessionId)
+            } else {
+                openMovedSession?(targetSessionId)
+            }
+        }
+    }
+
+    private func resolvedLatestContextHandoff(session: ProjectSessionSummary?) -> SessionContextHandoff? {
+        switch (latestContextHandoff, session?.contextHandoff) {
+        case let (local?, server?):
+            return server.seqIndex >= local.seqIndex ? server : local
+        case let (local?, nil):
+            return local
+        case let (nil, server?):
+            return server
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private func resetContextHandoffState() {
+        contextHandoffGeneration &+= 1
+        latestContextHandoff = nil
+        contextHandoffFailure = nil
+        contextHandoffBlockedNotice = nil
+        if store.state.isContextHandoffInFlight {
+            store.send(.setContextHandoffInFlight(false))
         }
     }
 
@@ -1170,58 +1278,98 @@ public struct ProjectSessionView: View {
 
     @ViewBuilder
     private func pmWorkTaskDetailSheetContent() -> some View {
-        if let taskId = inspectingWorkTaskId,
-           let task = pmWorkTasksModel.tasks.first(where: { $0.id == taskId }) {
-            let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
-            let disconnectedNow = isDisconnected(state: store.state)
-            let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
-                ? { handleWorkTaskUnblock($0) }
-                : nil
-            PmWorkTaskDetailSheet(
-                task: task,
-                detail: detail,
-                isLoading: pmWorkTasksModel.isLoadingDetail,
-                detailError: pmWorkTasksModel.detailError,
-                actionError: pmWorkTasksModel.actionError,
-                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow),
-                isBusy: pmWorkTasksModel.busyTaskId == task.id,
-                connectionStale: disconnectedNow || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
-                onUnblock: unblockHandler,
-                onPause: {
-                    Task {
-                        await pmWorkTasksModel.setPaused(
-                            true,
-                            task: task,
-                            canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                            repository: pmWorkTasksRepository,
-                            onMutated: { triggerWorkTasksAndSwarmRefresh() }
-                        )
+        if let taskId = inspectingWorkTaskId {
+            let resolvedTask = pmWorkTasksModel.tasks.first(where: { $0.id == taskId })
+                ?? (pmWorkTasksModel.selectedDetail?.task.id == taskId ? pmWorkTasksModel.selectedDetail?.task : nil)
+            if let task = resolvedTask {
+                let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
+                let disconnectedNow = isDisconnected(state: store.state)
+                let unblockHandler: ((PmWorkTaskUnblockTarget) -> Void)? = onUnblockWorkTask != nil
+                    ? { handleWorkTaskUnblock($0) }
+                    : nil
+                PmWorkTaskDetailSheet(
+                    task: task,
+                    detail: detail,
+                    isLoading: pmWorkTasksModel.isLoadingDetail,
+                    detailError: pmWorkTasksModel.detailError,
+                    actionError: pmWorkTasksModel.actionError,
+                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: disconnectedNow),
+                    isBusy: pmWorkTasksModel.busyTaskId == task.id,
+                    connectionStale: disconnectedNow || pmWorkTasksModel.connectionStale || pmWorkTasksModel.detailRefreshPendingAfterReconnect,
+                    onUnblock: unblockHandler,
+                    onPause: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                true,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository,
+                                onMutated: { triggerWorkTasksAndSwarmRefresh() }
+                            )
+                        }
+                    },
+                    onResume: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                false,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository,
+                                onMutated: { triggerWorkTasksAndSwarmRefresh() }
+                            )
+                        }
+                    },
+                    onOpenSession: { sid, title in
+                        closeWorkTaskDetailSheet()
+                        guard let parentPmId = inspectingWorkTaskPmSessionId ?? workTaskParentSessionId else { return }
+                        let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                        onOpenWorkTaskSession?(targetProjectId, sid, PmWorkTaskTextSanitizer.sanitize(title), parentPmId)
+                    },
+                    onClose: closeWorkTaskDetailSheet,
+                    onRetry: pmWorkTasksModel.detailError != nil ? {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(
+                                taskId: task.id,
+                                pmSessionIdOverride: inspectingWorkTaskPmSessionId ?? workTaskParentSessionId,
+                                hostIdOverride: hostId,
+                                authContextKeyOverride: workItemsAuthContextKey,
+                                currentSessionIdOverride: sessionId,
+                                repository: pmWorkTasksRepository
+                            )
+                        }
+                    } : nil
+                )
+            } else {
+                NaraSheet(title: "작업 상세", onClose: closeWorkTaskDetailSheet) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        if let detailError = pmWorkTasksModel.detailError {
+                            NaraNote(
+                                message: "작업 상세를 불러오지 못했어요",
+                                reason: detailError,
+                                tone: .failed,
+                                actionTitle: NaraCopy.retryAction,
+                                actionIdentifier: "pm-work-task-preview-retry",
+                                onAction: {
+                                    Task {
+                                        await pmWorkTasksModel.loadDetail(
+                                            taskId: taskId,
+                                            pmSessionIdOverride: inspectingWorkTaskPmSessionId ?? workTaskParentSessionId,
+                                            hostIdOverride: hostId,
+                                            authContextKeyOverride: workItemsAuthContextKey,
+                                            currentSessionIdOverride: sessionId,
+                                            repository: pmWorkTasksRepository
+                                        )
+                                    }
+                                }
+                            )
+                        } else {
+                            ProgressView("작업 상세를 불러오는 중…")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                },
-                onResume: {
-                    Task {
-                        await pmWorkTasksModel.setPaused(
-                            false,
-                            task: task,
-                            canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
-                            repository: pmWorkTasksRepository,
-                            onMutated: { triggerWorkTasksAndSwarmRefresh() }
-                        )
-                    }
-                },
-                onOpenSession: { sid, title in
-                    closeWorkTaskDetailSheet()
-                    guard let parentPmId = workTaskParentSessionId else { return }
-                    let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
-                    onOpenWorkTaskSession?(targetProjectId, sid, PmWorkTaskTextSanitizer.sanitize(title), parentPmId)
-                },
-                onClose: closeWorkTaskDetailSheet,
-                onRetry: pmWorkTasksModel.detailError != nil ? {
-                    Task {
-                        await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
-                    }
-                } : nil
-            )
+                    .padding(.top, AgentFlowSpace.u2)
+                }
+            }
         }
     }
 
@@ -2000,6 +2148,8 @@ public struct ProjectSessionView: View {
             dismissStopConfirmation()
             invalidateAnswerSideActions()
             resetQuestionOutcomeState()
+            resetContextHandoffState()
+            pendingTeammateTarget = nil
             isVerifyingQuotes = false
             loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
@@ -2012,6 +2162,8 @@ public struct ProjectSessionView: View {
                 closeWorkTaskDetailSheet()
                 pmWorkTasksModel.resetContext()
                 invalidateAnswerSideActions()
+                resetContextHandoffState()
+                pendingTeammateTarget = nil
             }
         }
         .onChange(of: workItemsAuthContextKey, initial: true) { oldValue, newValue in
@@ -2106,6 +2258,60 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func attachBatch5ConversationLifecycle<Content: View>(_ content: Content) -> some View {
+        let pendingTargetKey = "pending-agent-target-\(pendingAgentTarget?.nonce ?? 0)-\(sessionId)-\(workTaskParentSessionId ?? "")"
+        let connectionGen = connectionStore?.state.connectionGeneration ?? 0
+        return content
+            .onChange(of: connectionGen) { _, _ in
+                resetContextHandoffState()
+            }
+            .task(id: pendingTargetKey) {
+                guard let pending = pendingAgentTarget else { return }
+                switch pending.target {
+                case .task(let targetSessionId, _):
+                    guard targetSessionId == sessionId || targetSessionId == workTaskParentSessionId else { return }
+                    onConsumePendingAgentTarget?()
+                    handleAgentTarget(pending.target)
+                case .teammate(let targetSessionId, _, _, _):
+                    guard targetSessionId == sessionId else { return }
+                    onConsumePendingAgentTarget?()
+                    handleAgentTarget(pending.target)
+                case .session, .run, .unknown:
+                    onConsumePendingAgentTarget?()
+                }
+            }
+            .onChange(of: store.state.observedSubagents) { _, _ in
+                guard let pending = pendingTeammateTarget else { return }
+                if case .teammate(let targetSessionId, let threadId, let turnId, let itemId) = pending,
+                   targetSessionId == sessionId {
+                    let subagents = Self.currentSubagents(state: store.state)
+                    if !subagents.isEmpty {
+                        let resolvedId = SessionAgentTargetResolver.resolveTeammateSubagentId(
+                            targetItemId: itemId,
+                            targetTurnId: turnId,
+                            targetThreadId: threadId,
+                            in: subagents
+                        )
+                        pendingTeammateTarget = nil
+                        selectedSubagentItemId = resolvedId
+                        openDetailSheet(.subagents)
+                    }
+                }
+            }
+            .onChange(of: store.state.isLoading) { _, loading in
+                if !loading, pendingTeammateTarget != nil, Self.currentSubagents(state: store.state).isEmpty {
+                    pendingTeammateTarget = nil
+                }
+            }
+            .onChange(of: store.state.session?.contextHandoff) { _, serverHandoff in
+                if let serverHandoff,
+                   let localHandoff = latestContextHandoff,
+                   serverHandoff.seqIndex >= localHandoff.seqIndex {
+                    latestContextHandoff = nil
+                }
+            }
+    }
+
     private func conversation(proxy: ScrollViewProxy) -> some View {
         let requiresRepair = connectionStore?.state.requiresRepair ?? false
         let disconnected = isDisconnected(state: store.state)
@@ -2113,7 +2319,7 @@ public struct ProjectSessionView: View {
         let state = store.state
         let isTurnInFlight = state.isTurnInFlight
             || (state.session == nil && cachedSession?.isActiveTurn == true)
-        return conversationContent(proxy: proxy)
+        return attachBatch5ConversationLifecycle(conversationContent(proxy: proxy))
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
             composerQuotesBySessionId.removeAll()
@@ -2122,6 +2328,7 @@ public struct ProjectSessionView: View {
             activeSelectionByMessageId.removeAll()
             keyboardAnswerMenuMessageId = nil
             resetQuestionOutcomeState()
+            resetContextHandoffState()
             closeSideChatSheet(force: true)
         }
         .onChange(of: disconnected) { wasDisconnected, nowDisconnected in
@@ -2506,6 +2713,18 @@ public struct ProjectSessionView: View {
                 onCancel: { cancelFailoverHandoff() },
                 onRetry: failoverRetryHandler
             )
+        }
+        if let sessionHandoff = resolvedLatestContextHandoff(session: session),
+           sessionHandoff.hasChain,
+           !regularMessages.contains(where: {
+               $0.isNotice
+                   && $0.noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame
+                   && $0.contextHandoff?.seqIndex == sessionHandoff.seqIndex
+           }) {
+            NaraModelHandoffView(
+                chain: sessionHandoff.toModelHandoffChain(providers: providers)
+            )
+            .accessibilityIdentifier("session-context-handoff-chain")
         }
         if state.isSending {
             let uploadLabel = state.sendingAttachmentCount > 0
@@ -3554,6 +3773,7 @@ public struct ProjectSessionView: View {
                 let items = agentItems(for: state, now: linkPausedAt ?? context.date)
                 NaraAgentsSheet(
                     items: items,
+                    initialSelectedItemId: selectedSubagentItemId,
                     onClose: closeDetailSheet,
                     onStop: hasStoppable ? { item in
                         store.send(
@@ -3601,20 +3821,21 @@ public struct ProjectSessionView: View {
             hostMode: hostMode,
             isConnected: hostId != nil && !workItemsIsExpired
         ) && session?.isArchived != true
-        let subagents = state.observedSubagents
-        let parentTurnActive = state.isTurnInFlight || state.isSending || (state.session == nil && cachedSession?.isActiveTurn == true)
-        let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
-        let failedSubagentCount = subagents.count { $0.status == .failed }
-        let agentsTrailing: String = {
-            if subagents.isEmpty { return "0명" }
-            if failedSubagentCount > 0 {
-                return "\(activeSubagentCount)/\(subagents.count) · 실패 \(failedSubagentCount)"
-            }
-            return "\(activeSubagentCount)/\(subagents.count)"
-        }()
         let diffTotals = threadOverviewModel.diffTotals
         let githubCount = threadOverviewModel.githubLinks.linkedCount
         let supportsSessionSchedules = projectsStore?.state.serverCapabilities.supportsSessionSchedules == true
+        let supportsSessionAgents = projectsStore?.state.serverCapabilities.supportsSessionAgents == true
+        let canDisplaySessionAgents = threadOverviewModel.agentsViewModel.canDisplay(
+            supportsSessionAgents: supportsSessionAgents
+        )
+        let threadOverviewOffline = isDisconnected(state: state)
+        let agentsTrailing = threadOverviewModel.agentsViewModel.trailingSummaryKo(
+            supportsSessionAgents: supportsSessionAgents,
+            isOffline: threadOverviewOffline
+        )
+        let hasFailedAgents = threadOverviewModel.agentsViewModel.hasFailedAgents(
+            supportsSessionAgents: supportsSessionAgents
+        )
         let bodyContent = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SessionInfoSummary(
                 session: session,
@@ -3652,17 +3873,19 @@ public struct ProjectSessionView: View {
                     .accessibilityIdentifier("session-thread-schedules-row")
                 }
 
-                NaraRow(
-                    title: "실행 중인 에이전트",
-                    trailingText: agentsTrailing,
-                    state: failedSubagentCount > 0 ? .failed : .normal,
-                    action: { activeThreadOverviewSheet = .agents }
-                ) {
-                    Image(systemName: "person.2")
-                        .foregroundStyle(palette.fg2)
-                        .accessibilityHidden(true)
+                if canDisplaySessionAgents {
+                    NaraRow(
+                        title: "실행 중인 에이전트",
+                        trailingText: agentsTrailing,
+                        state: hasFailedAgents ? .failed : .normal,
+                        action: { activeThreadOverviewSheet = .agents }
+                    ) {
+                        Image(systemName: "person.2")
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityIdentifier("session-thread-agents-row")
                 }
-                .accessibilityIdentifier("session-thread-agents-row")
 
                 NaraRow(
                     title: "결과",
@@ -3772,7 +3995,44 @@ public struct ProjectSessionView: View {
             guard !Task.isCancelled else { return }
             threadOverviewRealtimeNonce &+= 1
         }
-        .task(id: "\(hostId ?? "")|\(sessionId)|\(supportsSessionSchedules ? 1 : 0)|\(session?.status ?? "")|\(session?.isArchived == true ? 1 : 0)|\(threadOverviewRealtimeNonce)|\(threadOverviewRefreshNonce)") {
+        .onChange(of: supportsSessionAgents) { _, available in
+            threadOverviewModel.agentsViewModel.syncCapability(available: available)
+            if !available && activeThreadOverviewSheet == .agents {
+                activeThreadOverviewSheet = nil
+            }
+        }
+        .onChange(of: threadOverviewOffline) { _, offline in
+            if offline {
+                threadOverviewModel.agentsViewModel.markOffline()
+            }
+        }
+        .task(id: "info-agents-rt-\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(canDisplaySessionAgents ? 1 : 0)-\(scenePhase == .active)-\(connectionStore?.state.requiresRepair == true ? 1 : 0)") {
+            guard scenePhase == .active,
+                  connectionStore?.state.requiresRepair != true,
+                  let realtimeClient,
+                  canDisplaySessionAgents else {
+                return
+            }
+            for await event in realtimeClient.streamSessionAgentsEvents(sessionId: sessionId) {
+                if Task.isCancelled { break }
+                await threadOverviewModel.agentsViewModel.handleRealtimeEvent(
+                    event,
+                    sessionId: sessionId,
+                    hostId: hostId,
+                    authContextKey: currentEffectiveAuthContextKey,
+                    isAvailableNow: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },
+                    isOffline: isDisconnected(state: store.state),
+                    workspace: connectionStore?.state.workspace,
+                    onUnauthorized: { connectionStore?.send(.sessionUnauthorized) },
+                    onCapabilityUnavailable: {
+                        if activeThreadOverviewSheet == .agents {
+                            activeThreadOverviewSheet = nil
+                        }
+                    }
+                )
+            }
+        }
+        .task(id: "\(hostId ?? "")|\(sessionId)|\(supportsSessionSchedules ? 1 : 0)|\(supportsSessionAgents ? 1 : 0)|\(session?.status ?? "")|\(session?.isArchived == true ? 1 : 0)|\(threadOverviewRealtimeNonce)|\(threadOverviewRefreshNonce)") {
             await threadOverviewModel.refresh(
                 sessionId: sessionId,
                 projectId: sessionProjectId,
@@ -3783,7 +4043,15 @@ public struct ProjectSessionView: View {
                 liveSurfaceCapabilities: projectsStore.map {
                     OverviewPanelModel.reportedLiveSurfaceCapabilities($0.state.serverCapabilities.liveSurface)
                 } ?? nil,
-                schedulesSupported: supportsSessionSchedules
+                schedulesSupported: supportsSessionSchedules,
+                supportsSessionAgents: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },
+                isOffline: isDisconnected(state: store.state),
+                onAgentsUnauthorized: { connectionStore?.send(.sessionUnauthorized) },
+                onAgentsCapabilityUnavailable: {
+                    if activeThreadOverviewSheet == .agents {
+                        activeThreadOverviewSheet = nil
+                    }
+                }
             )
         }
         .sheet(item: $activeThreadOverviewSheet) { destination in
@@ -3805,11 +4073,27 @@ public struct ProjectSessionView: View {
                     onClose: { activeThreadOverviewSheet = nil }
                 )
             case .agents:
-                OverviewAgentsSheet(
-                    subagents: state.observedSubagents,
-                    parentTurnActive: state.isTurnInFlight || state.isSending || (state.session == nil && cachedSession?.isActiveTurn == true),
-                    onClose: { activeThreadOverviewSheet = nil }
-                )
+                if canDisplaySessionAgents {
+                    OverviewAgentsSheet(
+                        agentsModel: threadOverviewModel.agentsViewModel,
+                        isAvailableNow: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },
+                        isOffline: isDisconnected(state: store.state),
+                        sessionId: sessionId,
+                        hostId: hostId,
+                        authContextKey: currentEffectiveAuthContextKey,
+                        workspace: connectionStore?.state.workspace,
+                        onUnauthorized: { connectionStore?.send(.sessionUnauthorized) },
+                        onCapabilityUnavailable: { activeThreadOverviewSheet = nil },
+                        onSelectTarget: { target in
+                            guard target.isNavigable else { return }
+                            activeThreadOverviewSheet = nil
+                            handleAgentTarget(target)
+                        },
+                        onClose: { activeThreadOverviewSheet = nil }
+                    )
+                } else {
+                    EmptyView()
+                }
             case .artifacts:
                 OverviewArtifactsSheet(
                     artifacts: threadOverviewModel.artifacts,
@@ -4046,16 +4330,25 @@ public struct ProjectSessionView: View {
         } else if message.isError {
             NaraNote(message: "실행 오류", reason: message.content, tone: .failed)
         } else if message.isNotice {
-            let tone: NaraNoteTone = switch message.noticeLevel {
-            case "error": .failed
-            case "warning": .warning
-            default: .neutral
+            if message.noticeCode?.caseInsensitiveCompare(ContextHandoffContract.noticeCode) == .orderedSame,
+               let handoff = message.contextHandoff ?? resolvedLatestContextHandoff(session: store.state.session ?? cachedSession),
+               handoff.hasChain {
+                NaraModelHandoffView(
+                    chain: handoff.toModelHandoffChain(providers: providers)
+                )
+                .accessibilityIdentifier("session-notice-\(message.id)")
+            } else {
+                let tone: NaraNoteTone = switch message.noticeLevel {
+                case "error": .failed
+                case "warning": .warning
+                default: .neutral
+                }
+                NaraNote(
+                    message: message.content,
+                    tone: tone
+                )
+                .accessibilityIdentifier("session-notice-\(message.id)")
             }
-            NaraNote(
-                message: message.content,
-                tone: tone
-            )
-            .accessibilityIdentifier("session-notice-\(message.id)")
         } else {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let partitioned = NaraInlineReportParser.partition(coreBlocks)
@@ -4661,6 +4954,245 @@ public struct ProjectSessionView: View {
         answerActionError = nil
     }
 
+    private func evaluateContextHandoffEligibility(
+        session: ProjectSessionSummary?,
+        isTurnInFlight: Bool,
+        disconnected: Bool
+    ) -> ContextHandoffEligibility {
+        let effectiveScope = connectionStore?.state.activeProfile?.scope ?? sessionScope
+        let hasWorkspace = connectionStore?.state.workspace != nil
+        let isConnected = !disconnected && hasWorkspace && (connectionStore?.state.activeProfile != nil || hostId != nil)
+        return SessionContextHandoffPolicy.evaluate(
+            sessionsHandoffAvailable: projectsStore?.state.serverCapabilities.supportsSessionHandoff == true,
+            isConnected: isConnected,
+            requiresRepair: connectionStore?.state.requiresRepair == true,
+            scope: effectiveScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            session: session,
+            projectArchived: false,
+            isSessionDeleted: store.state.isDeleted,
+            isAccessUnavailable: store.state.accessState.isUnavailable,
+            isPmPastAttemptReadOnly: isWorkTaskReadOnlyBlocked,
+            isTurnInFlight: isTurnInFlight || store.state.isSending,
+            isInFlight: store.state.isContextHandoffInFlight
+        )
+    }
+
+    private func handleComposerModelSelection(
+        _ nextModel: ComposerModel?,
+        session: ProjectSessionSummary?,
+        isTurnInFlight: Bool,
+        disconnected: Bool
+    ) {
+        guard let nextModel, !nextModel.isDefaultReset else {
+            contextHandoffFailure = nil
+            contextHandoffBlockedNotice = nil
+            store.send(.selectModel(nextModel))
+            return
+        }
+        guard let session,
+              let currentProvider = session.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !currentProvider.isEmpty else {
+            contextHandoffFailure = nil
+            contextHandoffBlockedNotice = nil
+            store.send(.selectModel(nextModel))
+            return
+        }
+        let targetProvider = nextModel.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sameProvider = currentProvider.caseInsensitiveCompare(targetProvider) == .orderedSame
+        let multiAccountAvailable = projectsStore?.state.serverCapabilities.supportsMultiAccountLogin == true
+        let activeProviderAccounts = accountDirectory.activeRegisteredAccountCount(for: targetProvider)
+        let accountResolution = SessionContextHandoffPolicy.resolveAccountPatch(
+            targetRawAccountId: nextModel.accountId,
+            currentAccountId: session.accountId,
+            sameProvider: sameProvider,
+            multiAccountLoginAvailable: multiAccountAvailable,
+            activeRegisteredAccountCountForTargetProvider: activeProviderAccounts
+        )
+        let accountPatch: ContextHandoffAccountPatch
+        switch accountResolution {
+        case .patch(let resolvedPatch):
+            accountPatch = resolvedPatch
+        case .hostDefaultRevertUnavailable:
+            contextHandoffFailure = nil
+            contextHandoffBlockedNotice = ContextHandoffErrorCopy.hostDefaultRevertUnavailableKo
+            return
+        }
+        let isNoChange = SessionContextHandoffPolicy.isNoChange(
+            targetProvider: targetProvider,
+            targetModel: nextModel.model,
+            accountPatch: accountPatch,
+            session: session
+        )
+        if isNoChange {
+            contextHandoffFailure = nil
+            contextHandoffBlockedNotice = nil
+            let effortChanged = nextModel.effort != session.effort || nextModel.clearEffort
+            let tierChanged = nextModel.serviceTier != session.serviceTier || nextModel.clearServiceTier
+            if effortChanged || tierChanged {
+                store.send(.selectModel(nextModel))
+            }
+            return
+        }
+        let currentNormalizedAccount = SessionContextHandoffPolicy.normalizeAccountId(session.accountId)
+        let accountChanged: Bool = switch accountPatch {
+        case .omit:
+            false
+        case .explicitNull:
+            currentNormalizedAccount != nil
+        case .account(let targetAccount):
+            currentNormalizedAccount != targetAccount
+        }
+        if projectsStore?.state.serverCapabilities.supportsSessionHandoff != true {
+            if !sameProvider || accountChanged {
+                let eligibility = evaluateContextHandoffEligibility(
+                    session: session,
+                    isTurnInFlight: isTurnInFlight,
+                    disconnected: disconnected
+                )
+                contextHandoffFailure = nil
+                contextHandoffBlockedNotice = eligibility.blockedReasonKo
+                return
+            }
+            contextHandoffFailure = nil
+            contextHandoffBlockedNotice = nil
+            store.send(.selectModel(nextModel))
+            return
+        }
+        let eligibility = evaluateContextHandoffEligibility(
+            session: session,
+            isTurnInFlight: isTurnInFlight,
+            disconnected: disconnected
+        )
+        guard eligibility.allowed else {
+            contextHandoffBlockedNotice = eligibility.blockedReasonKo
+            return
+        }
+        let targetLabel = nextModel.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (nextModel.model.isEmpty ? providers.name(for: targetProvider) : nextModel.model)
+            : nextModel.label
+        let request = ContextHandoffRequest(
+            provider: targetProvider,
+            model: nextModel.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : nextModel.model,
+            accountPatch: accountPatch,
+            effort: nextModel.clearEffort ? nil : nextModel.effort,
+            note: nil
+        )
+        performContextHandoff(request: request, targetLabel: targetLabel, retryModel: nextModel)
+    }
+
+    private func retryContextHandoff() {
+        guard let failure = contextHandoffFailure else { return }
+        let liveSession = store.state.session ?? cachedSession
+        let liveDisconnected = isDisconnected(state: store.state)
+        let liveTurnInFlight = store.state.isTurnInFlight
+            || (store.state.session == nil && cachedSession?.isActiveTurn == true)
+        let eligibility = evaluateContextHandoffEligibility(
+            session: liveSession,
+            isTurnInFlight: liveTurnInFlight,
+            disconnected: liveDisconnected
+        )
+        guard eligibility.allowed else {
+            contextHandoffFailure = ContextHandoffFailureState(
+                targetLabel: failure.targetLabel,
+                detail: eligibility.blockedReasonKo ?? failure.detail,
+                request: failure.request,
+                retryModel: failure.retryModel
+            )
+            return
+        }
+        performContextHandoff(
+            request: failure.request,
+            targetLabel: failure.targetLabel,
+            retryModel: failure.retryModel
+        )
+    }
+
+    private func performContextHandoff(
+        request: ContextHandoffRequest,
+        targetLabel: String,
+        retryModel: ComposerModel?
+    ) {
+        guard !store.state.isContextHandoffInFlight,
+              let workspace = connectionStore?.state.workspace else {
+            return
+        }
+        contextHandoffGeneration &+= 1
+        let guardToken = ContextHandoffGuardToken(
+            sessionId: currentEffectiveSessionId,
+            hostId: currentEffectiveHostId,
+            connectionGeneration: connectionStore?.state.connectionGeneration ?? 0,
+            authContextKey: currentEffectiveAuthContextKey,
+            handoffGeneration: contextHandoffGeneration
+        )
+        store.send(.setContextHandoffInFlight(true))
+        contextHandoffFailure = nil
+        contextHandoffBlockedNotice = nil
+        Task {
+            do {
+                let result = try await workspace.performSessionContextHandoff(
+                    sessionId: guardToken.sessionId,
+                    request: request
+                )
+                guard !Task.isCancelled,
+                      guardToken.matches(
+                          sessionId: currentEffectiveSessionId,
+                          hostId: currentEffectiveHostId,
+                          connectionGeneration: connectionStore?.state.connectionGeneration ?? 0,
+                          authContextKey: currentEffectiveAuthContextKey,
+                          handoffGeneration: contextHandoffGeneration
+                      ) else {
+                    return
+                }
+                if let existing = latestContextHandoff, existing.seqIndex > result.contextHandoff.seqIndex {
+                    latestContextHandoff = existing
+                } else {
+                    latestContextHandoff = result.contextHandoff
+                }
+                contextHandoffFailure = nil
+                contextHandoffBlockedNotice = nil
+                store.send(
+                    .contextHandoffSucceeded(
+                        session: result.session,
+                        contextHandoff: result.contextHandoff,
+                        noticeItem: result.noticeMessage
+                    )
+                )
+                store.send(.forceRefresh)
+            } catch {
+                guard !Task.isCancelled,
+                      guardToken.matches(
+                          sessionId: currentEffectiveSessionId,
+                          hostId: currentEffectiveHostId,
+                          connectionGeneration: connectionStore?.state.connectionGeneration ?? 0,
+                          authContextKey: currentEffectiveAuthContextKey,
+                          handoffGeneration: contextHandoffGeneration
+                      ) else {
+                    return
+                }
+                store.send(.setContextHandoffInFlight(false))
+                let isUnauthorized: Bool = {
+                    if case DomainError.unauthorized = error { return true }
+                    if case let DomainError.serverRefused(rawCode, _) = error {
+                        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        return code == "unauthorized" || code == "sign_in_required" || code == "token_revoked"
+                    }
+                    return false
+                }()
+                if isUnauthorized {
+                    connectionStore?.send(.sessionUnauthorized)
+                }
+                contextHandoffFailure = ContextHandoffFailureState(
+                    targetLabel: targetLabel,
+                    detail: ContextHandoffErrorCopy.messageKo(error),
+                    request: request,
+                    retryModel: retryModel
+                )
+            }
+        }
+    }
+
     @ViewBuilder
     private func composerBar(
         state: ProjectSessionState,
@@ -4674,8 +5206,8 @@ public struct ProjectSessionView: View {
         let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false
-        let isComposerSending = state.isSending || isVerifyingQuotes || isCreatingSideChat
-        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && !isCreatingSideChat && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
+        let isComposerSending = state.isSending || state.isContextHandoffInFlight || isVerifyingQuotes || isCreatingSideChat
+        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && !state.isContextHandoffInFlight && !isCreatingSideChat && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
 
         if !canCompose {
             let session = state.session ?? cachedSession
@@ -4851,6 +5383,29 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u4)
                         .accessibilityIdentifier("project-composer-followup-notice")
                 }
+                if let failure = contextHandoffFailure {
+                    NaraModelHandoffView(
+                        chain: ModelHandoffChain(
+                            steps: [],
+                            failedTarget: failure.targetLabel,
+                            detailText: failure.detail
+                        ),
+                        onCancel: {
+                            contextHandoffFailure = nil
+                        },
+                        onRetry: {
+                            retryContextHandoff()
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                } else if let blockedNotice = contextHandoffBlockedNotice, !blockedNotice.isEmpty {
+                    NaraNote(
+                        message: blockedNotice,
+                        tone: .neutral
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .accessibilityIdentifier("session-context-handoff-blocked-note")
+                }
                 if disconnected {
                     Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
                         .font(AgentFlowFont.xxs)
@@ -4904,9 +5459,16 @@ public struct ProjectSessionView: View {
                             autonomy: session?.autonomy,
                             selection: Binding(
                                 get: { store.state.selectedModel },
-                                set: { store.send(.selectModel($0)) }
+                                set: { nextModel in
+                                    handleComposerModelSelection(
+                                        nextModel,
+                                        session: session,
+                                        isTurnInFlight: isTurnInFlight,
+                                        disconnected: disconnected
+                                    )
+                                }
                             ),
-                            isDisabled: isComposerSending
+                            isDisabled: isComposerSending || state.isContextHandoffInFlight
                         )
                     },
                     followupSuggestion: followupConfig,

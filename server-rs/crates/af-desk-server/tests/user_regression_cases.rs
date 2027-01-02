@@ -3459,14 +3459,21 @@ async fn codex_quota_probe_reads_only_account_metadata_and_preserves_profile_ide
         &script,
         r#"#!/bin/sh
 set -eu
+case "$1" in --version) echo 'codex-cli 0.179.0'; exit 0 ;; esac
+case "${CODEX_HOME:-}" in */team-a) pct=31 ;; */team-b) pct=87 ;; *) echo 'Not logged in'; exit 1 ;; esac
+if [ "$1 $2" = "login status" ]; then echo 'Logged in using ChatGPT'; exit 0; fi
 [ "$1" = app-server ]
-case "$CODEX_HOME" in */team-a) pct=31 ;; */team-b) pct=87 ;; *) exit 1 ;; esac
+case " $* " in *" mcp_servers={} "*) ;; *) exit 3 ;; esac
 [ -z "${OPENAI_API_KEY:-}" ]
 while IFS= read -r msg; do
   case "$msg" in
     *'"method":"initialize"'*) printf '{"id":1,"result":{"codexHome":"%s"}}\n' "$CODEX_HOME";;
     *'"method":"initialized"'*) ;;
-    *'"method":"account/read"'*'"refreshToken":false'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}';;
+    *'"method":"config/read"'*) echo '{"id":2,"result":{"config":{"cli_auth_credentials_store":"file"}}}';;
+    *'"method":"account/read"'*'"refreshToken":false'*)
+      case "$msg" in *'"id":42'*) id=42 ;; *) id=3 ;; esac
+      printf '{"id":%s,"result":{"userId":"account-%s","workspaceRouting":{"chatgptAccountId":"org-%s"},"account":{"type":"chatgpt","email":"shared@example.org","planType":"plus"}}}\n' "$id" "$pct" "$pct"
+      if [ "$id" = 3 ]; then break; fi;;
     *'"method":"account/rateLimits/read"'*) printf '{"id":43,"result":{"ordinaryUsageAllowed":false,"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":%s,"windowDurationMins":10080,"resetsAt":4102444800}}}}\n' "$pct";;
     *) exit 2;;
   esac
@@ -3476,7 +3483,16 @@ done
     let srv = spawn_server_subprocess(
         &root,
         &[
+            ("AFDESK_TEST", "1".into()),
+            (
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            ),
             ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1".into()),
+            (
+                "AFDESK_ISOLATED_BIN_DIR",
+                root.join("bin").display().to_string(),
+            ),
             (
                 "AFDESK_TEST_DISCOVERY_BIN_CODEX",
                 script.display().to_string(),
@@ -3518,7 +3534,8 @@ done
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["ok"] == true)
+            .all(|r| r["ok"] == true),
+        "{response}"
     );
     let (_, limits) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
     let windows = limits["windows"].as_array().unwrap();
@@ -3555,9 +3572,16 @@ done
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w["accountId"] == "team-a"
+            .all(|w| w["accountId"] != "team-a"),
+    );
+    assert!(
+        limits["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["accountId"] == "team-b"
                 && w["windowId"] == "weekly"
-                && w["status"] == "stale"),
+                && w["usedPercent"].as_f64() == Some(87.0)),
         "probe={failed} limits={limits}"
     );
     drop(srv);

@@ -71,6 +71,18 @@ impl DeskDb {
         )
     }
 
+    pub fn discard_account_quota(&self, account: &str, generation: i64) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            crate::multi_account::retire_rate_limit_windows_on_tx(
+                tx,
+                account,
+                Some(generation.saturating_add(1)),
+                "identity_changed",
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn begin_quota_probe(&self, provider: &str, account: &str) -> Result<i64, DbError> {
         self.handle.begin_quota_probe(provider, account)
     }

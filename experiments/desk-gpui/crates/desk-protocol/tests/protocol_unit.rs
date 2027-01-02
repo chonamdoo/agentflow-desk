@@ -222,6 +222,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         runner_id: None,
         root_thread_id: None,
         forked_from: None,
+        context_handoff: None,
         archived_at: None,
         pinned_at: None,
         af_run: None,
@@ -770,6 +771,473 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         "1. Real plan"
     );
 
+    let handoff_session: desk_protocol::Session = serde_json::from_value(json!({
+        "id": "sess-handoff-1",
+        "provider": "agy",
+        "model": "gemini-4",
+        "status": "idle",
+        "contextHandoff": {
+            "seqIndex": 3,
+            "sources": [
+                { "provider": "claude", "model": "claude-sonnet-4-5", "accountDisplayName": "계정 1", "switchedAt": "2027-01-02T05:00:00Z" },
+                { "provider": "codex", "model": "gpt-5.4", "switchedAt": "2027-01-02T05:01:00Z" },
+                { "provider": "grok", "model": "grok-4", "switchedAt": "2027-01-02T05:02:00Z" }
+            ],
+            "target": { "provider": "agy", "model": "gemini-4", "switchedAt": "2027-01-02T05:03:00Z" },
+            "updatedAt": "2027-01-02T05:03:00Z"
+        }
+    }))
+    .unwrap();
+    let ch = handoff_session.context_handoff.expect("contextHandoff");
+    assert_eq!(ch.seq_index, 3);
+    assert_eq!(ch.sources.len(), 3);
+    assert_eq!(
+        ch.sources[0].account_display_name.as_deref(),
+        Some("계정 1")
+    );
+    assert!(ch.sources[1].account_display_name.is_none());
+    assert_eq!(ch.target.provider, "agy");
+
+    let handoff_err = desk_protocol::DeskError::HttpStatus {
+        status: 400,
+        message: r#"{"error":{"code":"handoff_no_change","message":"unchanged"}}"#.to_string(),
+    };
+    assert!(
+        desk_protocol::format_context_handoff_error_ko(&handoff_err)
+            .contains("전환할 내용이 없어요")
+    );
+    let secret_err = desk_protocol::DeskError::HttpStatus {
+        status: 400,
+        message: r#"{"error":{"code":"secret_detected","message":"secret"}}"#.to_string(),
+    };
+    assert!(desk_protocol::format_context_handoff_error_ko(&secret_err).contains("비밀 값"));
+
+    let agents_unobs: desk_protocol::SessionAgentsResponse = serde_json::from_value(json!({
+        "schema": "desk-session-agents/1",
+        "sessionId": "sess-1",
+        "projectId": null,
+        "scope": "active",
+        "revision": "0123456789abcdef",
+        "observation": "unsupported",
+        "unobserved": ["children"],
+        "counts": null,
+        "taskCounts": { "running": 1, "waiting": 0, "blocked": 0, "done": 0, "failed": 0, "cancelled": 0, "unconfirmed": 0, "active": 1, "past": 0, "total": 1 },
+        "items": [{
+            "key": "task:sess-1:slice-1:1",
+            "parentKey": null,
+            "kind": "task",
+            "status": "running",
+            "title": "자료 조사",
+            "provider": "claude",
+            "unobserved": ["children"],
+            "target": { "type": "task", "sessionId": "sess-1", "taskId": "slice-1" }
+        }],
+        "nextCursor": "cur-2"
+    }))
+    .unwrap();
+    assert!(agents_unobs.is_counts_unobservable());
+    assert!(agents_unobs.counts.is_none());
+    assert_eq!(agents_unobs.task_counts.as_ref().map(|c| c.active), Some(1));
+    assert!(
+        agents_unobs.items[0]
+            .target
+            .as_ref()
+            .is_some_and(desk_protocol::SessionAgentTarget::is_navigable)
+    );
+    assert!(agents_unobs.items[0].account_label.is_none());
+    let ws_agents: desk_protocol::WsServerMessage = serde_json::from_value(json!({
+        "type": "session_agents",
+        "action": "updated",
+        "projectId": null,
+        "sessionId": "sess-1",
+        "revision": "0123456789abcdef",
+        "at": "2027-01-02T05:00:00Z"
+    }))
+    .unwrap();
+    assert!(matches!(
+        ws_agents,
+        desk_protocol::WsServerMessage::SessionAgents {
+            project_id: None,
+            ..
+        }
+    ));
+    let stale_err = desk_protocol::DeskError::HttpStatus {
+        status: 409,
+        message: r#"{"error":{"code":"agents_cursor_stale"}}"#.to_string(),
+    };
+    assert!(stale_err.is_agents_cursor_stale());
+    let cap_unavail_err = desk_protocol::DeskError::HttpStatus {
+        status: 503,
+        message: r#"{"error":{"code":"capability_unavailable"}}"#.to_string(),
+    };
+    assert!(cap_unavail_err.is_capability_unavailable());
+    let unauth_err = desk_protocol::DeskError::HttpStatus {
+        status: 401,
+        message: r#"{"error":{"code":"unauthorized"}}"#.to_string(),
+    };
+    assert!(unauth_err.is_unauthorized());
+
+    let null_title_item: desk_protocol::SessionAgentItem = serde_json::from_value(json!({
+        "key": "thread:sess-1:child-1",
+        "parentKey": "task:sess-1:slice-1:1",
+        "kind": "teammate",
+        "status": "waiting",
+        "title": null,
+        "role": "reviewer",
+        "reason": "approval",
+        "startedAt": "2027-01-02T05:00:00.000Z",
+        "endedAt": null,
+        "target": { "type": "run", "runId": "run-9" }
+    }))
+    .unwrap();
+    assert_eq!(null_title_item.display_title(false), "reviewer");
+    assert!(
+        !null_title_item
+            .target
+            .as_ref()
+            .is_some_and(desk_protocol::SessionAgentTarget::is_navigable)
+    );
+    let fallback_teammate: desk_protocol::SessionAgentItem = serde_json::from_value(json!({
+        "key": "thread:sess-1:child-2",
+        "kind": "teammate",
+        "status": "running",
+        "title": null,
+        "role": null
+    }))
+    .unwrap();
+    assert_eq!(fallback_teammate.display_title(false), "팀원");
+    assert!(!fallback_teammate.display_title(false).contains("thread:"));
+    let fallback_task: desk_protocol::SessionAgentItem = serde_json::from_value(json!({
+        "key": "task:sess-1:t-2:1",
+        "kind": "task",
+        "status": "done",
+        "title": null,
+        "role": null
+    }))
+    .unwrap();
+    assert_eq!(fallback_task.display_title(false), "작업");
+
+    for code in [
+        "superseded",
+        "turn",
+        "approval",
+        "usage_limit",
+        "declined",
+        "question",
+        "result",
+        "dependency",
+        "slot",
+        "host_hold",
+        "turn_failed",
+        "start_unknown",
+        "estop",
+        "user",
+        "server_restarted",
+        "turn_interrupted",
+        "no_result",
+        "run_needs_you",
+        "run_blocked",
+        "start_failed",
+        "run_failed",
+        "cancelled",
+        "send",
+        "send_check",
+        "provider_mcp_unsupported",
+        "worker_permission",
+        "worker_not_attached",
+        "provider_disabled",
+        "unknown_provider",
+        "unsupported_af_coding_provider",
+        "provider_not_selected",
+        "withdrawn",
+    ] {
+        let label = desk_protocol::format_agent_reason_label(Some(code), false).unwrap();
+        assert_ne!(label, "확인 필요", "missing reason label for {code}");
+    }
+    assert_eq!(
+        desk_protocol::format_agent_reason_label(Some("future_unknown_code"), false),
+        Some("확인 필요")
+    );
+    let paginated_50 = desk_protocol::SessionAgentsResponse {
+        schema: desk_protocol::SESSION_AGENTS_SCHEMA.to_string(),
+        session_id: "sess-1".to_string(),
+        project_id: None,
+        scope: desk_protocol::SessionAgentsScope::Active,
+        revision: "rev-50".to_string(),
+        observation: desk_protocol::SessionAgentsObservation::Observed,
+        unobserved: Vec::new(),
+        counts: Some(desk_protocol::SessionAgentsCounts {
+            active: 62,
+            total: 62,
+            ..Default::default()
+        }),
+        task_counts: None,
+        items: (0..50)
+            .map(|ix| desk_protocol::SessionAgentItem {
+                key: format!("thread:sess-1:m-{ix}"),
+                kind: "teammate".to_string(),
+                status: "running".to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        next_cursor: Some("cur-51".to_string()),
+    };
+    assert!(paginated_50.format_summary_badge(false).contains("50+"));
+
+    assert_eq!(
+        desk_protocol::normalize_handoff_account_id(Some("host:claude")),
+        None
+    );
+    assert_eq!(
+        desk_protocol::normalize_handoff_account_id(Some("default:codex")),
+        None
+    );
+    assert_eq!(
+        desk_protocol::normalize_handoff_account_id(Some("default")),
+        None
+    );
+    assert_eq!(
+        desk_protocol::normalize_handoff_account_id(Some("acct-work-1")).as_deref(),
+        Some("acct-work-1")
+    );
+    let revert_host_req = desk_protocol::SessionContextHandoffRequest {
+        provider: Some("claude".to_string()),
+        model: Some("claude-sonnet-4-6".to_string()),
+        account_id: desk_protocol::SessionContextHandoffRequest::resolve_account_id_field(
+            true,
+            Some("acct-work-1"),
+            Some(Some("host:claude")),
+        ),
+        effort: None,
+        note: None,
+    };
+    let revert_json = serde_json::to_value(&revert_host_req).unwrap();
+    assert!(
+        revert_json
+            .as_object()
+            .is_some_and(|obj| obj.get("accountId") == Some(&serde_json::Value::Null)),
+        "reverting registered account to host default must serialize explicit accountId: null: {revert_json}"
+    );
+    let keep_acct_req = desk_protocol::SessionContextHandoffRequest {
+        provider: Some("claude".to_string()),
+        model: Some("claude-opus-4-6".to_string()),
+        account_id: desk_protocol::SessionContextHandoffRequest::resolve_account_id_field(
+            true,
+            Some("acct-work-1"),
+            None,
+        ),
+        effort: None,
+        note: None,
+    };
+    let keep_json = serde_json::to_value(&keep_acct_req).unwrap();
+    assert!(!keep_json.as_object().unwrap().contains_key("accountId"));
+
+    let raw_id_hop = desk_protocol::ContextHandoffHop {
+        provider: "claude".to_string(),
+        model: Some("claude-sonnet-4-6".to_string()),
+        account_id: Some("acct-secret-id".to_string()),
+        account_display_name: Some("acct-secret-id".to_string()),
+        switched_at: "2027-01-02T05:00:00Z".to_string(),
+    };
+    assert!(raw_id_hop.safe_account_display_name().is_none());
+    let handoff_notice: desk_protocol::NoticeItemFields = serde_json::from_value(json!({
+        "id": "chnd-1",
+        "status": "completed",
+        "level": "info",
+        "code": "context_handoff",
+        "message": "⇄ 컨텍스트 인계 [claude] → [codex]",
+        "data": {
+            "seqIndex": 3,
+            "sources": [
+                { "provider": "claude", "model": "claude-sonnet-4-6", "switchedAt": "2027-01-02T05:00:00Z" },
+                { "provider": "codex", "model": "gpt-5.4", "switchedAt": "2027-01-02T05:01:00Z" },
+                { "provider": "grok", "model": "grok-4", "switchedAt": "2027-01-02T05:02:00Z" }
+            ],
+            "target": { "provider": "agy", "model": "gemini-4", "switchedAt": "2027-01-02T05:03:00Z" }
+        }
+    }))
+    .unwrap();
+    let parsed_notice = desk_protocol::parse_context_handoff_notice(&handoff_notice).unwrap();
+    assert_eq!(parsed_notice.seq_index, 3);
+    assert_eq!(parsed_notice.sources.len(), 3);
+    assert_eq!(parsed_notice.target.provider, "agy");
+
+    let avail_handoff_caps: desk_protocol::Capabilities = serde_json::from_value(json!({
+        "schema": desk_protocol::CAPABILITIES_SCHEMA,
+        "os": "macos",
+        "arch": "aarch64",
+        "items": { "sessions.handoff": { "state": "available" } }
+    }))
+    .unwrap();
+    for blocking_status in [
+        desk_protocol::SessionStatus::Queued,
+        desk_protocol::SessionStatus::Starting,
+        desk_protocol::SessionStatus::Running,
+        desk_protocol::SessionStatus::Waiting,
+    ] {
+        assert_eq!(
+            desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+                capabilities: Some(&avail_handoff_caps),
+                connected: true,
+                status: blocking_status,
+                ..Default::default()
+            }),
+            Err(desk_protocol::ContextHandoffBlockReason::TurnRunning)
+        );
+    }
+    assert_eq!(
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: Some(&avail_handoff_caps),
+            connected: true,
+            in_flight: true,
+            status: desk_protocol::SessionStatus::Idle,
+            ..Default::default()
+        }),
+        Err(desk_protocol::ContextHandoffBlockReason::InFlight)
+    );
+    assert_eq!(
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: Some(&avail_handoff_caps),
+            connected: true,
+            is_read_only: true,
+            status: desk_protocol::SessionStatus::Idle,
+            ..Default::default()
+        }),
+        Err(desk_protocol::ContextHandoffBlockReason::ReadOnly)
+    );
+    assert_eq!(
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: None,
+            connected: true,
+            status: desk_protocol::SessionStatus::Idle,
+            ..Default::default()
+        }),
+        Err(desk_protocol::ContextHandoffBlockReason::CapabilityUnavailable)
+    );
+    assert_eq!(
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: Some(&avail_handoff_caps),
+            connected: false,
+            status: desk_protocol::SessionStatus::Idle,
+            ..Default::default()
+        }),
+        Err(desk_protocol::ContextHandoffBlockReason::Offline)
+    );
+    assert_eq!(
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: Some(&avail_handoff_caps),
+            connected: true,
+            status: desk_protocol::SessionStatus::Idle,
+            ..Default::default()
+        }),
+        Ok(())
+    );
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true,
+        1,
+        Some("acct-1")
+    ));
+    assert!(desk_protocol::can_revert_session_to_host_default(
+        true,
+        0,
+        Some("acct-1")
+    ));
+    assert!(desk_protocol::can_revert_session_to_host_default(
+        false,
+        2,
+        Some("acct-1")
+    ));
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true, 0, None
+    ));
+    assert!(!desk_protocol::can_revert_session_to_host_default(
+        true,
+        0,
+        Some("host:claude")
+    ));
+
+    let multi_turn_subagent_snap: desk_protocol::SessionSnapshot = serde_json::from_value(json!({
+        "schemaVersion": 2,
+        "seq": 10,
+        "session": {
+            "id": "sess-sub-multi",
+            "role": "agent",
+            "provider": "claude",
+            "purpose": "multi-turn subagent target",
+            "status": "idle",
+            "cwd": "/tmp",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:10Z"
+        },
+        "threads": [
+            { "id": "thr-root", "sessionId": "sess-sub-multi", "title": "Root" },
+            { "id": "thr-mate", "sessionId": "sess-sub-multi", "parentThreadId": "thr-root", "title": "Mate" }
+        ],
+        "turns": [
+            { "id": "turn-1", "sessionId": "sess-sub-multi", "threadId": "thr-root", "status": "completed" },
+            { "id": "turn-2", "sessionId": "sess-sub-multi", "threadId": "thr-root", "status": "completed" }
+        ],
+        "items": [
+            {
+                "sessionId": "sess-sub-multi",
+                "threadId": "thr-root",
+                "turnId": "turn-1",
+                "position": 1,
+                "item": {
+                    "id": "item-sub-1",
+                    "kind": "subagent",
+                    "status": "completed",
+                    "childThreadId": "thr-mate",
+                    "description": "1차 검토",
+                    "summary": "turn-1 summary"
+                },
+                "createdAt": "2026-01-01T00:00:01Z",
+                "updatedAt": "2026-01-01T00:00:02Z"
+            },
+            {
+                "sessionId": "sess-sub-multi",
+                "threadId": "thr-root",
+                "turnId": "turn-2",
+                "position": 2,
+                "item": {
+                    "id": "item-sub-2",
+                    "kind": "subagent",
+                    "status": "completed",
+                    "childThreadId": "thr-mate",
+                    "description": "2차 검토",
+                    "summary": "turn-2 summary"
+                },
+                "createdAt": "2026-01-01T00:00:03Z",
+                "updatedAt": "2026-01-01T00:00:04Z"
+            }
+        ]
+    }))
+    .unwrap();
+    let mut sub_coord = desk_protocol::SubagentControlCoordinator::from_snapshot(
+        &multi_turn_subagent_snap,
+        desk_protocol::LiveStreamSupport::Supported,
+        desk_protocol::SubagentAutonomyLevel::Full,
+    );
+    let crumb_item1 = sub_coord
+        .open_child_target(Some("item-sub-1"), Some("turn-1"), "thr-mate")
+        .expect("open earlier turn by item_id");
+    assert_eq!(crumb_item1.child_title, "1차 검토");
+    assert_eq!(
+        sub_coord
+            .active_return_breadcrumb()
+            .as_ref()
+            .map(|b| b.child_title.as_str()),
+        Some("1차 검토")
+    );
+    let crumb_turn1 = sub_coord
+        .open_child_target(None, Some("turn-1"), "thr-mate")
+        .expect("open earlier turn by turn_id");
+    assert_eq!(crumb_turn1.child_title, "1차 검토");
+    let crumb_latest = sub_coord
+        .open_child_target(None, None, "thr-mate")
+        .expect("fallback to latest child_thread_id");
+    assert_eq!(crumb_latest.child_title, "2차 검토");
+
     let linked_req = StartSessionRequest {
         project_id: Some("proj-1".to_string()),
         work_key: Some(" issue:42 ".to_string()),
@@ -964,15 +1432,12 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert_eq!(grok.id, "grok");
     assert_eq!(grok.display_name, "Grok Build");
     assert!(!grok.login_deferred_to_session);
-    assert!(!grok.manual_refresh_only);
-    assert_eq!(
-        grok.model_refresh,
-        desk_protocol::ModelRefreshDto::Background
-    );
+    assert!(grok.manual_refresh_only);
+    assert_eq!(grok.model_refresh, desk_protocol::ModelRefreshDto::Manual);
     assert!(!grok.capabilities.auto_fallback);
     assert!(!grok.capabilities.routing_tools);
     assert!(grok.capabilities.read_only);
-    assert_eq!(grok.cli_sync_path, None);
+    assert_eq!(grok.cli_sync_path.as_deref(), Some(".grok/AGENTS.md"));
     assert_eq!(grok.config_root.as_deref(), Some("grok"));
 }
 

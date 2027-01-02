@@ -41,7 +41,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, experiments/desk-gpui)
 | `setup: SetupSpec` | 온보딩 라벨·부제목, 설치 안내, 로그인 명령(`login_command`, `login_args`), `LoginVerification::{CliStatusCommand, DeferredToSession, NotRequired}`, 레거시 계정 별칭(`legacy_account_aliases`). 로그인이 없는 프로바이더는 `NotRequired`로 적고 `login_command`와 `login_args`를 비운다. 둘이 어긋나면 컴파일이 실패한다. 이 프로바이더는 설치만 되면 준비된 상태이고, 스냅샷의 `loginCommand`는 `null`이며, 로그인 명령 요청은 `400`이다 |
 | `instructions: InstructionPolicy` | `InstructionChannel::{SystemPromptEveryTurn, FirstTurnPrompt, FirstTurnPromptWithResumeFallback}`, `handoff_on_resume` |
 | `models: ModelPolicy` | `ModelRefreshPolicy::{BackgroundStale, ManualOnly}`, `reasoning_effort`, `visual_decision: VisualDecisionSupport::{EveryModel, ListedModels, Unsupported}` |
-| `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` |
+| `quota_refresh: QuotaRefreshPolicy` | `NotTracked` / `AutomaticProbe` / `ManualOnly` / `LastTurnObserved` |
 | `limit_scope: LimitScope` | 한도 창의 범위. `Account`이거나, 모델 하나에만 걸리는 창의 ID와 모델 낱말을 적은 `AccountAndModel` |
 | `min_usage_interval_secs` | 같은 계정의 사용량을 다시 조회하기까지의 최소 시간(초) |
 | `cli_sync: Option<CliSyncSpec>` | 수동 CLI 동기화 대상(`user_dir`, `file_name`, `project_legacy_file`) 또는 `None` |
@@ -145,13 +145,19 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 - 이 규칙은 이름을 센다. 문자열을 이어 붙여 만든 이름, 앞글자만 비교하는 코드, 은퇴한 ID(`gemini`, `cursor`)는 잡지 못한다. 줄어든 목록은 `af-adr-lint --print-provider-name-pending`으로 뽑는다.
 - 출력 형식(`TurnOutput`, `StreamDialect`)은 출력 해석에만 쓴다. 권한 플래그와 실행 인자는 출력 형식으로 고르지 않는다. 형식이 같은 새 프로바이더가 다른 CLI의 권한 우회 플래그를 물려받지 않아야 한다(`fourth_provider_e2e.rs`, `af-arch-lint`의 `agy-forbidden-flags`).
 
+#### 세션 질문 카드 (#5001)
+
+- 제공자가 질문을 직접 보내면 기존 제어 채널을 쓴다. 직접 보낼 수 없는 어댑터는 `ProviderAdapter::QUESTION_MCP`에 ACP 전송을 지정한다. 실측을 통과한 어댑터만 `interactive_question`을 연다.
+- `providers/question_mcp.rs`가 Class B 도구 하나를 시도별로 제공한다. `AFDESK_B_OFF=1` 또는 `AF_B_OFF=1`이면 도구와 해당 기능 표시를 함께 끈다. 직접 질문하는 제공자의 기능은 유지한다. 실행 권한, 샌드박스, 답변 권한, 질문 저장과 만료는 Class A다.
+- **Unship** 제공자가 직접 질문하고 답을 받으며 중단 후 열린 카드가 0개임을 확인하면 해당 선언을 지운다. 마지막 선언을 지울 때 소유자 확인 후 도구 모듈과 전송 배선을 함께 제거한다.
+
 ### 2.9 닫힌 능력은 이슈 번호와 함께만 둔다 (2027-01-01, `#5018`)
 
 모든 프로바이더에서 모든 기능이 똑같이 동작해야 한다(소유자 지시, `#5019`). 닫힌 칸은 허용된 차이가 아니라 할 일이다.
 
 - **개별 팀원 정지(`#5016`)**. Grok은 `CONTRACTS.md` §33.1에 따라 현재 ACP 연결의 지원을 확인한 뒤 리더의 직속 팀원만 제어한다. `2.0.31`에서 팀원 취소와 별개인 셸 정지에 `taskId`가 필요한 것을 확인했다. `agy 1.6.7`은 `subagent/cancel`, `session/subagent/cancel`, `_x.ai/subagent/cancel`, `_google/subagent/cancel`에 모두 `-32601`을 반환했다. `/swarm` 기록은 관찰에만 쓰며 `subagent_stop`은 닫아 둔다. 개별 취소를 표준 ACP가 제공하면 연결별 확장 메서드 확인과 응답 변환(Class B)을 교체하고 공통 권한·실행 세대 검사는 유지한다.
 - **닫힌 칸 검사**: 닫힌 칸은 `tools/provider-capability-gaps.txt`에 `<프로바이더> <능력> #<이슈>`로 적는다. 시험 `every_closed_capability_of_every_registered_provider_names_an_issue`(`server-rs/crates/af-desk-server/src/providers/capability_gaps.rs`)가 `SupportedProvider::ALL`을 돌며 실제 값과 맞춰 본다. 목록에 없는 닫힌 칸, 열렸는데 남은 줄, 두 번 적은 줄, 형식이나 번호가 틀린 줄이 있으면 실패한다.
-- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
+- **열린 칸 연결 검사 (`#5079`)**: 같은 시험이 `all_registered_capability_wiring_problems`로 `SupportedProvider::ALL` 각 어댑터의 열린(`true`/지원 선언) 기능에 실제 연결이 있는지도 네트워크·모델 호출 없이 확인한다. 모든 능력은 `ProviderCapabilityKey` 열거형(`CAPABILITY_COUNT`)으로 단일 구조 분해되며 `CapabilityVerification::{Checked, Partial(reason), Unverifiable(reason)}` 분류를 컴파일 타임에 강제한다(필드 추가 시 컴파일이 깨져 결정을 강제하며 `_`로 뺀 것은 리뷰에서 본다). 검사는 `ProviderAdapter` 트레이트 메서드(`checked_launch`, `launch`, `build_login_command_payload`, `format_headless_worker_args`, `probe_account_identity`, `logout_account_for_route`)와 설명자 필드(`cli_memory.turn_off`, `team.records`, `af_worker`, `hooks.sources`, `skills`, `cli_update`, `cli_sync`, `config_root`, `TODO_TRACKING_CAPABILITY`, `QUESTION_MCP`, `ORCHESTRATION_TRANSPORT`) 및 `AcpTurnPlan::allows_interactive_prompts`·`AcpDialect::allows_interactive_questions`만 쓰며 `StreamDialect` 대리 분기나 프로바이더 이름 분기를 쓰지 않는다.
 - 가짜 어댑터 `FakeUnwiredAdapter`·`FakeConflictAdapter`가 구현 없이 열린 값을 선언하면 실패하는지는 `server-rs/crates/af-desk-server/tests/fourth_provider/missing_features.rs`의 `fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass`가 확인한다.
 
 정적 연결만 확인하고 런타임·원격·모델 동작은 기계로 확인하지 못하는 열린 칸은 `capability_gaps::PARTIAL_OPEN_CAPABILITIES`에 분리한다.
@@ -163,7 +169,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `display_text` | `display_only_text.effort`가 비어 있지 않거나 `text_only_one_shot`인지만 정적으로 확인하며 실제 짧은 글 무도구 실행은 런타임 확인이 필요하다 |
 | `live_todo_stream` | 할 일 추적 메타데이터만 정적으로 확인하며 실제 진행 항목 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
 | `live_subagent_stream` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 스트림 이벤트 방출은 CLI·ACP 런타임 실행이 필요하다 |
-| `interactive_question` | 상호작용 질문 제어 채널 연결만 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
+| `interactive_question` | 직접 질문 제어 채널 또는 시도별 MCP 설정을 정적으로 확인하며 질문 이벤트 왕복은 CLI·ACP 런타임 실행이 필요하다 |
 | `subagents` | `team.records` 연결만 정적으로 확인하며 실제 하위 작업자 생성·종료는 CLI·ACP 런타임 실행이 필요하다 |
 | `subagent_stop` | `subagents`·`team.records`·제어 채널 연결만 정적으로 확인하며 실제 중단 신호 처리 동작은 CLI 런타임 실행이 필요하다 |
 | `history_hide` | `AppServerJsonRpc` 전송 계약만 정적으로 확인하며 실제 기록 목록·숨기기 동작은 CLI 런타임 실행이 필요하다 |
@@ -204,12 +210,15 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `mcp_sse` | `Unsupported`. 서버가 SSE를 바꿔 주는 `ServerRelay`는 열린 값이다. 공개 응답 `capabilities.mcpSse`는 `Native`일 때만 `true`라 이 목록과 다를 수 있다(`#5011`) |
 | `cli_memory` | `Unknown`. 휴대폰에서 받은 글을 그 프로바이더에 보내지 않는다 |
 | `visual_decision` | `EveryModel`이 아니다. 일부 모델만 되는 `ListedModels`도 닫힌 칸이다 |
-| `quota_refresh` | `NotTracked`. 눌러야 보이는 `ManualOnly`는 열린 값이다. agy의 사용량 조회는 약관 경계 때문에 수동과 `300`초 캐시 하한을 지켜야 한다(`ADR-0028` T5). Claude는 조회하지 않고 대화에서 마지막으로 받은 값과 받은 시각을 보인다(`#5009`). 그때 이 뜻의 새 값을 더해 `NotTracked`에서 옮긴다 |
+| `quota_refresh` | `NotTracked`만 닫힌 값이다. `LastTurnObserved`는 마지막 턴에서 받은 한도와 시각을 보인다. `ManualOnly`는 사용자가 요청할 때만 조회한다. agy는 300초, Grok은 60초 간격을 지킨다(`ADR-0028` T5, `#5009`) |
+| `per_account_usage_source` | 등록 계정에 귀속을 확인할 수 없으면 닫는다. agy는 호스트 사용량에 등록 계정을 식별할 값이 없어 닫아 둔다(`#5009`) |
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
 | `skill_transport` | `Host` |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
+
+**한도 조회와 제거 조건(`#5009`).** 계정 행, 조직, 인증 세대 확인과 무효화는 Class A다. Claude의 `LastTurnObserved`는 대화에서 받은 창을 사용한다. 새 작업 추천의 실시간 조회 대상으로 쓰지 않는다. Grok의 수동 조회 어댑터는 Class B다. `AFDESK_B_OFF=1`이면 `usage`를 실행하지 않는다. 공식 읽기 전용 명령이 인증을 갱신하지 않고 계정과 조직을 한도와 함께 반환하면 전후 `whoami` 대조와 보완 해석기를 제거한다. 그때까지 모델 목록도 수동으로만 갱신한다.
 
 아래 값은 기능이 아니라 성질이라 목록에 넣지 않는다.
 

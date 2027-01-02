@@ -1410,7 +1410,18 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
             {"kind":"ask_owner","stepName":"approve","outputKey":"approval","question":"send?"},
             {"kind":"effect_send","stepName":"send","effectKind":"mail.send","targetRef":"private@example.com","connectionId":"private-connection","contentStateKey":"body","approvalStateKey":"approval","outputKey":"sent"}
         ]);
+        let branch = |key: &str| json!({"steps":[{"kind":"extract","stepName":key,"outputKey":key,"sourceStateKey":"source","pointer":"/name","valueType":"string"}]});
+        let parallel =
+            json!([{"kind":"parallel","stepName":"join","branches":[branch("one"),branch("two")]}]);
         for (path, body) in [
+            (
+                "workflows",
+                json!({"name":"parallel","trigger":{"type":"manual"},"steps":parallel,"denyLinkSteps":false}),
+            ),
+            (
+                "workflow-trials",
+                json!({"source":{"kind":"definition","steps":parallel}}),
+            ),
             (
                 "workflows",
                 json!({"name":"send","trigger":{"type":"manual"},"steps":steps}),
@@ -4887,6 +4898,18 @@ async fn scoped_phone_project_filters_answer_foreign_like_missing() {
         let fx = &fx;
         let templates = &templates;
         async move {
+            let (read, limits, _) = fx.get(token, "/api/usage/limits").await;
+            assert_eq!(read, StatusCode::OK, "{scope}");
+            assert!(limits["windows"].is_array());
+            let (denied, _, raw) = fx
+                .send_json(
+                    token,
+                    "POST",
+                    "/api/provider-accounts/default:grok/probe?refresh=manual",
+                    Some(&json!({})),
+                )
+                .await;
+            assert_eq!(denied, StatusCode::FORBIDDEN, "{scope} {raw}");
             for (template, marker) in templates {
                 let missing_path = fill(template, "missing-2616", "missing");
                 let (missing_status, _, missing) = fx.get(token, &missing_path).await;

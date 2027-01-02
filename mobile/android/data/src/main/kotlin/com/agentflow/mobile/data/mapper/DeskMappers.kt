@@ -58,6 +58,7 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.SESSION_HANDOFF_CAPABILITY_ID
+import com.agentflow.mobile.core.model.SecurityWarningText
 import com.agentflow.mobile.core.model.SessionContextHandoff
 import com.agentflow.mobile.core.model.SessionContextHandoffParser
 import com.agentflow.mobile.core.model.SessionQuestion
@@ -116,8 +117,13 @@ import com.agentflow.mobile.core.model.UsageTokenTotals
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.model.WorkflowDelegationProgress
 import com.agentflow.mobile.core.model.WorkflowHandoffSummary
+import com.agentflow.mobile.core.model.WorkflowRunSnapshot
+import com.agentflow.mobile.core.model.WorkflowRunSnapshotNode
 import com.agentflow.mobile.core.model.WorkflowRunStatus
+import com.agentflow.mobile.core.model.WorkflowRunStepsDetail
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.WorkflowStepDisplayState
+import com.agentflow.mobile.core.model.WorkflowStepExecution
 import com.agentflow.mobile.core.model.serverErrorMessageKo
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
@@ -173,6 +179,9 @@ import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.UsageTotalsDto
 import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunSnapshotDto
+import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
+import com.agentflow.mobile.core.network.dto.WorkflowStepExecutionDto
 import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
@@ -180,14 +189,17 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -411,10 +423,75 @@ object DeskMappers {
         )
     }
 
+    fun mapWorkflowRunSnapshot(dto: WorkflowRunSnapshotDto): WorkflowRunSnapshot = WorkflowRunSnapshot(
+        version = dto.version.coerceAtLeast(1),
+        definitionSha256 = dto.definitionSha256.trim(),
+        behaviorSha256 = dto.behaviorSha256.trim(),
+        nodes = dto.nodes.map { node ->
+            WorkflowRunSnapshotNode(
+                nodeId = node.nodeId.trim().ifEmpty { "step-${node.stepIndex}" },
+                stepIndex = node.stepIndex,
+                stepName = node.stepName.trim(),
+                kind = node.kind.trim(),
+                outputKey = node.outputKey?.trim()?.takeIf { it.isNotEmpty() },
+                branchCount = node.branchCount.coerceAtLeast(0),
+                displayState = WorkflowStepDisplayState.fromWire(node.displayState),
+                thenNextIndex = node.thenNextIndex,
+                elseNextIndex = node.elseNextIndex,
+            )
+        }.toImmutableList(),
+    )
+
+    fun mapWorkflowStepExecution(dto: WorkflowStepExecutionDto): WorkflowStepExecution = WorkflowStepExecution(
+        stepIndex = dto.stepIndex,
+        nodeId = dto.nodeId?.trim()?.takeIf { it.isNotEmpty() } ?: "step-${dto.stepIndex}",
+        attempt = dto.attempt.coerceAtLeast(1),
+        stepName = dto.stepName?.trim().orEmpty(),
+        kind = dto.kind.trim(),
+        status = dto.status.trim(),
+        displayState = dto.displayState?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let(WorkflowStepDisplayState::fromWire)
+            ?: WorkflowStepDisplayState.fromStepStatus(dto.status),
+        outputKey = dto.outputKey?.trim()?.takeIf { it.isNotEmpty() },
+        inputSummary = dto.inputSummary?.trim().orEmpty(),
+        outputSummary = dto.outputSummary?.trim().orEmpty(),
+        reasonCode = dto.reasonCode?.trim()?.takeIf { it.isNotEmpty() },
+        branchCount = (dto.branchCount ?: 0).coerceAtLeast(0),
+        llmCalls = dto.llmCalls.coerceAtLeast(0),
+        startedAtEpochMs = normalizeEpochMs(dto.startedAt),
+        endedAtEpochMs = normalizeEpochMs(dto.endedAt),
+    )
+
+    fun mapWorkflowRunSteps(
+        dto: WorkflowRunStepsResponseDto,
+        namesByWorkflowId: Map<String, String> = emptyMap(),
+    ): WorkflowRunStepsDetail {
+        val handoffs = dto.handoffs.map(::mapWorkflowHandoff).toImmutableList()
+        val snapshot = dto.snapshot?.let(::mapWorkflowRunSnapshot)
+        val steps = dto.steps.map(::mapWorkflowStepExecution).toImmutableList()
+        val run = dto.workflowRun?.let { runDto ->
+            mapWorkflowRun(
+                dto = runDto,
+                namesByWorkflowId = namesByWorkflowId,
+                pendingHandoff = handoffs.firstOrNull { it.isPending },
+                snapshot = snapshot,
+                steps = steps,
+            )
+        }
+        return WorkflowRunStepsDetail(
+            workflowRun = run,
+            snapshot = snapshot,
+            steps = steps,
+            handoffs = handoffs,
+        )
+    }
+
     fun mapWorkflowRun(
         dto: WorkflowRunDto,
         namesByWorkflowId: Map<String, String> = emptyMap(),
         pendingHandoff: WorkflowHandoffSummary? = null,
+        snapshot: WorkflowRunSnapshot? = null,
+        steps: ImmutableList<WorkflowStepExecution> = persistentListOf(),
     ): WorkflowRunSummary = WorkflowRunSummary(
         workflowRunId = dto.workflowRunId,
         workflowId = dto.workflowId,
@@ -444,6 +521,12 @@ object DeskMappers {
             }
         },
         verifiedStepIndexes = dto.verifiedStepIndexes,
+        definitionVersion = dto.definitionVersion.coerceAtLeast(1),
+        runNumber = dto.runNumber?.takeIf { it > 0 },
+        definitionSha256 = dto.definitionSha256.trim(),
+        behaviorSha256 = dto.behaviorSha256?.trim()?.takeIf { it.isNotEmpty() },
+        snapshot = snapshot,
+        steps = steps,
     )
 
     fun mapConnectorHealth(dto: ExternalConnectorStatusDto): ConnectorHealthSummary = ConnectorHealthSummary(
@@ -689,6 +772,7 @@ object DeskMappers {
                 projectId = cleanProjectId,
                 sessionId = cleanSessionId,
                 avatarSeed = cleanProjectId ?: dto.id,
+                securityWarning = SecurityWarningText.normalizePlainText(dto.securityWarning),
             )
         }
         return cards
@@ -1086,6 +1170,7 @@ object DeskMappers {
             rawKind = dto.kind,
             projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
             requestId = dto.requestId?.trim()?.takeIf { it.isNotEmpty() },
+            securityWarning = SecurityWarningText.normalizePlainText(dto.securityWarning),
         )
     }
 
@@ -1686,11 +1771,14 @@ object DeskMappers {
             }
             "error" -> {
                 val errObj = obj["error"] as? JsonObject
+                val errorCode = (errObj?.get("code") ?: obj["code"]).primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                val rawMessage = (errObj?.get("message") ?: obj["message"]).primitiveContentOrNull()
+                val errorDetail = (errObj?.get("detail") ?: obj["detail"]).primitiveContentOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                val rawRetryable = ((errObj?.get("retryable") ?: obj["retryable"]) as? JsonPrimitive)?.booleanOrNull
+                val isInlineMediaBudget = errorCode.equals("inline_media_budget_exceeded", ignoreCase = true)
                 val text = firstNonBlank(
-                    serverErrorMessageKo(
-                        errObj?.get("code").primitiveContentOrNull(),
-                        errObj?.get("message").primitiveContentOrNull(),
-                    ),
+                    serverErrorMessageKo(errorCode, rawMessage),
+                    if (isInlineMediaBudget) serverErrorMessageKo("inline_media_budget_exceeded", "inline_media_budget_exceeded") else null,
                     obj["error"].primitiveContentOrNull(),
                     obj["text"].primitiveContentOrNull(),
                 ).trim()
@@ -1700,6 +1788,9 @@ object DeskMappers {
                     content = text,
                     createdAtEpochMs = createdAtEpochMs,
                     isError = true,
+                    errorCode = errorCode,
+                    errorRetryable = if (isInlineMediaBudget) false else rawRetryable,
+                    errorDetail = errorDetail,
                 )
             }
             "notice" -> {
@@ -1717,6 +1808,7 @@ object DeskMappers {
                 val resolvedText = rawText.ifEmpty {
                     when (code?.lowercase()) {
                         "team_result_missing" -> "팀 결과가 빠졌을 수 있어요."
+                        "inline_media_omitted" -> "이전 그림을 제외하고 글 기록만으로 이어갑니다."
                         SESSION_CONTEXT_HANDOFF_NOTICE_CODE -> if (parsedHandoff != null) "컨텍스트 인계" else ""
                         else -> ""
                     }

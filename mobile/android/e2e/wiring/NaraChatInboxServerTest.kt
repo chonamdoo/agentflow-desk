@@ -4,34 +4,55 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.R
+import com.agentflow.mobile.core.designsystem.components.WorkingStage
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.ContextHandoffException
 import com.agentflow.mobile.core.model.ContextHandoffRequest
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationFilter
+import com.agentflow.mobile.core.model.RoomProgressState
 import com.agentflow.mobile.core.model.SESSION_CONTEXT_HANDOFF_NOTICE_CODE
 import com.agentflow.mobile.core.model.SessionAgentsScope
 import com.agentflow.mobile.core.model.SessionDetailFetchException
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
+import com.agentflow.mobile.data.repository.LoginCallbackRelayModule
+import com.agentflow.mobile.data.repository.LoginCallbackRelayPolicy
+import com.agentflow.mobile.data.repository.LoginCallbackRelayRepositoryImpl
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.ui.screens.NaraInboxSiftPolicy
 import com.agentflow.mobile.ui.screens.NaraStoppedWorkCopy
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.buildRoomProgressWorkingCard
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
 import java.io.File
+import java.time.Instant
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -126,9 +147,39 @@ class NaraChatInboxServerTest : WiringServerCase() {
         var retries = 0
         var showSession by mutableStateOf(true)
         var fetchError by mutableStateOf<SessionDetailFetchException?>(null)
+        var mediaSessionState by mutableStateOf<ProjectSessionUiState?>(null)
+        var inboxWarnEntry by mutableStateOf<NotificationEntry?>(null)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
-                if (showSession) {
+                val activeMedia = mediaSessionState
+                val activeWarnNotif = inboxWarnEntry
+                if (activeWarnNotif != null) {
+                    NotificationsScreen(
+                        entries = persistentListOf(activeWarnNotif),
+                        connected = true,
+                        filter = NotificationFilter.ALL,
+                        lastReadEpochMs = 0L,
+                        nowMs = System.currentTimeMillis(),
+                        onSelectFilter = {},
+                        onMarkAllRead = {},
+                        routeFor = { null },
+                        onOpenRoute = {},
+                        onBack = {},
+                    )
+                } else if (activeMedia != null) {
+                    ProjectSessionScreen(
+                        state = activeMedia,
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                } else if (showSession) {
                     ProjectSessionScreen(
                         state = ProjectSessionUiState(
                             sessionId = liveSession.sessionId,
@@ -280,5 +331,103 @@ class NaraChatInboxServerTest : WiringServerCase() {
             },
         )
         assertEquals(1, BoardProjection.project(confirmSnapshot.boardCards, BoardFilter.MERGE).attention.count { it.id == "inbox:qa-inbox-pr-1" })
+
+        val b6NowIso = Instant.now().plusSeconds(10).toString()
+        val omittedFullText = "이전 그림 용량이 한도를 넘어, 이번 응답은 이전 그림을 빼고 글 기록만 넘겨 새 대화로 이어갑니다. 원래 그림 파일과 대화 기록은 그대로 남아 있습니다."
+        sqlite(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('$handoffSessionId', 'root', '$b6NowIso') ON CONFLICT DO NOTHING; " +
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, kind) VALUES ('$handoffSessionId', 'turn-b6-media', 'root', 'completed', '$b6NowIso', '$b6NowIso', 'user'); " +
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES " +
+                "('$handoffSessionId', 'err-b6-media', 'root', 'turn-b6-media', 50, 'error', 'completed', '{\"id\":\"err-b6-media\",\"kind\":\"error\",\"error\":{\"code\":\"inline_media_budget_exceeded\",\"retryable\":false,\"message\":\"inline media limit exceeded\"}}', '$b6NowIso', '$b6NowIso')," +
+                "('$handoffSessionId', 'notice-b6-media', 'root', 'turn-b6-media', 51, 'notice', 'completed', '{\"id\":\"notice-b6-media\",\"kind\":\"notice\",\"code\":\"inline_media_omitted\",\"message\":\"$omittedFullText\"}', '$b6NowIso', '$b6NowIso'); " +
+                "UPDATE sessions SET updated_at = '$b6NowIso' WHERE id = '$handoffSessionId';",
+        )
+        val freshMediaDevice = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val mediaDetail = runBlocking { freshMediaDevice.sessions.loadSession(handoffSessionId).getOrThrow() }
+        val budgetError = mediaDetail.messages.single { it.errorCode == "inline_media_budget_exceeded" }
+        assertEquals(false, budgetError.errorRetryable)
+        val omittedNotice = mediaDetail.messages.single { it.noticeCode == "inline_media_omitted" }
+        assertEquals(omittedFullText, omittedNotice.content)
+
+        val wsRegistry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, pairedToken(MobileScope.MOBILE_STANDARD), device.host.id, device.host.pairedAtEpochMs)
+        }
+        val turnProgress = DeskRealtimeEventParser.parseFrame(
+            """{"type":"agent.turn.progress","payload":{"sessionId":"$handoffSessionId","turnId":"turn-1","phase":"waiting_tool","label":"도구 실행 대기 중 · bash"}}""",
+        ).single() as DeskRealtimeEvent.AgentTurnProgress
+        assertEquals("도구 실행 대기 중 · bash", turnProgress.label)
+        val roomProgress = DeskRealtimeEventParser.parseFrame(
+            """{"type":"room.progress","payload":{"roomId":"room-1","botId":"bot-1","displayName":"개발 봇","phase":"waiting_tool","label":"도구 승인 대기 · Edit"}}""",
+        ).single() as DeskRealtimeEvent.RoomProgressReceived
+        assertEquals("도구 승인 대기 · Edit", roomProgress.progress.label)
+        val progressCard = buildRoomProgressWorkingCard(
+            progress = RoomProgressState(
+                roomId = "room-1",
+                botId = "bot-1",
+                displayName = "개발 봇",
+                phase = "waiting_tool",
+                label = "도구 승인 대기 · Edit",
+            ),
+            nowMs = 10_000L,
+            startedAtMs = 5_000L,
+        )
+        assertNotNull(progressCard)
+        assertEquals(WorkingStage.WAITING, progressCard.stage)
+        assertEquals("도구 승인 대기 · Edit", progressCard.steps.single().label)
+
+        val setupJson = call("GET", "/api/setup/status")
+        val serverSetupCompleted = setupJson["setupCompleted"]?.let { it.toString().toBooleanStrictOrNull() }
+        val updatesOverview = runBlocking { device.updates.loadOverview(refresh = false).getOrThrow() }
+        assertEquals(serverSetupCompleted, updatesOverview.setupCompleted)
+
+        val relayRetrofit = NetworkModule.provideRetrofit(
+            NetworkModule.provideOkHttpClient(DynamicHostInterceptor(wsRegistry)),
+            json,
+        )
+        val disabledRelay = LoginCallbackRelayRepositoryImpl(
+            device.hosts,
+            wsRegistry,
+            LoginCallbackRelayModule.provideLoginCallbackRelayApi(relayRetrofit),
+            SessionExpiry(),
+            json,
+            isDisabled = { true },
+        )
+        val disabledRelayRes = runBlocking { disabledRelay.relay(device.host, "attempt-1", "http://localhost:1455/cb?code=a") }
+        assertTrue(disabledRelayRes.isFailure)
+        val badHostRelay = LoginCallbackRelayRepositoryImpl(
+            device.hosts,
+            wsRegistry,
+            LoginCallbackRelayModule.provideLoginCallbackRelayApi(relayRetrofit),
+            SessionExpiry(),
+            json,
+            isDisabled = { false },
+        )
+        val badHostRes = runBlocking { badHostRelay.relay(device.host, "attempt-1", "https://evil.example/cb?code=a") }
+        assertTrue(badHostRes.isFailure)
+        assertTrue(LoginCallbackRelayPolicy.isDisabledInEnv("1", null))
+        assertEquals(HostMode.UNKNOWN, HostMode.fromWire("unexpected_mode"))
+
+        compose.runOnIdle {
+            mediaSessionState = ProjectSessionUiState(
+                sessionId = handoffSessionId,
+                projectName = owningProject.name,
+                session = mediaDetail.session,
+                messages = mediaDetail.messages,
+            )
+            inboxWarnEntry = null
+        }
+        compose.onNodeWithTag("session-error-inline-media-budget").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("session-notice-inline_media_omitted").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("그림 제외 안내").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(omittedFullText).performScrollTo().assertIsDisplayed()
+        compose.onAllNodesWithText("inline_media_budget_exceeded", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("inline_media_omitted", substring = true).assertCountEquals(0)
+
+        val warnedNotif = normalEntry.copy(securityWarning = "<b>수신함 경고</b> 명령 확인 필요")
+        compose.runOnIdle { inboxWarnEntry = warnedNotif }
+        compose.onNodeWithTag("inbox-security-warning-${warnedNotif.id}").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("<b>수신함 경고</b> 명령 확인 필요").performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { inboxWarnEntry = normalEntry.copy(securityWarning = null) }
+        compose.onAllNodesWithTag("inbox-security-warning-${normalEntry.id}").assertCountEquals(0)
     }
 }

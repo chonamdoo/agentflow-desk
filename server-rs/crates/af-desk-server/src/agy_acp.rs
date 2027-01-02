@@ -164,14 +164,17 @@ const AGY_SECURITY_WARNING_META_KEY: &str = "agy.security.warning";
 pub(crate) fn extract_acp_security_warning(params: &Value) -> Option<String> {
     let mut parts = Vec::new();
     let mut seen = HashSet::new();
+    let mut saw_fallback = false;
     let mut push_meta = |meta: Option<&Value>| {
         let Some(raw) = meta.and_then(|m| m.get(AGY_SECURITY_WARNING_META_KEY)) else {
             return;
         };
-        if let Some(warning) = crate::tool_approvals::parse_security_warning_value(raw)
-            && seen.insert(warning.clone())
-        {
-            parts.push(warning);
+        if let Some(warning) = crate::tool_approvals::parse_security_warning_value(raw) {
+            if warning == crate::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK {
+                saw_fallback = true;
+            } else if seen.insert(warning.clone()) {
+                parts.push(warning);
+            }
         }
     };
     push_meta(params.get("_meta"));
@@ -181,7 +184,13 @@ pub(crate) fn extract_acp_security_warning(params: &Value) -> Option<String> {
             push_meta(option.get("_meta"));
         }
     }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    if !parts.is_empty() {
+        Some(parts.join("; "))
+    } else if saw_fallback {
+        Some(crate::tool_approvals::DEFAULT_SECURITY_WARNING_FALLBACK.to_string())
+    } else {
+        None
+    }
 }
 
 const MAX_EXECUTOR_ERROR_TAIL_BYTES: usize = 16 * 1024;
@@ -325,6 +334,7 @@ pub struct AcpTurnPlan {
     pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub inline_report_mcp: Option<Box<crate::inline_report_mcp::InlineReportMcpAttachment>>,
     pub fallback_todo_mcp: Option<Box<crate::providers::FallbackTodoMcpAttachment>>,
+    pub question_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub secret_request_mcp: Option<Box<crate::providers::SessionWorkItemsMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
@@ -2441,6 +2451,8 @@ enum AskedFor {
 
 struct TurnState<F> {
     asked_for: AskedFor,
+    roster_root: Option<PathBuf>,
+    verbatim_command: Option<(String, Option<String>)>,
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
     asks_user: bool,
@@ -2458,6 +2470,7 @@ struct TurnState<F> {
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     fallback_todo_mcp: Option<crate::providers::FallbackTodoMcpAttachment>,
+    question_mcp: Option<SessionWorkItemsMcpAttachment>,
     secret_request_mcp: Option<crate::providers::SessionWorkItemsMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     last_permission_denied_by_user: bool,
@@ -2531,6 +2544,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         Self {
             asked_for: AskedFor::Answer,
+            roster_root: None,
+            verbatim_command: None,
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
             asks_user: false,
@@ -2548,6 +2563,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             tool_approval: None,
             last_permission_denied_by_user: false,
@@ -2971,6 +2987,19 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn active_question_mcp(&self) -> Option<&SessionWorkItemsMcpAttachment> {
+        use crate::providers::question_mcp::{allowed, is_question_server};
+        self.question_mcp.as_ref().filter(|mcp| {
+            allowed(self.tool_profile, self.permission_policy) && is_question_server(mcp)
+        })
+    }
+
+    fn is_question_mcp_permission(&self, params: &Value) -> bool {
+        self.active_question_mcp().is_some_and(|mcp| {
+            self.matches_allowed_mcp_tool(params, &mcp.server_name, &mcp.allowed_tool_names)
+        })
+    }
+
     fn is_desk_mcp_permission(&self, params: &Value) -> bool {
         self.is_routing_permission(params)
             || self.is_role_or_brief_mcp_permission(params)
@@ -2978,6 +3007,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             || self.is_lsp_bridge_mcp_permission(params)
             || self.is_inline_report_mcp_permission(params)
             || self.is_fallback_todo_mcp_permission(params)
+            || self.is_question_mcp_permission(params)
             || self.is_secret_request_mcp_permission(params)
             || self.is_skill_mcp_permission(params)
     }
@@ -3174,6 +3204,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             servers.push(fb.acp_server_entry());
             eager.push(Value::String(fb.server_name.clone()));
+        }
+        if http_supported && let Some(mcp) = self.active_question_mcp() {
+            servers.push(mcp.acp_server_entry());
+            eager.push(Value::String(mcp.server_name.clone()));
         }
         if let Some(sr) = &self.secret_request_mcp
             && http_supported
@@ -3657,7 +3691,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn team_had_no_teammates(&self) -> bool {
-        matches!(&self.team, TeamWatch::Watching(team) if team.has_no_teammates())
+        match &self.team {
+            TeamWatch::Watching(team) => team.has_no_teammates(),
+            _ => match (self.roster_root.as_deref(), self.session_id.as_deref()) {
+                (Some(root), Some(lead)) => {
+                    crate::providers::agy_team::roster_has_no_teammates(root, lead)
+                }
+                _ => true,
+            },
+        }
     }
 
     fn close_approval_the_cli_gave_up(&mut self, update: &Value) {
@@ -5779,6 +5821,9 @@ where
                 } else {
                     PendingIdentityRejection::MissingUnverified
                 };
+                if let Some((_, handoff)) = &mut state.verbatim_command {
+                    *handoff = None;
+                }
                 resolved_plan = plan.clone();
                 resolved_plan.resume_session_id = None;
                 resolved_plan.fallback_prompt = None;
@@ -5789,6 +5834,9 @@ where
         };
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
+    if !mcp_capabilities(&init).0 {
+        state.question_mcp = None;
+    }
     let session_fields = state.build_session_mcp_fields(&init)?;
     let opened = open_session(conn, state, effective_plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
@@ -5811,8 +5859,11 @@ where
         });
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
-    let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
-    let prompt_blocks = build_verified_acp_prompt_blocks(
+    let (guarded_prompt, handoff) = state
+        .verbatim_command
+        .take()
+        .unwrap_or_else(|| (guard_non_user_slash_commands(&opened.prompt), None));
+    let mut prompt_blocks = build_verified_acp_prompt_blocks(
         &guarded_prompt,
         plan,
         caps.can_image_prompt,
@@ -5820,6 +5871,11 @@ where
         state.data_dir.as_deref(),
     )
     .await?;
+    if !opened.is_resumed()
+        && let Some(context) = handoff
+    {
+        prompt_blocks.push(json!({"type": "text", "text": escape_bare_slash_tokens(&context)}));
+    }
     if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
         conn.drain_buffered_notifications(guard.state).await?;
@@ -5987,7 +6043,7 @@ async fn run_agy_acp_turn_with_identity_guard(
         None,
         support,
         identity_guard,
-        None,
+        AcpActivity::default(),
         |_| {},
     )
     .await
@@ -6230,10 +6286,17 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
     }
 }
 
+#[derive(Default)]
+struct AcpActivity<'a> {
+    sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    input: Option<crate::providers::drivers::SessionTurnInput<'a>>,
+}
+
 pub(crate) async fn run_acp_turn_with_activity<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
     activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    input: Option<crate::providers::drivers::SessionTurnInput<'_>>,
     subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
@@ -6253,7 +6316,10 @@ where
                 None,
                 support,
                 None,
-                activity_sink,
+                AcpActivity {
+                    sink: activity_sink,
+                    input,
+                },
                 on_progress,
             )
             .await
@@ -6471,7 +6537,7 @@ where
         explicit_sandbox_config,
         sandbox_support,
         None,
-        None,
+        AcpActivity::default(),
         on_progress,
     )
     .await
@@ -6595,7 +6661,7 @@ async fn run_agy_acp_turn_inner<F>(
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
     identity_guard: Option<&AgyAcpIdentityGuard>,
-    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    activity: AcpActivity<'_>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -6612,6 +6678,19 @@ where
     };
     let profile = crate::agy_account::isolated_home(&command)
         .map_err(|err| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, err))?;
+    let AcpActivity {
+        sink: activity_sink,
+        input,
+    } = activity;
+    let team_turn_dir = input
+        .as_ref()
+        .and_then(|input| input.team_turn_dir.as_deref());
+    if team_turn_dir.is_some() && profile.is_some() {
+        return Err(CliTurnError::new(
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            "격리 계정에서는 턴별 팀 기록 폴더를 분리할 수 없습니다",
+        ));
+    }
     let mut connection_binding = binding_from_acp_command(
         &command,
         profile.as_deref(),
@@ -6740,6 +6819,7 @@ where
         || request.plan.lsp_bridge_mcp.is_some()
         || request.plan.inline_report_mcp.is_some()
         || request.plan.fallback_todo_mcp.is_some()
+        || request.plan.question_mcp.is_some()
         || request.plan.secret_request_mcp.is_some()
         || request.plan.external_mcp.as_deref().is_some_and(|ext| {
             ext.servers.iter().any(|srv| {
@@ -6767,7 +6847,27 @@ where
         .and_then(|host| host.data_dir.as_deref());
     let mut persistent_private_gemini_dir: Option<PathBuf> = None;
     let mut missing_private_chat_dir = false;
-    if is_sandboxed
+    if let Some(turn_dir) = team_turn_dir {
+        let data_dir = sandbox_data_dir
+            .filter(|_| is_sandboxed && !request.plan.private_store)
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    "팀 기록 폴더를 사용할 수 없습니다",
+                )
+            })?;
+        let settings = review_settings(&review_login_dirs(data_dir, None));
+        persistent_private_gemini_dir = Some(
+            crate::agy_account::prepare_private_gemini_dir(turn_dir, Some(&settings)).map_err(
+                |err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        err.to_string(),
+                    )
+                },
+            )?,
+        );
+    } else if is_sandboxed
         && profile.is_none()
         && !request.plan.private_store
         && let (Some(cid), Some(data_dir)) = (chat_id.as_deref(), sandbox_data_dir)
@@ -7025,7 +7125,9 @@ where
         }
     }
     let child_home = child_home(&command, request.clear_inherited_env);
-    let team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref())
+    let raw_team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref());
+    let team_brain = raw_team_brain
+        .clone()
         .filter(|_| !crate::mcp_schema_compat::is_class_b_disabled());
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
@@ -7089,12 +7191,27 @@ where
     state.activity_sink = activity_sink.map(ClearingActivitySink);
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
-    if SupportedProvider::Agy
-        .descriptor()
-        .team
-        .is_command(user_words(&effective_plan.prompt))
-    {
-        state.asked_for = AskedFor::Team;
+    state.roster_root = raw_team_brain;
+    match input.as_ref().map(|input| input.prompt) {
+        Some(crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(raw)) => {
+            state.verbatim_command = Some((
+                raw.to_owned(),
+                input
+                    .filter(|_| !history_blocked)
+                    .and_then(|i| i.command_handoff.map(str::to_owned)),
+            ));
+            state.asked_for = AskedFor::Team;
+        }
+        None if request
+            .plan
+            .provider
+            .descriptor()
+            .team
+            .is_command(user_words(&effective_plan.prompt)) =>
+        {
+            state.asked_for = AskedFor::Team;
+        }
+        _ => {}
     }
     state.record_root = team_brain.clone();
     if let Some(live) = request.live_progress {
@@ -7141,6 +7258,10 @@ where
     );
     state.fallback_todo_mcp = filter_sandbox_fallback_todo_mcp(
         request.plan.fallback_todo_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
+    state.question_mcp = filter_sandbox_work_items_mcp(
+        request.plan.question_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
     state.secret_request_mcp = filter_sandbox_secret_request_mcp(
@@ -7431,6 +7552,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -8172,6 +8294,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
@@ -12460,41 +12583,56 @@ done
                 .is_chat_history_blocked("chat-setup-mismatch")
         );
 
-        std::fs::write(&calls, "").expect("reset calls");
-        let mut cmd2 = Command::new(&script);
-        cmd2.args(AGY_ACP_ARGS);
-        let retry = run_agy_acp_turn(
-            cmd2,
-            AcpTurnRequest {
-                plan: &turn_plan,
-                cwd: &dir,
-                heartbeat_interval: Duration::from_secs(5),
-                usage_sink: None,
-                file_sink: None,
-                evidence_sink: None,
-                launch_gate: None,
-                cancel_rx: None,
-                tool_approval: None,
-                live_progress: None,
-                sandbox_host: None,
-                clear_inherited_env: false,
-                auth_records: &records,
-                chat_id: Some("chat-setup-mismatch".to_string()),
-                cli_process_tracker: None,
-                expected_session_identity: Some(expected),
-                disabled_providers: &[],
-            },
-            |_| {},
-        )
-        .await
-        .expect("retry opens fresh session without history");
-        assert_eq!(retry.parsed.text, "ok");
-        let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
-            .expect("read calls")
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(retry_calls, ["new"]);
+        for verbatim in [false, true] {
+            std::fs::write(&calls, "").expect("reset calls");
+            let mut cmd2 = Command::new(&script);
+            cmd2.args(AGY_ACP_ARGS);
+            let retry = run_acp_turn_with_activity(
+                cmd2,
+                AcpTurnRequest {
+                    plan: &turn_plan,
+                    cwd: &dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    launch_gate: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
+                    auth_records: &records,
+                    chat_id: Some("chat-setup-mismatch".to_string()),
+                    cli_process_tracker: None,
+                    expected_session_identity: Some(expected.clone()),
+                    disabled_providers: &[],
+                },
+                None,
+                verbatim.then_some(crate::providers::drivers::SessionTurnInput {
+                    prompt: crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(
+                        "/swarm retry",
+                    ),
+                    command_handoff: turn_plan.fallback_prompt.as_deref(),
+                    team_turn_dir: None,
+                }),
+                None,
+                |_| {},
+            )
+            .await
+            .expect("retry opens fresh session without history");
+            if verbatim {
+                assert_eq!(retry.reply, TurnReply::NoTeammates);
+            } else {
+                assert_eq!(retry.parsed.text, "ok");
+            }
+            let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
+                .expect("read calls")
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(retry_calls, ["new"]);
+        }
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 
@@ -15699,6 +15837,7 @@ for line in sys.stdin:
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            question_mcp: None,
             secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,

@@ -174,14 +174,66 @@ pub fn load_active_window_meta_and_generations(
     Ok((meta, generations))
 }
 
+pub fn window_is_current(
+    w: &RateLimitWindowRecord,
+    scope: &WindowScopeMeta,
+    now: DateTime<Utc>,
+) -> bool {
+    if scope.observed_at != w.observed_at
+        || scope.observation_source == RateLimitObservationSource::LegacyUnverified
+    {
+        return false;
+    }
+    if crate::providers::SupportedProvider::from_id(&w.provider)
+        .is_ok_and(crate::providers::SupportedProvider::manual_account_quota)
+    {
+        let cutoff = now - chrono::Duration::minutes(5);
+        if w.stale || w.status == "stale" {
+            return parse_rfc3339_utc(&w.observed_at).is_some_and(|dt| dt > cutoff);
+        }
+        return w
+            .resets_at
+            .as_deref()
+            .is_none_or(|raw| parse_rfc3339_utc(raw).is_some_and(|dt| dt > cutoff));
+    }
+    true
+}
+
+pub fn quota_identity_matches(
+    snapshot: Option<&crate::provider_secrets_store::AccountProbeSnapshot>,
+    generation: i64,
+    isolated: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    if isolated {
+        return crate::provider_headroom::verify_account_identity(snapshot, generation, now)
+            .is_ok();
+    }
+    snapshot.is_some_and(|s| {
+        s.auth_generation == Some(generation)
+            && s.verification_state.as_deref() == Some("verified")
+            && matches!(s.auth_state.as_str(), "ready" | "expiring")
+            && s.identity_subject
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            && s.identity_subject == s.bound_subject
+            && s.identity_org == s.bound_org
+            && s.login_expires_at
+                .as_deref()
+                .is_none_or(|raw| parse_rfc3339_utc(raw).is_some_and(|dt| dt > now))
+    })
+}
+
 pub fn peek_usage_snapshot(
     cache: &UsageQueryCache,
     data_dir: &Path,
     provider: &str,
     account_id: &str,
     auth_generation: i64,
+    org_id: Option<String>,
 ) -> Option<UsagePolicySnapshot> {
     let key = UsageCacheKey {
+        org_id,
         host_id: data_dir.display().to_string(),
         provider: normalize_provider_key(provider),
         account_id: account_id.to_string(),
@@ -191,7 +243,7 @@ pub fn peek_usage_snapshot(
     cache.peek(&key)
 }
 
-pub(crate) fn window_meta_lookup<'a>(
+pub fn window_meta_lookup<'a>(
     meta: &'a HashMap<(String, String, String), WindowScopeMeta>,
     window: &RateLimitWindowRecord,
 ) -> Option<&'a WindowScopeMeta> {

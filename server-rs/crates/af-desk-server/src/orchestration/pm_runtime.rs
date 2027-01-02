@@ -553,18 +553,8 @@ async fn add_plan_warnings(
     body: &StoredPlanBody,
 ) {
     if detail["state"] == "proposed" {
-        detail["warnings"] = json!(warnings.read(&check_providers(&body.slices)).await);
+        detail["warnings"] = json!(warnings.read(&body.slices).await);
     }
-}
-
-pub(super) fn check_providers(slices: &[PmPlanSlice]) -> Vec<String> {
-    slices
-        .iter()
-        .filter(|slice| slice.work.uses_checks())
-        .map(|slice| slice.provider.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 enum SliceBoardMatch<'a> {
@@ -3682,11 +3672,11 @@ impl PmMcpBackend for DeskPmBackend {
 
     fn plan_warnings(
         &self,
-        providers: Vec<String>,
+        slices: Vec<PmPlanSlice>,
     ) -> BoxBackendFuture<'_, Vec<serde_json::Value>> {
         Box::pin(async move {
             PlanWarnings::new(&self.db, &self.data_dir, &self.project_id)
-                .read(&providers)
+                .read(&slices)
                 .await
         })
     }
