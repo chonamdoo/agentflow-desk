@@ -491,7 +491,7 @@ struct TransitionDetector {
 }
 
 impl TransitionDetector {
-    fn retry_unowned(&mut self, project: &str, ids: Vec<NoticeId>) {
+    fn retry_unowned(&mut self, project: &str, ids: impl IntoIterator<Item = NoticeId>) {
         if let Some(seen) = self.unowned_seen.get_mut(project) {
             for id in ids {
                 seen.remove(&id);
@@ -627,7 +627,8 @@ async fn collect_board_notices(
             Err(err) => {
                 eprintln!("PM board reconciliation failed for {project}: {err}");
                 backoff.record(project.clone(), true);
-                coalescer.with_coalescer(|c| c.retain_projects(|pid| pid != project));
+                let discarded = coalescer.with_coalescer(|c| c.discard_project(&project));
+                detector.retry_unowned(&project, discarded);
                 continue;
             }
         };
@@ -773,15 +774,8 @@ fn group_notices(
 ) -> BTreeMap<String, RecipientNoticeGroup> {
     let mut groups = BTreeMap::<String, RecipientNoticeGroup>::new();
     let mut by_run = BTreeMap::<String, Vec<_>>::new();
-    let submitted: BTreeSet<_> = wake
-        .events
-        .iter()
-        .chain(&wake.latest_events)
-        .chain(wake.overflow_latest.values())
-        .map(|e| (&e.run_id, &e.to_state))
-        .collect();
     for ((label, run), board) in eligible {
-        if board.owner.is_some() || submitted.contains(&(&run, &label)) {
+        if board.owner.is_some() || wake.transition_ids.contains(&(label.clone(), run.clone())) {
             by_run.entry(run).or_default().push((label, board));
         }
     }
@@ -897,15 +891,7 @@ where
     })
     .await;
     let Ok((active, eligible)) = loaded else {
-        detector.retry_unowned(
-            project,
-            wake.events
-                .iter()
-                .chain(&wake.latest_events)
-                .chain(wake.overflow_latest.values())
-                .map(|e| (e.to_state.clone(), e.run_id.clone()))
-                .collect(),
-        );
+        detector.retry_unowned(project, wake.transition_ids);
         return (0, true);
     };
     let mut delivered = 0;
@@ -962,6 +948,7 @@ where
                 }
                 Err(err) => {
                     if P::is_role_session_archived_error(&err) {
+                        detector.retry_unowned(project, group.unowned);
                         continue;
                     }
                     if let Some((code, message)) = P::wake_error_pair(&err) {
@@ -1476,6 +1463,7 @@ mod tests {
             event_count: 1,
             events: Vec::new(),
             latest_events: Vec::new(),
+            transition_ids: BTreeSet::new(),
             overflow_runs: Vec::new(),
             overflow_latest: BTreeMap::new(),
             run_event_counts: BTreeMap::new(),
@@ -1498,12 +1486,48 @@ mod tests {
         )
         .await;
         assert_eq!(delivered, 1);
+        {
+            let deliveries = port.deliveries.lock().unwrap();
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].0, pm_session_id);
+            assert_eq!(deliveries[0].1, WakeProvenance::TransitionNotice);
+            assert!(!deliveries[0].2);
+            assert!(deliveries[0].3.contains("r-1 -> conflict"));
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let mut detector = TransitionDetector::default();
+        let mut snapshot = project_snapshot_from_board(&project_id, &BoardSnapshot::default());
+        assert!(detector.observe(&snapshot, start).is_empty());
+        snapshot.exceptions = vec![
+            exception(TriageCategory::Conflict, "run-1", "conflict"),
+            exception(TriageCategory::ReadyToMerge, "run-1", "ready"),
+        ];
+        let mut window =
+            super::super::wake_coalesce::WakeCoalescer::new(WakeCoalesceConfig::default());
+        let requests = detector.observe(&snapshot, start);
+        for request in &requests {
+            window.submit(request.clone());
+        }
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(window.contains_transition(&project_id, request.event.as_ref().unwrap()));
+        }
+        let before = deadline - Duration::from_secs(1);
+        assert!(window.flush_due(before).is_empty());
+        snapshot.exceptions.pop();
+        assert!(detector.observe(&snapshot, before).is_empty());
+        window.retain_transitions(&project_id, |event| event.to_state == "conflict");
+        assert_eq!(window.next_deadline(), Some(deadline));
+        let wakes = window.flush_due(deadline);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event_count, 1);
+        assert_eq!(deliver_transition_notices(&port, &db, wakes).await, 1);
         let deliveries = port.deliveries.lock().unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].0, pm_session_id);
-        assert_eq!(deliveries[0].1, WakeProvenance::TransitionNotice);
-        assert!(!deliveries[0].2);
-        assert!(deliveries[0].3.contains("r-1 -> conflict"));
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[1].0, pm_session_id);
+        assert!(deliveries[1].3.contains("run-1(->conflict)"));
+        assert!(!deliveries[1].3.contains("ready_to_merge"));
     }
 
     #[tokio::test]
@@ -1634,6 +1658,10 @@ mod tests {
             project_id: project_id.to_string(),
             provenance: CoalesceProvenance::TransitionNotice,
             event_count: events.len(),
+            transition_ids: events
+                .iter()
+                .map(|e| (e.to_state.clone(), e.run_id.clone()))
+                .collect(),
             events,
             latest_events,
             overflow_runs: Vec::new(),
