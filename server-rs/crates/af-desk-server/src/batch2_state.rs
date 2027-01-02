@@ -1142,21 +1142,33 @@ impl Batch2State {
             .map(|session| session.scope)
     }
 
-    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+    pub fn live_cds_mobile_device_ids(&self) -> std::collections::HashSet<String> {
         let now = Instant::now();
-        let mut ids: std::collections::HashSet<String> = {
-            let Ok(mut sessions) = self.mobile_sessions.lock() else {
-                return std::collections::HashSet::new();
-            };
-            self.prune_expired_sessions_locked(&mut sessions, now);
-            sessions.keys().cloned().collect()
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return std::collections::HashSet::new();
         };
-        if let Some(hub) = self.encrypted_remote_hub_handle()
-            && let Ok(guard) = hub.lock()
-        {
-            for session in guard.active_mobile_device_sessions(Self::current_unix_ms()) {
-                ids.insert(session.session_id);
-            }
+        self.prune_expired_sessions_locked(&mut sessions, now);
+        sessions.keys().cloned().collect()
+    }
+
+    pub fn live_encrypted_remote_mobile_device_ids(&self) -> Vec<String> {
+        let Some(hub) = self.encrypted_remote_hub_handle() else {
+            return Vec::new();
+        };
+        let Ok(guard) = hub.lock() else {
+            return Vec::new();
+        };
+        guard
+            .active_mobile_device_sessions(Self::current_unix_ms())
+            .into_iter()
+            .map(|session| session.session_id)
+            .collect()
+    }
+
+    pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids = self.live_cds_mobile_device_ids();
+        for id in self.live_encrypted_remote_mobile_device_ids() {
+            ids.insert(id);
         }
         ids
     }

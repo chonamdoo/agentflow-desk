@@ -3869,11 +3869,18 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
 
     let (mobile_hub, mobile_sessions) =
         af_desk_server::encrypted_remote_ingress::handshake_hub_and_sessions_for_test(
-            &[(
-                "phone-s2-a1",
-                af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD,
-                vec![PROJECT_ID.to_owned()],
-            )],
+            &[
+                (
+                    "phone-s2-a1",
+                    af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD,
+                    vec![PROJECT_ID.to_owned()],
+                ),
+                (
+                    "phone-empty-s2-a1",
+                    af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD,
+                    vec![],
+                ),
+            ],
             start,
         );
     let mobile_sess = mobile_sessions[0].1.clone();
@@ -3923,6 +3930,16 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
         .expect("encrypted remote phone should be visible to push/queue rosters");
     assert_eq!(resolved_mobile.allowed_project_ids, vec![PROJECT_ID]);
     assert!(resolved_mobile.project_scope_restricted);
+
+    let resolved_empty = state
+        .batch2_state
+        .verified_mobile_session_by_id("phone-empty-s2-a1")
+        .expect("restricted-empty remote phone should resolve");
+    assert!(resolved_empty.project_scope().is_restricted());
+    assert_eq!(
+        resolved_empty.project_scope(),
+        af_desk_server::approved_recall::RecallProjectScope::Projects(Vec::new())
+    );
 
     let (auth_st, auth_body) =
         remote_http(&state, &mobile_sess, Method::GET, "/api/auth/status", None).await;
@@ -3982,18 +3999,40 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
         .as_str()
         .expect("queued turnId")
         .to_owned();
+    let (q1_sender, q1_held): (Option<String>, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT sender_device_id, held_state FROM turns WHERE id = ?1",
+                [&q1_turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(q1_sender.as_deref(), Some("phone-s2-a1"));
+    assert_eq!(q1_held, None);
 
     db.with_conn(|conn| {
-        Ok(conn.execute(
+        conn.execute(
             "UPDATE turns SET status = 'completed', completed_at = ?1 WHERE id = 'turn-busy-s2-a1'",
             [now_iso],
-        )?)
+        )?;
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, kind, status, sender_device_id, started_at)
+             VALUES ('turn-q-ready-s2-a1', ?1, ?2, 'messages', 'queued', 'phone-s2-a1', ?3)",
+            af_desk_db::rusqlite::params![SESSION_ID, &thread_id, now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, kind, status, sender_device_id, started_at)
+             VALUES ('turn-q-downgrade-s2-a1', ?1, ?2, 'messages', 'queued', 'phone-s2-a1', ?3)",
+            af_desk_db::rusqlite::params![SESSION_ID, &thread_id, now_iso],
+        )?;
+        Ok(())
     })
     .unwrap();
     let live_standard = state.batch2_state.live_standard_mobile_device_ids();
     let (start_outcome, _) = db
         .start_queued_session_turn_checked(
-            (SESSION_ID, &thread_id, &q1_turn_id),
+            (SESSION_ID, &thread_id, "turn-q-ready-s2-a1"),
             false,
             &live_standard,
             false,
@@ -4005,20 +4044,7 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
         af_desk_db::held_queue::PreStartTurnOutcome::Ready,
         "active encrypted remote mobile queued turn must start instead of being held"
     );
-
-    let (q2_st, q2_body) = remote_http(
-        &state,
-        &mobile_sess,
-        Method::POST,
-        &format!("/api/sessions/{SESSION_ID}/messages"),
-        Some(&json!({ "text": "queued-from-remote-2", "whenBusy": "queue" })),
-    )
-    .await;
-    assert_eq!(q2_st, StatusCode::OK, "queue 2 body: {q2_body}");
-    let q2_turn_id = q2_body["turnId"]
-        .as_str()
-        .expect("queued turnId 2")
-        .to_owned();
+    let q2_turn_id = "turn-q-downgrade-s2-a1".to_owned();
 
     let mut bad_headers = HeaderMap::new();
     bad_headers.insert("content-type", "text/plain".parse().unwrap());
@@ -4065,6 +4091,122 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
 
     {
         let mut hub = state.encrypted_remote_hub.lock().unwrap();
+        hub.update_device_permissions_durable(
+            db,
+            af_desk_db::remote_trust::UpdateRemoteDevicePermissionsInput {
+                host_id: &mobile_host_id,
+                device_id: "phone-s2-a1",
+                permission_scope: "mobile:readonly",
+                allowed_project_ids: &[PROJECT_ID.to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: false,
+                actor: "owner-local",
+                now_ms: now_ms(),
+            },
+        )
+        .expect("downgrade remote phone to readonly");
+    }
+    let (downgrade_held_state, downgrade_held_reason): (Option<String>, Option<String>) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT held_state, held_reason FROM turns WHERE id = ?1",
+                [&q2_turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(downgrade_held_state.as_deref(), Some("held"));
+    assert_eq!(
+        downgrade_held_reason.as_deref(),
+        Some("phone_access_changed")
+    );
+    let device_state_after_downgrade: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT state FROM mobile_device_state WHERE device_id = 'phone-s2-a1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok())
+        })
+        .unwrap();
+    assert_ne!(
+        device_state_after_downgrade.as_deref(),
+        Some("revoked"),
+        "temporary permission downgrade must not permanently mark mobile_device_state revoked"
+    );
+
+    {
+        let mut hub = state.encrypted_remote_hub.lock().unwrap();
+        hub.update_device_permissions_durable(
+            db,
+            af_desk_db::remote_trust::UpdateRemoteDevicePermissionsInput {
+                host_id: &mobile_host_id,
+                device_id: "phone-s2-a1",
+                permission_scope:
+                    af_desk_server::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_STANDARD,
+                allowed_project_ids: &[PROJECT_ID.to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: false,
+                actor: "owner-local",
+                now_ms: now_ms(),
+            },
+        )
+        .expect("restore remote phone to standard");
+    }
+    assert!(
+        state
+            .batch2_state
+            .live_standard_mobile_device_ids()
+            .contains("phone-s2-a1")
+    );
+    let sender_dev = af_desk_db::held_queue::VerifiedSenderDevice {
+        device_id: "phone-s2-a1".to_owned(),
+        device_name: Some("phone-s2-a1".to_owned()),
+    };
+    let (queued_msg, _) = db
+        .enqueue_session_message_with_sender(
+            SESSION_ID,
+            &json!({ "text": "after-restore-queue" }),
+            Some("mobile:standard"),
+            &[],
+            Some(&sender_dev),
+            None,
+        )
+        .expect("restored remote phone must still be allowed to enqueue messages");
+
+    let (revoke_all_st, _) = owner_http(port, "DELETE", "/api/network/devices", None).await;
+    assert_eq!(revoke_all_st, StatusCode::OK);
+    let device_state_after_cds_revoke_all: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT state FROM mobile_device_state WHERE device_id = 'phone-s2-a1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok())
+        })
+        .unwrap();
+    assert_ne!(
+        device_state_after_cds_revoke_all.as_deref(),
+        Some("revoked"),
+        "CDS DELETE /api/network/devices must not poison encrypted remote device state"
+    );
+    let msg_held_after_cds_revoke_all: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT held_state FROM queued_messages WHERE id = ?1",
+                [&queued_msg.id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(msg_held_after_cds_revoke_all, None);
+
+    {
+        let mut hub = state.encrypted_remote_hub.lock().unwrap();
         hub.revoke_device_durable(db, "phone-s2-a1", "owner-local", now_ms())
             .expect("revoke remote phone");
     }
@@ -4089,8 +4231,8 @@ async fn issue_5336_s2_a1_caller_identity_non_json_fail_closed_and_read_only_sta
     let (held_state, held_reason): (Option<String>, Option<String>) = db
         .with_conn(|conn| {
             Ok(conn.query_row(
-                "SELECT held_state, held_reason FROM turns WHERE id = ?1",
-                [&q2_turn_id],
+                "SELECT held_state, held_reason FROM queued_messages WHERE id = ?1",
+                [&queued_msg.id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
         })

@@ -3231,7 +3231,7 @@ impl EncryptedRemoteSessionHub {
         }
         self.hydrate_from_durable_store(db, now_ms)?;
         if row.permission_scope != REMOTE_SCOPE_MOBILE_STANDARD {
-            db.disconnect_mobile_devices_and_hold(&[device_id])
+            db.hold_mobile_device_queued_work(&[device_id])
                 .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
         }
         Ok((row, invalidated))

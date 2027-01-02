@@ -201,10 +201,8 @@ pub(super) async fn phones_in_scope(
         .iter()
         .filter_map(|id| b2.verified_mobile_session_by_id(id))
         .map(|phone| {
-            (
-                phone.session_id,
-                RecallProjectScope::from_allowed(Some(phone.allowed_project_ids)),
-            )
+            let scope = phone.project_scope();
+            (phone.session_id, scope)
         })
         .collect();
     run_db(db, move |db| {

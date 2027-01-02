@@ -22,7 +22,6 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::approved_recall::RecallProjectScope;
 use crate::batch1_context::db_error_response;
 use crate::batch2_state::Batch2State;
 use crate::event_hub::Batch4State;
@@ -963,7 +962,7 @@ async fn phones_allowed_for_bot(
         let Some(phone) = b2.verified_mobile_session_by_id(&id) else {
             continue;
         };
-        let scope = RecallProjectScope::from_allowed(Some(phone.allowed_project_ids));
+        let scope = phone.project_scope();
         if scope.is_restricted() {
             limited.push((id, scope));
         } else {

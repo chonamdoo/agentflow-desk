@@ -6665,11 +6665,7 @@ fn build_ws_subagent_control(
         let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
             b2.verified_mobile_session_by_id(&sid)
                 .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
-                .map(|sess| {
-                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                        sess.allowed_project_ids,
-                    ))
-                })
+                .map(|sess| sess.project_scope())
         });
         return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
             coordinator,
@@ -6686,11 +6682,7 @@ fn build_ws_subagent_control(
         let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
             b2.verified_mobile_session_by_id(&sid)
                 .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
-                .map(|sess| {
-                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
-                        sess.allowed_project_ids,
-                    ))
-                })
+                .map(|sess| sess.project_scope())
         });
         return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
             coordinator,

@@ -4601,7 +4601,7 @@ async fn revoke_all_devices_and_hold_with_state(
                     }
                 }
             }
-            for id in state_cl.live_mobile_device_ids() {
+            for id in state_cl.live_cds_mobile_device_ids() {
                 if !id.trim().is_empty() {
                     id_set.insert(id);
                 }
@@ -4613,7 +4613,10 @@ async fn revoke_all_devices_and_hold_with_state(
                 }
             }
             let known_ids: Vec<String> = id_set.into_iter().collect();
-            held_changed = match db_cl.disconnect_all_mobile_devices_and_hold(&known_ids) {
+            let preserve_ids = state_cl.live_encrypted_remote_mobile_device_ids();
+            held_changed = match db_cl
+                .disconnect_all_mobile_devices_except_and_hold(&known_ids, &preserve_ids)
+            {
                 Ok(changed) => changed,
                 Err(err) => {
                     state_cl.record_expired_mobile_device_ids(pending_ids);
