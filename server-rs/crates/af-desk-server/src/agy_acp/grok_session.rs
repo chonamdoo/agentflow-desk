@@ -609,6 +609,7 @@ impl<F: FnMut(CliProgressSignal)> GrokTurn<F> {
             || !self.state.capture_updates
             || !self.comes_from_team(params)
             || self.state.touches_closed_login_dir(params)
+            || super::empty_plan_permission(tool_call)
             || is_interaction_tool_call(tool_call)
             || text_field(tool_call, "toolCallId").is_none();
         let baseline = if refused {
@@ -3118,6 +3119,22 @@ mod tests {
             .judge_permission(&json!(1), &params)
             .expect("must reject immediately");
         assert_eq!(outcome["optionId"], "deny");
+
+        let (_, _, mut bypass) = start(TurnPermissionPolicy::FullBypass, None, Path::new("/w"));
+        bypass.asks_user = false;
+        bypass.state.tool_profile = ToolProfile::WriteWorker;
+        bypass.state.capture_updates = true;
+        bypass.state.session_id = Some("lead".to_string());
+        for (name, expected) in [("think", "allow"), ("ExitPlanMode", "deny")] {
+            let mut request = params.clone();
+            request["toolCall"] = json!({
+                "toolCallId": "plan", "kind": "think", "name": name, "title": "검토", "rawInput": {}
+            });
+            let outcome = bypass
+                .judge_permission(&json!(4), &request)
+                .expect("decided");
+            assert_eq!(outcome["optionId"], expected, "{name}");
+        }
 
         let (_, _, mut unattended_turn) = start(
             TurnPermissionPolicy::UnattendedReject,

@@ -1622,7 +1622,7 @@ fn baseline_permission(
         .get("toolCallId")
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
-    if policy == TurnPermissionPolicy::UnattendedReject {
+    if policy == TurnPermissionPolicy::UnattendedReject || empty_plan_permission(tool_call) {
         return PermissionDecision::reject(params);
     }
     if profile == ToolProfile::NoTools {
@@ -1761,6 +1761,37 @@ fn baseline_permission(
     }
 }
 
+fn acp_tool_identity(tool_call: &Value) -> (&str, Option<&str>) {
+    let field = |key: &str| {
+        tool_call
+            .pointer(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let acp_kind = field("/kind");
+    let mcp_tool = field("/_meta/mcp/tool");
+    let name = field("/name");
+    let title = field("/title");
+    (
+        mcp_tool.or(name).or(title).or(acp_kind).unwrap_or_default(),
+        acp_kind,
+    )
+}
+
+fn empty_plan_permission(tool_call: &Value) -> bool {
+    let (name, kind) = acp_tool_identity(tool_call);
+    let input = &tool_call["rawInput"];
+    af_desk_db::validation::validate_plan_tool(name, kind, input).is_err()
+        || tool_call
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|declared| {
+                declared != name
+                    && af_desk_db::validation::validate_plan_tool(declared, None, input).is_err()
+            })
+}
+
 fn extract_acp_tool_approval_fields(
     request_id: &Value,
     tool_call: &Value,
@@ -1779,33 +1810,7 @@ fn extract_acp_tool_approval_fields(
     } else {
         format!("{req_id_str}:{tool_call_id}")
     };
-    let acp_kind = tool_call
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let mcp_tool = tool_call
-        .pointer("/_meta/mcp/tool")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let title = tool_call
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let name = tool_call
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let tool_name = mcp_tool
-        .or(title)
-        .or(name)
-        .or(acp_kind.as_deref())
-        .unwrap_or("")
-        .to_string();
+    let (tool_name, acp_kind) = acp_tool_identity(tool_call);
     let mut input_obj = match tool_call.get("rawInput") {
         Some(Value::Object(map)) => map.clone(),
         Some(other) if !other.is_null() => {
@@ -1821,7 +1826,12 @@ fn extract_acp_tool_approval_fields(
     {
         input_obj.insert("locations".to_string(), locs.clone());
     }
-    (unique_req_id, tool_name, acp_kind, Value::Object(input_obj))
+    (
+        unique_req_id,
+        tool_name.to_owned(),
+        acp_kind.map(str::to_owned),
+        Value::Object(input_obj),
+    )
 }
 
 /// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
@@ -3353,7 +3363,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     ) -> PermissionDecision {
         let policy = self.permission_policy;
         let tool_call = &params["toolCall"];
-        if self.touches_closed_login_dir(params) {
+        if self.touches_closed_login_dir(params) || empty_plan_permission(tool_call) {
             return PermissionDecision::reject(params);
         }
         if self.is_desk_mcp_permission(params) {

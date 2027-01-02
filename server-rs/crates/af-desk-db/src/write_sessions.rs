@@ -9499,6 +9499,11 @@ impl DeskDb {
                AND {} LIMIT 1",
             crate::read::inbox_in_allowed_projects(2)
         );
+        let resolve_sql = format!(
+            "SELECT kind, status, session_id, item_id, request_id, title FROM inbox_items \
+             WHERE id = ?1 AND (?3 IS NULL OR status = ?3) AND {}",
+            crate::read::inbox_in_allowed_projects(2)
+        );
         let update_sql = format!(
             "UPDATE inbox_items SET status = ?2, resolution = COALESCE(?3, resolution), \
              resolved_at = ?4, updated_at = ?5 WHERE id = ?1 AND (?6 IS NULL OR status = ?6) AND {}",
@@ -9517,6 +9522,27 @@ impl DeskDb {
                                 message: "Open session requests close only via POST /api/sessions/:id/respond"
                                     .to_string(),
                             });
+                        }
+                        if target_status == "resolved" {
+                            let mut stmt = tx.prepare_cached(&resolve_sql)?;
+                            let mut rows = stmt.query(params![item_id, allowed, current_status])?;
+                            if let Some(row) = rows.next()? {
+                                if row.get::<_, String>(0)? == "approval" {
+                                    af_desk_db_core::validation::validate_inbox_approval(
+                                        tx,
+                                        row.get::<_, Option<String>>(2)?.as_deref(),
+                                        row.get::<_, Option<String>>(3)?.as_deref(),
+                                        row.get::<_, Option<String>>(4)?.as_deref(),
+                                        &row.get::<_, String>(5)?,
+                                    )?;
+                                }
+                                if row.get::<_, String>(1)? == "dismissed" {
+                                    return Err(DbError::Conflict {
+                                        code: "request_already_settled",
+                                        message: "Dismissed inbox items must be restored before resolution".to_string(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
