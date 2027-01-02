@@ -20,6 +20,8 @@
 
 11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 병렬 Rust 편집 검증 기준과 일별 로컬 기록 조회 명령은 해당 절을 정본으로 따른다. 서버 전체 검증(`bash tools/server-tests.sh`), 에뮬레이터와 공유 자원 사용은 단독 실행한다.
 
+- 디자인 시안은 [Nara 작업 지침](docs/design/nara/AGENTS.md)을 따른다.
+
 ## 기계 강제 린트 포인터
 
 | 금지·불변식 영역 | 대체된 산문 규칙 | 강제 도구·게이트 위치 |

@@ -37,7 +37,7 @@ function compare(before, after) {
         continue;
       }
       for (const prefix of now.exclude_prefixes || []) {
-        if (!(spec.exclude_prefixes || []).some(old => prefix.startsWith(old))) reject(key+"."+prefix, "expanded exclude_prefixes");
+        if (!(spec.exclude_prefixes || []).some(old => prefix === old || prefix.startsWith(old+"/"))) reject(key+"."+prefix, "expanded exclude_prefixes");
       }
     }
   }

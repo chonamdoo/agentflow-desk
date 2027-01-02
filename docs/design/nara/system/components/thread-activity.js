@@ -53,12 +53,14 @@ const ThreadActivity = (() => {
   const task = "검색 속도 점검";
   const prompt = "검색 속도를 확인하고 느려진 구간을 알려 줘.";
   const workerRows = [
-    ["검색 시간 측정", "모아", 2, "진행 중", "3분", "지난주와 같은 조건으로 검색 시간을 재고 있어요."],
-    ["색인 갱신 확인", "두리", 6, "대기 중", "1분", "검색 시간 측정이 끝나면 시작해요."],
+    ["검색 시간 측정", "한결", 8, "진행 중", "3분", "지난주와 같은 조건으로 검색 시간을 재고 있어요."],
+    ["웹 호환성 검사", "보리", 15, "진행 중", "2분", "이전 버전에서 저장한 대화를 확인해요."],
+    ["색인 갱신 확인", "하루", 12, "대기 중", "1분", "검색 시간 측정이 끝나면 시작해요."],
   ];
   const previousRows = [
     ["검색 기록 비교", "두리", 6, "실패", "12:42", "비교할 기록을 읽을 수 없었어요."],
     ["최근 대화 점검", "모아", 2, "완료", "12:38", "최근 대화 8개를 확인했어요."],
+    ["제목 검색 점검", "보리", 15, "완료", "12:34", "제목 검색을 확인했어요."],
     ["환경 확인", "단비", 8, "완료", "12:30", "검색할 작업 공간에 연결했어요."],
   ];
   const requestText = sample => sample.action === "once"
@@ -229,8 +231,69 @@ const ThreadActivity = (() => {
     return h("div",{ref:viewRef,tabIndex:-1,className:"threadEventBody","data-state":action,
       "data-view":view || "default","aria-busy":action==="saving"},body);
   }
-  function Agents({model, standalone = false}) {
-    const {sample,agents:{history,state,all,selected},update} = model;
+  function AgentDetail({model, row, locked, close}) {
+    const [name, bot, preset, status, time, description] = row;
+    const [expanded, expand] = React.useState(false);
+    const [text, edit] = React.useState("");
+    const [elapsed, tick] = React.useState(0);
+    const [notice, notify] = React.useState("");
+    const minutes = parseInt(time,10) + Math.floor(elapsed/60);
+    const running = status === "진행 중";
+    const writable = running && !locked;
+    const {agents, update} = model;
+    const back = () => update({selected:null});
+    const commands = agents.commands?.[name] || [];
+    React.useEffect(() => {
+      if (!running) return;
+      const timer = setInterval(() => tick(seconds => seconds + 1), 1000);
+      return () => clearInterval(timer);
+    }, [running]);
+    const lines = name === "검색 시간 측정"
+      ? ["검색 기록 12건을 읽었어요.", "새 색인으로 같은 검색어를 다시 실행하고 있어요.", "응답 시간의 중앙값은 86ms예요. 이전 버전과 비교하고 있어요."]
+      : ["이전 버전의 대화 8개를 열었어요.", "제목과 날짜 표시를 확인하고 있어요.", "검색 결과에서 원래 대화로 이동하는지 확인하고 있어요."];
+    const action = (label, symbol, onClick) => h(NaraControls.Button,{title:label,"aria-label":label,onClick},symbol);
+    const body = h("section",{className:"threadAgentDetail","data-part":"agent-detail","aria-label":name},
+      h("header",null,action("에이전트 목록으로 돌아가기","←",back),h(BotFace,{preset}),
+        h("div",null,h("b",null,name),h("small",null,running ? "실행 중 · "+minutes+"분 "+elapsed%60+"초" : status+" · "+time)),
+        writable && action("중지","■",()=>update({stopped:[...(agents.stopped || []),name]})),
+        !expanded && action("전체 열기","↗",()=>expand(true)),
+        action("닫기","×",expanded ? ()=>expand(false) : ()=>{back();close?.();})),
+      h("div",{role:"log","aria-label":"실시간 작업 기록",className:"scroll"},
+        h("p",null,description),
+        running && lines.slice(0,1+Math.floor(elapsed/3)).map(line=>h("p",{key:line},line)),
+        commands.map((command,i)=>h("p",{key:i},"추가 지시 · ",command))),
+      writable ? h("div",{className:"agentCommand"},
+        notice && h("small",{role:"status"},notice),
+        h(NaraComposer,{theme:document.documentElement.dataset.theme,draft:text,write:edit,
+          label:"보내기",target:bot+"에게 추가 지시",placeholder:bot+"에게 추가 지시",disabled:!text.trim(),
+          open:tool=>notify(tool==="attach"?"이 작업에는 텍스트로 지시해 주세요.":"시안에서는 음성을 녹음하지 않아요."),
+          send:()=>{
+            update({commands:{...agents.commands,[name]:[...commands,text.trim()]}});
+            edit("");
+            notify("추가 지시를 보냈어요.");
+          }})) : h("small",null,"관찰 전용 · 작업 기록만 볼 수 있어요."));
+    return expanded ? h(ModalDialog,{label:name,cls:"agentExpanded",dismiss:()=>expand(false)},body) : body;
+  }
+  function Agents({model, standalone = false, blocked, close}) {
+    const {sample,agents:{history,state,all,selected,stopped=[],tab=history?1:0},update} = model;
+    const active = workerRows.filter(row=>!stopped.includes(row[0]));
+    const previous = [...workerRows.filter(row=>stopped.includes(row[0])).map(row=>[...row.slice(0,3),"중지",row[4],"작업을 중지했어요."]), ...previousRows];
+    const detail = [...active,...previous].find(row=>row[0]===selected);
+    if (detail && !state) return h(AgentDetail,{model,row:detail,close,locked:blocked || sample.locked || urlParams.has("readOnly")});
+    if (standalone && (!state || state==="unobservable")) {
+      const index = state ? 2 : tab;
+      const count = (rows,status) => rows.filter(row=>row[3]===status).length;
+      return h("section",{className:"threadWorkers agentList","aria-label":"작업 중인 에이전트"},
+        h("b",null,"작업 중인 에이전트"),
+        h(SegmentControl,{label:"작업 상태",labels:["활성","이전","관측 불가"],active:index,set:tab=>update({tab,state:null})}),
+        h("div",{className:"threadRule"},h("small",null,"진행 "+count(active,"진행 중")+" · 대기 "+count(active,"대기 중")),
+          h("small",null,"완료 "+count(previous,"완료")+" · ",h("span",{"data-result":"failed"},"실패 "+count(previous,"실패")))),
+        index===2 ? h("div",{role:"status"},"작업 상태를 불러오지 못했어요.",h(InlineActions,{kind:"retry",onPrimary:()=>update({state:null,tab:0})}))
+          : (index===0?active:previous).map(([name,bot,preset,status,time,description],i)=>h("div",{key:name},
+            h(SettingRow,{title:name,sub:[bot,status,time].join(" · "),art:h(BotFace,{preset}),next:true,
+              trigger:{"data-status":status},onClick:()=>update({selected:name})}),
+            i>0 && index===0 && h("small",null,description))));
+    }
     const title = "에이전트";
     if (state === "none") {
       if (!standalone) return null;
@@ -247,24 +310,20 @@ const ThreadActivity = (() => {
     }
     const agent = ([name,bot,preset,status,time,description],index) => {
       const taskTitle = sample.long && index===0 && status==="진행 중" ? "이전 배포와 현재 버전의 검색 결과 차이와 새로 생긴 문제점 정리" : name;
-      const open = name===selected;
-      return h(React.Fragment,{key:name},
-        h(SettingRow,{title:taskTitle,sub:bot+" · "+status+" "+time,
-          art:h(BotFace,{preset}),titlePolicy:"label",next:true,
-          trigger:{"aria-expanded":open,"aria-label":taskTitle+" · "+bot+" · "+status+" "+time,"data-status":status},
-          onClick:()=>update({selected:open?null:name})}),
-        open && h("div",{className:"threadAgentDetail"},
-          h("b",null,taskTitle), h("span",null,description)));
+      return h(SettingRow,{key:name,title:taskTitle,sub:bot+" · "+status+" "+time,
+        art:h(BotFace,{preset}),titlePolicy:"label",next:true,
+        trigger:{"aria-label":taskTitle+" · "+bot+" · "+status+" "+time,"data-status":status},
+        onClick:()=>update({selected:name})});
     };
-    const failures = previousRows.filter(item=>item[3]==="실패").length;
+    const failures = previous.filter(item=>item[3]==="실패").length;
     return h("section",{className:"railGroup threadWorkers","aria-label":title},
-      h("div",{className:"threadRule"},h("b",null,title),h("small",null,"진행 ",workerRows.filter(row=>row[3]==="진행 중").length,"명 · 대기 ",workerRows.filter(row=>row[3]==="대기 중").length,"명")),
-      workerRows.map(agent),
+      h("div",{className:"threadRule"},h("b",null,title),h("small",null,"진행 ",active.filter(row=>row[3]==="진행 중").length,"명 · 대기 ",active.filter(row=>row[3]==="대기 중").length,"명")),
+      active.map(agent),
       h(SettingRow,{title:"이전 작업",trigger:{"aria-expanded":history},
         onClick:()=>update({history:!history,all:false,selected:null})},
-        h("small",null,previousRows.length+"건 · ",h("span",{"data-result":"failed"},"실패 "+failures+"건"))),
+        h("small",null,previous.length+"건 · ",h("span",{"data-result":"failed"},"실패 "+failures+"건"))),
       history && h("div",{className:"threadPrevious"},
-        previousRows.slice(0,all?previousRows.length:2).map(agent),
+        previous.slice(0,all?previous.length:2).map(agent),
         !all && h(NaraFlows.Actions,{items:[["이전 작업 더 보기","more"]],go:()=>update({all:true})})));
   }
   function Panel({model,blocked}) {
@@ -278,7 +337,7 @@ const ThreadActivity = (() => {
           schedules.some(row=>row.action==="confirm") && h("small",null,"확인 전")),
         locked && h("small",{role:"status"},sample.locked || "연결이 끊겨 예약을 바꿀 수 없어요."),
         schedules.map(row=>h(Schedule,{key:row.id,row,locked}))),
-      h(Agents,{model}),
+      h(Agents,{model,blocked}),
       sample.deleting && !blocked && model.deletion !== "closed" &&
         h(NaraDeviceSettings.Confirm,{key:model.deletion,title:"대화와 예약을 함께 삭제할까요?",danger:true,
           label:"함께 삭제",close:()=>model.setDeletion("closed"),
@@ -337,7 +396,7 @@ const ThreadActivity = (() => {
       : st === "unsupported" ? "조회 불가"
       : st === "loading" ? "불러오는 중"
       : st === "none" ? "0명"
-      : "2/3 · 실패 1";
+      : (workerRows.length - (model.agents.stopped?.length || 0))+"명 · 실패 1";
     return { schedules: scheduleLabel, agents: agentLabel };
   }
   function Board() {

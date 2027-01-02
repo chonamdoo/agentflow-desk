@@ -127,12 +127,7 @@ function ComposerArea({
     e.jsxs("div", {
       className: "chat",
       children: [
-        bodySlot
-          ? e.jsx("div", {
-              className: "scroll",
-              children: e.jsx("article", { ref: mountBodySlot }),
-            })
-          : z && pmIllustration
+        z && pmIllustration
           ? e.jsx(PmHistory, { models, blocked:d })
           : z && conversationExample
           ? e.jsx(NaraFlows.Chat, { preview:l.skillPreview, messages:S, models, blocked:d })
@@ -488,4 +483,54 @@ function MobileThreadSheet({ tab: l, set: i, dismiss: r, blocked: c }) {
       }),
     ],
   });
+}
+
+function useEarlierTurns() {
+  const pages = [
+    ["검색이 느려진 시점을 확인해 줘.", "지난주 검색 기록과 비교할게요."],
+    ["대화 검색 속도를 개선하고 싶어.", "먼저 같은 조건에서 검색 시간을 재 볼게요."],
+  ];
+  const [count, setCount] = React.useState(0);
+  const [phase, setPhase] = React.useState("idle");
+  const pending = React.useRef(null);
+  const requests = React.useRef(0);
+  const anchor = React.useRef(null);
+  React.useEffect(() => () => clearTimeout(pending.current), []);
+  React.useLayoutEffect(() => {
+    if (!anchor.current) return;
+    const { log, top, height } = anchor.current;
+    log.scrollTop = top + log.scrollHeight - height;
+    anchor.current = null;
+  }, [count]);
+  const load = event => {
+    if (pending.current !== null || count === pages.length) return;
+    const log = event.currentTarget.closest(".historyWrap").querySelector(".historyLog");
+    requests.current++;
+    setPhase("loading");
+    pending.current = setTimeout(() => {
+      pending.current = null;
+      if (urlParams.get("historyCase") === "failure" && requests.current === 1) {
+        setPhase("failed");
+        return;
+      }
+      anchor.current = { log, top: log.scrollTop, height: log.scrollHeight };
+      setCount(count + 1);
+      setPhase(count + 1 === pages.length ? "end" : "success");
+    }, 650);
+  };
+  const labels = { idle: "이전 턴 더 보기", loading: "이전 턴을 불러오는 중...", failed: "불러오지 못했어요 · 다시 시도", success: "이전 턴 더 보기", end: "대화의 시작입니다" };
+  return {
+    control: e.jsx("div", {
+      className: "earlierTurns", "data-part": "earlier-turns", "data-state": phase, "data-requests": requests.current,
+      "aria-live": "polite",
+      children: e.jsx(NaraControls.Button, {
+        onClick: load, disabled: phase === "loading" || phase === "end", children: labels[phase],
+      }),
+    }),
+    messages: pages.slice(0, count).reverse().map(([question, answer]) =>
+      e.jsxs("div", { className: "turnPair", "data-part": "earlier-turn", children: [
+        e.jsx(SentMessage, { text: question }),
+        e.jsx("div", { className: "prose", children: answer }),
+      ] }, question)),
+  };
 }

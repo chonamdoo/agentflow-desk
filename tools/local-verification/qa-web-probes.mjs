@@ -142,7 +142,7 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }, shellF
       timeoutMs: 120_000,
       run: async signal => {
         const modes = []
-        if (shellChanged) modes.push('shell')
+        if (shellChanged) modes.push('shell', 'shellGeometry', 'shellStates', 'density')
         if (checkChanged) modes.push('pins', 'mirror')
         if (composerChanged) modes.push('composer')
         if (commonChanged) modes.push('common')

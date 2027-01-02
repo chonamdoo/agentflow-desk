@@ -14,7 +14,10 @@
 <iframe title="Nara 대화"></iframe>
 <script src="system/index.js"></script>
 <script>
-const params = new URLSearchParams({ screen: "pinned", mode: "overlay", botRoom: "1" });
+const params = new URLSearchParams({ screen: "pinned", mode: "overlay", botRoom: "1", usageState: "exhausted", updateState: "cli" });
+for (const [key, value] of new URLSearchParams(location.search)) {
+  if (["usageState", "updateState", "theme", "historyCase", "activityCase", "readOnly"].includes(key)) params.set(key, value);
+}
 const bodySlot = document.getElementById("body-slot");
 document.querySelector("iframe").srcdoc = NaraSystem.frame(params, { bodySlot });
 </script>

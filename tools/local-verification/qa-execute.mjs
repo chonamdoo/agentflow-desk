@@ -109,6 +109,15 @@ const designInputs = [
   'app/apps/web/src/styles/generated-spacing.css'
 ]
 const shellFiles = [
+  'docs/design/nara/check.mjs',
+  'docs/design/nara/gallery/styles/bots.css',
+  'docs/design/nara/gallery/styles/base.css',
+  'docs/design/nara/gallery/styles/settings.css',
+  'docs/design/nara/system/components/bot-workspace.css',
+  'docs/design/nara/system/components/usage-status.js',
+  'docs/design/nara/system/components/update-status.js',
+  'docs/design/nara/system/components/thread-activity.js',
+  'docs/design/nara/system/components/thread-activity.css',
   'docs/design/nara/template-slot.html',
   'docs/design/nara/composer.js',
   'docs/design/nara/system/index.js',
@@ -129,7 +138,6 @@ const shellFiles = [
 const designFiles = [
   ...shellFiles,
   'docs/design/nara/composer.css',
-  'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
   'docs/design/nara/common-parts.css',
