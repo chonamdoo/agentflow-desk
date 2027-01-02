@@ -3431,6 +3431,29 @@ const F16: [&str; 10] = [
 ];
 const INIT16: State16 = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
+fn seed_legacy_states(s: &State16, o: &mut Vec<Step<State16>>) {
+    let mut with_turn = *s;
+    with_turn[3] = 1;
+    with_turn[4] = 0;
+    o.push(Step {
+        label: "env:업그레이드 전 레거시 estop=1 DB의 미종결 턴 존재".to_string(),
+        kind: StepKind::Env,
+        target: Outcome::State(with_turn),
+    });
+
+    let mut with_appr = *s;
+    with_appr[3] = 3;
+    with_appr[4] = 0;
+    with_appr[5] = 2;
+    with_appr[6] = 0;
+    with_appr[7] = 2;
+    o.push(Step {
+        label: "env:업그레이드 전 레거시 estop=1 DB의 미소비 승인 대기자 존재".to_string(),
+        kind: StepKind::Env,
+        target: Outcome::State(with_appr),
+    });
+}
+
 #[derive(Clone, Copy)]
 struct Cfg16 {
     atomic_expiry_in_tx: bool,
@@ -3471,8 +3494,12 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
     ] = *s;
     let mut o = Vec::new();
 
+    if *s == INIT16 {
+        seed_legacy_states(s, &mut o);
+    }
+
     if legacy_estop == 1 && notify_pending == 0 && epoch < MAX_EPOCH16 {
-        if !c.atomic_expiry_in_tx && appr == 1 {
+        if !c.atomic_expiry_in_tx && matches!(appr, 1 | 2) {
             o.push(Step {
                 label: "db:분리 트랜잭션 결함(세대 무효화 커밋 후 대기 승인 미만료 노출)"
                     .to_string(),
@@ -3487,8 +3514,11 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
             t[1] = epoch + 1;
             t[2] = 1;
             t[8] = 0;
-            if appr == 1 {
+            if matches!(appr, 1 | 2) {
                 t[5] = 4;
+            }
+            if turn == 1 {
+                t[3] = 4;
             }
             o.push(Step {
                 label: "db:1회성 이행·복원 원자 커밋(legacy_estop=0·epoch+1·대기 승인 만료)"
@@ -3563,7 +3593,7 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
 
         let mut t = *s;
         t[2] = 0;
-        if appr == 4 && waiter == 1 {
+        if appr == 4 && matches!(waiter, 1 | 2) {
             t[7] = 0;
         }
         if turn == 3 && t[7] == 0 {
@@ -3581,7 +3611,7 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         t[2] = 0;
         t[8] = 0;
         if c.post_commit_notify_independent {
-            if appr == 4 && waiter == 1 {
+            if appr == 4 && matches!(waiter, 1 | 2) {
                 t[7] = 0;
             }
             if turn == 3 && t[7] == 0 {
@@ -3637,7 +3667,13 @@ fn trans16(s: &State16, c: &Cfg16) -> Vec<Step<State16>> {
         });
     }
 
-    if turn == 1 {
+    if turn == 1 && !c.turn_epoch_fence && legacy_estop == 1 {
+        o.push(Step {
+            label: "turn:세대 펜스 끔(레거시 정지 미이행 중 등록 통과)".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("I15 미이행 정지 중 턴이 실행 경계를 통과함"),
+        });
+    } else if turn == 1 {
         let blocked = legacy_estop == 1 || epoch != turn_ep;
         if c.turn_epoch_fence {
             let mut t = *s;
@@ -3823,9 +3859,7 @@ fn sinks16(s: &State16) -> Vec<&'static str> {
     if appr == 1 && appr_ep != epoch {
         bad.push("L4");
     }
-    if (legacy_estop == 1 && (restarted == 1 || matches!(turn, 1..=3) || waiter != 0))
-        || (appr == 4 && waiter != 0)
-    {
+    if (legacy_estop == 1 && (restarted == 1 || waiter != 0)) || (appr == 4 && waiter != 0) {
         bad.push("L5");
     }
     bad
@@ -3923,7 +3957,7 @@ fn main16(show: bool) -> bool {
                 ..Cfg16::default()
             },
             "도구 승인 소비 직전 세대 펜스 끔",
-            &["I19"],
+            &["I18", "I19"],
         ),
         (
             Cfg16 {
@@ -3931,7 +3965,7 @@ fn main16(show: bool) -> bool {
                 ..Cfg16::default()
             },
             "턴 실행 경계 세대 펜스 끔",
-            &["I16"],
+            &["I15", "I16"],
         ),
     ];
     let mut n = 0;

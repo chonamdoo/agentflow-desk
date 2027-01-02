@@ -443,10 +443,10 @@ QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 �
 1. **부팅 이행 순서**: 끊긴 턴 재시작 예약(`server-rs/crates/af-desk-db/src/migrate.rs:874`)보다 `finish_connection` 안에서 1회성 `desk_flags.estop` 이행을 **먼저** 실행한다.
 2. **복원 재기록 중지**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:2563-2592`)이 마이그레이션 뒤 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다.
 3. **세대 카운터 보존**: 활성 레거시 DB 이행·복원 시 `estop_epoch`를 단조 증가(+1)시키며 `0`으로 초기화하지 않는다.
-4. **무단 자동 실행 `0`회**: 이행 시 `estopped` 봇은 `paused`로 전환하고, `settings.automations.enabled = false`와 `automation_projects.enabled_override`를 정리하며, 팩토리 `autonomy_mode`는 `assisted`로 하향한다(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`). 대기 중인 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 옮겨 영구 잠금을 해소한다. 진행 중인 코딩 `af` run에는 `af abort`나 신호를 보내지 않는다(`M6`).
+4. **무단 자동 실행 `0`회**: 이행은 파일-DB **2단계 크래시 안전 순서**로 수행한다. ① `settings.json` 파일(`server-rs/crates/af-desk-db-base/src/settings.rs:4292`)에 `automations.enabled = false`를 먼저 원자적으로 저장·확정한 뒤, ② SQLite 트랜잭션에서 `desk_flags.estop`을 지운다(두 단계 사이 크래시·실패 시 다음 부팅에서 `desk_flags.estop`이 남아 멱등 재실행한다). 같은 트랜잭션에서 `estopped`와 `active` 봇을 모두 `paused`로 전환하고, `automation_schedules.enabled_override`는 `true` 덮어쓰기만 해제한다(명시적 `false` 덮어쓰기는 보존, `NULL` 일괄 초기화 금지, `server-rs/crates/af-desk-server/src/automation_engine.rs:714-728`). 팩토리 `autonomy_mode`는 `assisted`로 하향하고(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`), 대기 중인 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 옮겨 영구 잠금을 해소한다. 진행 중인 코딩 `af` run에는 `af abort`나 신호를 보내지 않는다(`M6`).
 5. **폐기 쓰기 API 계약**: `POST /api/bots/estop`, `POST /api/bots/estop/release-challenge`는 전환 기간 동안 인증 뒤 본문과 무관하게 `410 Gone` (`code: "estop_retired"`)을 반환하며 요청 본문의 `active`/`estopEpoch`를 해제·권한으로 해석하지 않는다(`R1`).
-6. **임시 읽기 호환 조건**: `GET /api/bots/status`의 임시 `estop: false` 호환은 1회성 이행이 실제로 성공한 뒤에만 반환한다. 이행 실패·미실행 시 `false`로 답하지 않고 롤백·기동 실패 처리한다(`M5`).
-7. **독립 안전장치 보존**: 위 §11.1의 독립 안전장치와 `stop_decision` 판정 순서(`host_boot_hold` > `scope_paused` > `project_paused`)는 그대로 유지한다.
+6. **임시 읽기 호환 조건**: `GET /api/bots/status`의 임시 `estop: false` 호환은 1회성 이행이 실제로 성공한 뒤에만 반환한다. 이행 전·실패 시 `false`로 답하지 않고 롤백·기동 실패 처리한다(`M5`).
+7. **독립 안전장치 보존**: 위 §11.1의 독립 안전장치와 `stop_decision` 판정 순서(`host_boot_hold` > `scope_paused` > `project_paused`; `settings.automations.enabled = false`는 자동화 종류의 `scope_paused`로 합산)는 그대로 유지한다.
 
 ### 11.3 5-PR 전환 및 Unship 조건
 
@@ -460,6 +460,6 @@ QA 정책에서 이 ADR이 그대로 쓰는 원칙은 둘이다. QA 결과는 �
 
 - **호환 이행 함수 Unship 조건**: 지원하는 최소 업그레이드 시작 버전이 PR 3 이상이 되면 부팅 1회성 이행 경로를 제거한다. 오래된 백업 복원을 계속 지원하는 동안 복원 정화 경로는 유지한다.
 - **형식 모델 검증**:
-  - `design/model/src/bin/abort_model/estop_retirement.rs` (`M1`–`M6`, `R1`, 도달 가능성 `6/6`, 변이 검출 `12/12`)
-  - `design/model/src/bin/policy_model/estop_retirement.rs` (`P1_POST`, `P_AUTO`, `P_ORDER`, 도달 가능성 `5/5`, 변이 검출 `6/6`)
+  - `design/model/src/bin/abort_model/estop_retirement.rs` (`M1`–`M6`, `M_OVR`, `R1`, 도달 가능성 `8/8`, 변이 검출 `20/20`)
+  - `design/model/src/bin/policy_model/estop_retirement.rs` (실행 종류 9종, `P1_POST`, `P_AUTO`, `P_ORDER`, 입력 `144`, 도달 가능성 `5/5`, 변이 검출 `6/6`)
   - 기존 `policy_model.rs` 공개 심볼은 `server-rs/crates/af-protocol/tests/policy_model_correspondence.rs`가 직접 `include!`하므로 PR 4까지 호환 유지한다.

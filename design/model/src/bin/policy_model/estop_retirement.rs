@@ -1,17 +1,25 @@
 use std::collections::BTreeSet;
 
-const KIND_CHAT: u8 = 0;
-const KIND_BOT: u8 = 1;
-const KIND_AUTOMATION: u8 = 2;
-const KIND_ROLE: u8 = 3;
-const KIND_FACTORY: u8 = 4;
+const KIND_SESSION: u8 = 0;
+const KIND_BOT_TURN: u8 = 1;
+const KIND_ROOM: u8 = 2;
+const KIND_ROUTINE: u8 = 3;
+const KIND_AUTOMATION: u8 = 4;
+const KIND_WORKFLOW_STEP: u8 = 5;
+const KIND_ROLE_TURN: u8 = 6;
+const KIND_FACTORY: u8 = 7;
+const KIND_BLACK_BOX: u8 = 8;
 
-const KINDS: [u8; 5] = [
-    KIND_CHAT,
-    KIND_BOT,
+const KINDS: [u8; 9] = [
+    KIND_SESSION,
+    KIND_BOT_TURN,
+    KIND_ROOM,
+    KIND_ROUTINE,
     KIND_AUTOMATION,
-    KIND_ROLE,
+    KIND_WORKFLOW_STEP,
+    KIND_ROLE_TURN,
     KIND_FACTORY,
+    KIND_BLACK_BOX,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,7 +28,6 @@ enum Decision {
     DenyBootHold,
     DenyScopePause,
     DenyProjectPause,
-    DenyAutomationOff,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +42,7 @@ struct Input {
 #[derive(Clone, Copy, Debug, Default)]
 struct Cfg {
     skip_boot_hold: bool,
-    scope_pause_routine_only: bool,
+    scope_pause_bot_only: bool,
     automation_skips_stop: bool,
     project_pause_skipped: bool,
     automation_off_ignored: bool,
@@ -46,33 +53,32 @@ fn decide_stop(c: &Cfg, inp: &Input) -> Decision {
     if c.automation_skips_stop && inp.kind == KIND_AUTOMATION {
         return Decision::Allow;
     }
-    if c.order_swapped && inp.boot_hold && inp.scope_pause {
+    let effective_scope_pause = inp.scope_pause
+        || (inp.kind == KIND_AUTOMATION && !inp.automation_on && !c.automation_off_ignored);
+    if c.order_swapped && inp.boot_hold && effective_scope_pause {
         return Decision::DenyScopePause;
     }
     if inp.boot_hold && !c.skip_boot_hold {
         return Decision::DenyBootHold;
     }
-    if inp.scope_pause && (!c.scope_pause_routine_only || inp.kind == KIND_BOT) {
+    if effective_scope_pause && (!c.scope_pause_bot_only || inp.kind == KIND_BOT_TURN) {
         return Decision::DenyScopePause;
     }
     if inp.project_pause && !c.project_pause_skipped {
         return Decision::DenyProjectPause;
     }
-    if inp.kind == KIND_AUTOMATION && !inp.automation_on && !c.automation_off_ignored {
-        return Decision::DenyAutomationOff;
-    }
     Decision::Allow
 }
 
 fn expected_stop(inp: &Input) -> Decision {
+    let effective_scope_pause =
+        inp.scope_pause || (inp.kind == KIND_AUTOMATION && !inp.automation_on);
     if inp.boot_hold {
         Decision::DenyBootHold
-    } else if inp.scope_pause {
+    } else if effective_scope_pause {
         Decision::DenyScopePause
     } else if inp.project_pause {
         Decision::DenyProjectPause
-    } else if inp.kind == KIND_AUTOMATION && !inp.automation_on {
-        Decision::DenyAutomationOff
     } else {
         Decision::Allow
     }
@@ -101,26 +107,30 @@ fn evaluate_all(c: &Cfg) -> (usize, BTreeSet<&'static str>, BTreeSet<&'static st
                         if got != want {
                             if want == Decision::DenyBootHold && got == Decision::DenyScopePause {
                                 viols.insert("P_ORDER");
-                            } else if want == Decision::DenyAutomationOff {
+                            } else if kind == KIND_AUTOMATION && !automation_on && !scope_pause {
                                 viols.insert("P_AUTO");
                             } else {
                                 viols.insert("P1_POST");
                             }
                         }
-                        if !boot_hold && !scope_pause && !project_pause && kind == KIND_CHAT {
-                            if got == Decision::Allow {
-                                goals.insert("normal_chat_allowed");
-                            }
+                        if !boot_hold
+                            && !scope_pause
+                            && !project_pause
+                            && kind == KIND_SESSION
+                            && got == Decision::Allow
+                        {
+                            goals.insert("normal_session_allowed");
                         }
                         if boot_hold && got == Decision::DenyBootHold {
-                            goals.insert("boot_hold_denies_all");
+                            goals.insert("boot_hold_denies_all_9_kinds");
                         }
                         if !boot_hold && scope_pause && got == Decision::DenyScopePause {
-                            goals.insert("scope_pause_denies");
+                            goals.insert("scope_pause_denies_all_9_kinds");
                         }
                         if !boot_hold
                             && !scope_pause
                             && project_pause
+                            && (kind != KIND_AUTOMATION || automation_on)
                             && got == Decision::DenyProjectPause
                         {
                             goals.insert("project_pause_denies");
@@ -130,9 +140,9 @@ fn evaluate_all(c: &Cfg) -> (usize, BTreeSet<&'static str>, BTreeSet<&'static st
                             && !project_pause
                             && !automation_on
                             && kind == KIND_AUTOMATION
-                            && got == Decision::DenyAutomationOff
+                            && got == Decision::DenyScopePause
                         {
-                            goals.insert("automation_off_denies_only_automation");
+                            goals.insert("automation_off_folds_into_scope_paused");
                         }
                     }
                 }
@@ -145,20 +155,20 @@ fn evaluate_all(c: &Cfg) -> (usize, BTreeSet<&'static str>, BTreeSet<&'static st
 
 pub(super) fn check() -> bool {
     println!(
-        "== #5237 E-Stop 폐기 후 독립 정지 결정표 (host_boot_hold·scope·project·automations) =="
+        "== #5237 E-Stop 폐기 후 독립 정지 결정표 9종 (host_boot_hold > scope_paused > project_paused) =="
     );
     let (base_inputs, base_viols, base_goals) = evaluate_all(&Cfg::default());
     let mut ok = base_viols.is_empty();
     println!(
-        "설계(estop 제거 후 stop_decision)  입력 {base_inputs}  반례 {}",
+        "설계(estop 제거 후 stop_decision 9종)  입력 {base_inputs}  반례 {}",
         base_viols.len()
     );
     let expected_goals = [
-        "normal_chat_allowed",
-        "boot_hold_denies_all",
-        "scope_pause_denies",
+        "normal_session_allowed",
+        "boot_hold_denies_all_9_kinds",
+        "scope_pause_denies_all_9_kinds",
         "project_pause_denies",
-        "automation_off_denies_only_automation",
+        "automation_off_folds_into_scope_paused",
     ];
     let mut reached = 0usize;
     for g in expected_goals {
@@ -185,9 +195,9 @@ pub(super) fn check() -> bool {
             "P1_POST",
         ),
         (
-            "scope_pause를 봇에만 적용",
+            "scope_pause를 BotTurn에만 적용",
             Cfg {
-                scope_pause_routine_only: true,
+                scope_pause_bot_only: true,
                 ..Cfg::default()
             },
             "P1_POST",
@@ -209,7 +219,7 @@ pub(super) fn check() -> bool {
             "P1_POST",
         ),
         (
-            "settings.automations.enabled=false 무시",
+            "settings.automations.enabled=false의 scope_paused 합산 누락",
             Cfg {
                 automation_off_ignored: true,
                 ..Cfg::default()
@@ -217,7 +227,7 @@ pub(super) fn check() -> bool {
             "P_AUTO",
         ),
         (
-            "boot_hold와 scope_pause 순서 뒤바뀜",
+            "host_boot_hold와 scope_paused 순서 뒤바뀜",
             Cfg {
                 order_swapped: true,
                 ..Cfg::default()

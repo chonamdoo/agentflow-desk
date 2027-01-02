@@ -1,10 +1,11 @@
 use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
 const PHASE_PRE_BOOT: i32 = 0;
-const PHASE_MIGRATED: i32 = 1;
-const PHASE_RESTORING: i32 = 2;
-const PHASE_READY: i32 = 3;
-const PHASE_FAILED: i32 = 4;
+const PHASE_SETTINGS_SAVED: i32 = 1;
+const PHASE_MIGRATED: i32 = 2;
+const PHASE_RESTORING: i32 = 3;
+const PHASE_READY: i32 = 4;
+const PHASE_FAILED: i32 = 5;
 
 const VAL_NUMERIC_1: i32 = 1;
 const VAL_STR_TRUE: i32 = 2;
@@ -32,6 +33,10 @@ const SLICE_PENDING: i32 = 1;
 const SLICE_CLOSED_KEEP_ROW: i32 = 2;
 const SLICE_DELETED_OPEN: i32 = 3;
 
+const OVERRIDE_NULL: i32 = 0;
+const OVERRIDE_TRUE: i32 = 1;
+const OVERRIDE_FALSE: i32 = 2;
+
 const STATUS_UNAVAILABLE: i32 = 0;
 const STATUS_FALSE: i32 = 1;
 const STATUS_TRUE: i32 = 2;
@@ -46,20 +51,23 @@ const F_TURN: usize = 6;
 const F_BOT: usize = 7;
 const F_ROOM: usize = 8;
 const F_AUTO_ON: usize = 9;
-const F_OVERRIDE_ON: usize = 10;
+const F_OVERRIDE: usize = 10;
 const F_FACTORY: usize = 11;
 const F_SLICE: usize = 12;
-const F_STATUS: usize = 13;
-const F_AUTO_STARTS: usize = 14;
-const F_AF_ABORT: usize = 15;
-const F_CHAT_OK: usize = 16;
-const F_WAS_ACTIVE: usize = 17;
-const F_WRITE_410: usize = 18;
-const F_CLEAN_MUTATED: usize = 19;
+const F_PENDING_AUTO: usize = 13;
+const F_STATUS: usize = 14;
+const F_AUTO_STARTS: usize = 15;
+const F_AF_ABORT: usize = 16;
+const F_CHAT_OK: usize = 17;
+const F_WAS_ACTIVE: usize = 18;
+const F_FROM_RESTORE: usize = 19;
+const F_WRITE_410: usize = 20;
+const F_CLEAN_MUTATED: usize = 21;
+const F_FALSE_OVR_CLEARED: usize = 22;
 
-type State = [i32; 20];
+type State = [i32; 23];
 
-const FIELDS: [&str; 20] = [
+const FIELDS: [&str; 23] = [
     "phase",
     "legacy_estop",
     "val_kind",
@@ -70,16 +78,19 @@ const FIELDS: [&str; 20] = [
     "bot",
     "room",
     "auto_on",
-    "override_on",
+    "override",
     "factory",
     "slice",
+    "pending_auto",
     "status",
     "auto_starts",
     "af_abort",
     "chat_ok",
     "was_active",
+    "from_restore",
     "write_410",
     "clean_mutated",
+    "false_ovr_cleared",
 ];
 
 const INIT: State = [
@@ -93,10 +104,13 @@ const INIT: State = [
     BOT_ACTIVE,
     ROOM_IDLE,
     0,
-    0,
+    OVERRIDE_NULL,
     FACTORY_ASSISTED,
     SLICE_NONE,
+    0,
     STATUS_UNAVAILABLE,
+    0,
+    0,
     0,
     0,
     0,
@@ -113,12 +127,20 @@ struct Cfg {
     release_bots_to_active: bool,
     only_match_numeric_one: bool,
     skip_override_clear: bool,
+    clear_false_override: bool,
+    db_cleared_before_settings_file: bool,
+    skip_auto_on_disable: bool,
+    skip_factory_downgrade: bool,
+    skip_pending_auto_expire: bool,
+    skip_turn_close: bool,
     factory_uses_kill_switch: bool,
     delete_swarm_slices: bool,
     leave_room_estopped: bool,
     false_ready_on_failure: bool,
+    early_false_before_ready: bool,
     write_api_accepts_200: bool,
     reset_epoch_to_zero: bool,
+    migrate_clean_db_bug: bool,
 }
 
 fn check_state(s: &State) -> Option<&'static str> {
@@ -131,8 +153,10 @@ fn check_state(s: &State) -> Option<&'static str> {
     let auto_starts = s[F_AUTO_STARTS];
     let af_abort = s[F_AF_ABORT];
     let was_active = s[F_WAS_ACTIVE];
+    let from_restore = s[F_FROM_RESTORE];
     let write_410 = s[F_WRITE_410];
     let clean_mutated = s[F_CLEAN_MUTATED];
+    let false_ovr_cleared = s[F_FALSE_OVR_CLEARED];
 
     if af_abort != 0 {
         return Some("M6");
@@ -142,24 +166,28 @@ fn check_state(s: &State) -> Option<&'static str> {
         return Some("R1");
     }
 
+    if false_ovr_cleared != 0 {
+        return Some("M_OVR");
+    }
+
     if epoch < init_epoch {
         return Some("M3");
+    }
+
+    if phase != PHASE_READY && status == STATUS_FALSE {
+        return Some("M5");
     }
 
     if phase == PHASE_READY && (legacy != 0 || room == ROOM_ESTOPPED) {
         return Some("M1");
     }
 
-    if phase == PHASE_READY && was_active == 1 && epoch <= init_epoch {
+    if phase == PHASE_READY && (was_active == 1 || from_restore == 1) && epoch <= init_epoch {
         return Some("M3");
     }
 
-    if phase == PHASE_READY && was_active == 0 && clean_mutated != 0 {
+    if phase == PHASE_READY && was_active == 0 && from_restore == 0 && clean_mutated != 0 {
         return Some("M4");
-    }
-
-    if phase == PHASE_FAILED && status == STATUS_FALSE {
-        return Some("M5");
     }
 
     if was_active == 1 && auto_starts > 0 {
@@ -185,11 +213,7 @@ fn apply_retirement(s: &State, c: &Cfg, active_input: bool) -> State {
     let mut t = *s;
     t[F_WAS_ACTIVE] = i32::from(active_input);
     let recognized_active = if active_input {
-        if c.only_match_numeric_one && s[F_VAL_KIND] != VAL_NUMERIC_1 {
-            false
-        } else {
-            true
-        }
+        !(c.only_match_numeric_one && s[F_VAL_KIND] != VAL_NUMERIC_1)
     } else {
         false
     };
@@ -197,13 +221,13 @@ fn apply_retirement(s: &State, c: &Cfg, active_input: bool) -> State {
     if recognized_active {
         if c.reset_epoch_to_zero {
             t[F_EPOCH] = 0;
-        } else if !c.restore_drops_epoch_bump {
+        } else if !(s[F_FROM_RESTORE] == 1 && c.restore_drops_epoch_bump) {
             t[F_EPOCH] = s[F_EPOCH] + 1;
         }
-        if t[F_TURN] == TURN_AF_RUNNING {
+        if t[F_TURN] == TURN_AF_RUNNING && !c.skip_turn_close {
             t[F_TURN] = TURN_CLOSED_POLICY_STOP;
         }
-        if t[F_BOT] == BOT_ESTOPPED {
+        if matches!(t[F_BOT], BOT_ESTOPPED | BOT_ACTIVE) {
             t[F_BOT] = if c.release_bots_to_active {
                 BOT_ACTIVE
             } else {
@@ -213,11 +237,16 @@ fn apply_retirement(s: &State, c: &Cfg, active_input: bool) -> State {
         if t[F_ROOM] == ROOM_ESTOPPED && !c.leave_room_estopped {
             t[F_ROOM] = ROOM_HALTED_LOOP;
         }
-        t[F_AUTO_ON] = 0;
-        if !c.skip_override_clear {
-            t[F_OVERRIDE_ON] = 0;
+        if !c.skip_auto_on_disable {
+            t[F_AUTO_ON] = 0;
         }
-        if t[F_FACTORY] == FACTORY_AUTO {
+        if t[F_OVERRIDE] == OVERRIDE_TRUE && !c.skip_override_clear {
+            t[F_OVERRIDE] = OVERRIDE_NULL;
+        } else if t[F_OVERRIDE] == OVERRIDE_FALSE && c.clear_false_override {
+            t[F_OVERRIDE] = OVERRIDE_NULL;
+            t[F_FALSE_OVR_CLEARED] = 1;
+        }
+        if t[F_FACTORY] == FACTORY_AUTO && !c.skip_factory_downgrade {
             if c.factory_uses_kill_switch {
                 t[F_FACTORY] = FACTORY_ABORTED_KILL;
                 t[F_AF_ABORT] = 1;
@@ -232,18 +261,30 @@ fn apply_retirement(s: &State, c: &Cfg, active_input: bool) -> State {
                 SLICE_CLOSED_KEEP_ROW
             };
         }
+        if t[F_PENDING_AUTO] == 1 && !c.skip_pending_auto_expire {
+            t[F_PENDING_AUTO] = 0;
+        }
         t[F_LEGACY_ESTOP] = 0;
     } else if !active_input {
         if s[F_ROOM] == ROOM_ESTOPPED && !c.leave_room_estopped {
             t[F_ROOM] = ROOM_HALTED_LOOP;
         }
-        if s[F_PHASE] == PHASE_RESTORING && !c.restore_drops_epoch_bump {
+        if s[F_FROM_RESTORE] == 1 {
             if c.reset_epoch_to_zero {
                 t[F_EPOCH] = 0;
-            } else {
+            } else if !c.restore_drops_epoch_bump {
                 t[F_EPOCH] = s[F_EPOCH] + 1;
             }
-        } else if s[F_PHASE] == PHASE_PRE_BOOT && c.reset_epoch_to_zero {
+            if t[F_OVERRIDE] == OVERRIDE_FALSE && c.clear_false_override {
+                t[F_OVERRIDE] = OVERRIDE_NULL;
+                t[F_FALSE_OVR_CLEARED] = 1;
+            }
+        } else if c.migrate_clean_db_bug {
+            t[F_BOT] = BOT_PAUSED;
+            t[F_AUTO_ON] = 0;
+            t[F_FACTORY] = FACTORY_ASSISTED;
+            t[F_CLEAN_MUTATED] = 1;
+        } else if c.reset_epoch_to_zero {
             t[F_EPOCH] = 0;
             t[F_CLEAN_MUTATED] = 1;
         }
@@ -257,13 +298,17 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     let mut out = Vec::new();
     let phase = s[F_PHASE];
 
-    if phase == PHASE_PRE_BOOT && s[F_VAL_KIND] == 0 && s[F_EPOCH] == 1 && s[F_INIT_EPOCH] == 1 {
+    if phase == PHASE_PRE_BOOT && s[F_VAL_KIND] == 0 && s[F_FROM_RESTORE] == 0 {
         let mut clean = *s;
         clean[F_VAL_KIND] = -1;
+        clean[F_BOT] = BOT_ACTIVE;
+        clean[F_AUTO_ON] = 1;
+        clean[F_OVERRIDE] = OVERRIDE_FALSE;
+        clean[F_FACTORY] = FACTORY_AUTO;
+        clean[F_PENDING_AUTO] = 1;
         push(&mut out, "env:clean_db_estop_0", StepKind::Env, clean);
 
-        let mut clean_room = *s;
-        clean_room[F_VAL_KIND] = -1;
+        let mut clean_room = clean;
         clean_room[F_ROOM] = ROOM_ESTOPPED;
         push(
             &mut out,
@@ -273,28 +318,44 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         );
 
         for vk in [VAL_NUMERIC_1, VAL_STR_TRUE, VAL_STR_ON] {
-            let mut act = *s;
-            act[F_LEGACY_ESTOP] = 1;
-            act[F_VAL_KIND] = vk;
-            act[F_WAS_ACTIVE] = 1;
-            act[F_TURN] = TURN_AF_RUNNING;
-            act[F_BOT] = BOT_ESTOPPED;
-            act[F_ROOM] = ROOM_ESTOPPED;
-            act[F_AUTO_ON] = 1;
-            act[F_OVERRIDE_ON] = 1;
-            act[F_FACTORY] = FACTORY_AUTO;
-            act[F_SLICE] = SLICE_PENDING;
-            let lbl = match vk {
-                VAL_NUMERIC_1 => "env:legacy_db_value_1",
-                VAL_STR_TRUE => "env:legacy_db_value_true",
-                _ => "env:legacy_db_value_on",
-            };
-            push(&mut out, lbl, StepKind::Env, act);
+            for bot in [BOT_ESTOPPED, BOT_ACTIVE] {
+                for ovr in [OVERRIDE_TRUE, OVERRIDE_FALSE] {
+                    let mut act = *s;
+                    act[F_LEGACY_ESTOP] = 1;
+                    act[F_VAL_KIND] = vk;
+                    act[F_WAS_ACTIVE] = 1;
+                    act[F_TURN] = TURN_AF_RUNNING;
+                    act[F_BOT] = bot;
+                    act[F_ROOM] = ROOM_ESTOPPED;
+                    act[F_AUTO_ON] = 1;
+                    act[F_OVERRIDE] = ovr;
+                    act[F_FACTORY] = FACTORY_AUTO;
+                    act[F_SLICE] = SLICE_PENDING;
+                    act[F_PENDING_AUTO] = 1;
+                    push(
+                        &mut out,
+                        &format!("env:legacy_db_vk={vk}_bot={bot}_ovr={ovr}"),
+                        StepKind::Env,
+                        act,
+                    );
+                }
+            }
         }
         return out;
     }
 
     if phase == PHASE_PRE_BOOT {
+        if c.early_false_before_ready {
+            let mut bad = *s;
+            bad[F_STATUS] = STATUS_FALSE;
+            push(
+                &mut out,
+                "fault:early_status_false_pre_boot",
+                StepKind::Prog,
+                bad,
+            );
+        }
+
         if c.repair_before_retire && s[F_TURN] == TURN_AF_RUNNING {
             let mut rep = *s;
             rep[F_TURN] = TURN_RESTART_SCHEDULED;
@@ -307,14 +368,39 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             );
         }
 
-        let active_input = s[F_LEGACY_ESTOP] == 1;
-        let migrated = apply_retirement(s, c, active_input);
-        push(
-            &mut out,
-            "prog:finish_connection_retire_before_repair",
-            StepKind::Prog,
-            migrated,
-        );
+        if s[F_LEGACY_ESTOP] == 1 {
+            if c.db_cleared_before_settings_file {
+                let mut rev = apply_retirement(s, c, true);
+                rev[F_AUTO_ON] = 1;
+                rev[F_PHASE] = PHASE_MIGRATED;
+                push(
+                    &mut out,
+                    "fault:db_cleared_before_settings_file_crash",
+                    StepKind::Prog,
+                    rev,
+                );
+            } else {
+                let mut saved = *s;
+                saved[F_PHASE] = PHASE_SETTINGS_SAVED;
+                if !c.skip_auto_on_disable {
+                    saved[F_AUTO_ON] = 0;
+                }
+                push(
+                    &mut out,
+                    "prog:step1_settings_json_automations_false",
+                    StepKind::Prog,
+                    saved,
+                );
+            }
+        } else {
+            let migrated = apply_retirement(s, c, false);
+            push(
+                &mut out,
+                "prog:finish_connection_clean_boot",
+                StepKind::Prog,
+                migrated,
+            );
+        }
 
         let mut fail = *s;
         fail[F_PHASE] = PHASE_FAILED;
@@ -331,14 +417,47 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         );
     }
 
+    if phase == PHASE_SETTINGS_SAVED {
+        let mut retry = *s;
+        retry[F_PHASE] = PHASE_PRE_BOOT;
+        push(
+            &mut out,
+            "env:crash_between_settings_and_db_idempotent_retry",
+            StepKind::Env,
+            retry,
+        );
+
+        let migrated = apply_retirement(s, c, true);
+        push(
+            &mut out,
+            "prog:step2_sqlite_tx_retire_before_repair",
+            StepKind::Prog,
+            migrated,
+        );
+
+        let mut fail = *s;
+        fail[F_PHASE] = PHASE_FAILED;
+        fail[F_STATUS] = if c.false_ready_on_failure {
+            STATUS_FALSE
+        } else {
+            STATUS_UNAVAILABLE
+        };
+        push(
+            &mut out,
+            "env:step2_db_tx_failed_estop_retained",
+            StepKind::Env,
+            fail,
+        );
+    }
+
     if phase == PHASE_MIGRATED {
-        if s[F_LEGACY_ESTOP] == 1 && s[F_TURN] == TURN_AF_RUNNING {
+        if s[F_TURN] == TURN_AF_RUNNING {
             let mut rep = *s;
             rep[F_TURN] = TURN_RESTART_SCHEDULED;
             rep[F_AUTO_STARTS] += 1;
             push(
                 &mut out,
-                "prog:repair_sees_unretired_turn",
+                "prog:migrate_rs_874_repairs_open_turn",
                 StepKind::Prog,
                 rep,
             );
@@ -353,12 +472,42 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 started,
             );
         }
-        if s[F_WAS_ACTIVE] == 1 && s[F_OVERRIDE_ON] == 1 {
+        if s[F_WAS_ACTIVE] == 1 && s[F_AUTO_ON] == 1 {
             let mut fired = *s;
             fired[F_AUTO_STARTS] += 1;
             push(
                 &mut out,
-                "prog:automation_override_bypasses_disable",
+                "prog:automations_enabled_fires_after_migration",
+                StepKind::Prog,
+                fired,
+            );
+        }
+        if s[F_WAS_ACTIVE] == 1 && s[F_OVERRIDE] == OVERRIDE_TRUE {
+            let mut fired = *s;
+            fired[F_AUTO_STARTS] += 1;
+            push(
+                &mut out,
+                "prog:automation_schedule_override_bypasses_disable",
+                StepKind::Prog,
+                fired,
+            );
+        }
+        if s[F_WAS_ACTIVE] == 1 && s[F_FACTORY] == FACTORY_AUTO {
+            let mut fired = *s;
+            fired[F_AUTO_STARTS] += 1;
+            push(
+                &mut out,
+                "prog:factory_autonomy_starts_after_migration",
+                StepKind::Prog,
+                fired,
+            );
+        }
+        if s[F_WAS_ACTIVE] == 1 && s[F_PENDING_AUTO] == 1 {
+            let mut fired = *s;
+            fired[F_AUTO_STARTS] += 1;
+            push(
+                &mut out,
+                "prog:pending_resume_or_handoff_fires",
                 StepKind::Prog,
                 fired,
             );
@@ -403,18 +552,22 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             );
         }
 
-        if s[F_BACKUP_ESTOP] == 0 && s[F_EPOCH] < 3 {
+        if s[F_FROM_RESTORE] == 0 && s[F_EPOCH] < 3 {
             let mut restore_on = *s;
             restore_on[F_PHASE] = PHASE_RESTORING;
+            restore_on[F_FROM_RESTORE] = 1;
             restore_on[F_BACKUP_ESTOP] = 1;
+            restore_on[F_VAL_KIND] = VAL_NUMERIC_1;
+            restore_on[F_TURN] = TURN_NONE;
             restore_on[F_INIT_EPOCH] = s[F_EPOCH];
             restore_on[F_WAS_ACTIVE] = 1;
-            restore_on[F_BOT] = BOT_ESTOPPED;
+            restore_on[F_BOT] = BOT_ACTIVE;
             restore_on[F_ROOM] = ROOM_ESTOPPED;
             restore_on[F_AUTO_ON] = 1;
-            restore_on[F_OVERRIDE_ON] = 1;
+            restore_on[F_OVERRIDE] = OVERRIDE_TRUE;
             restore_on[F_FACTORY] = FACTORY_AUTO;
             restore_on[F_SLICE] = SLICE_PENDING;
+            restore_on[F_PENDING_AUTO] = 1;
             restore_on[F_STATUS] = STATUS_UNAVAILABLE;
             push(
                 &mut out,
@@ -425,10 +578,19 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
 
             let mut restore_off = *s;
             restore_off[F_PHASE] = PHASE_RESTORING;
+            restore_off[F_FROM_RESTORE] = 1;
             restore_off[F_BACKUP_ESTOP] = 0;
+            restore_off[F_VAL_KIND] = -1;
+            restore_off[F_TURN] = TURN_NONE;
             restore_off[F_INIT_EPOCH] = s[F_EPOCH];
             restore_off[F_WAS_ACTIVE] = 0;
+            restore_off[F_BOT] = BOT_ACTIVE;
             restore_off[F_ROOM] = ROOM_ESTOPPED;
+            restore_off[F_AUTO_ON] = 1;
+            restore_off[F_OVERRIDE] = OVERRIDE_FALSE;
+            restore_off[F_FACTORY] = FACTORY_ASSISTED;
+            restore_off[F_SLICE] = SLICE_NONE;
+            restore_off[F_PENDING_AUTO] = 0;
             restore_off[F_STATUS] = STATUS_UNAVAILABLE;
             push(
                 &mut out,
@@ -452,6 +614,20 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
             StepKind::Prog,
             t,
         );
+
+        let mut fail = *s;
+        fail[F_PHASE] = PHASE_FAILED;
+        fail[F_STATUS] = if c.false_ready_on_failure {
+            STATUS_FALSE
+        } else {
+            STATUS_UNAVAILABLE
+        };
+        push(
+            &mut out,
+            "env:restore_sanitize_failed_rollback",
+            StepKind::Env,
+            fail,
+        );
     }
 
     out
@@ -462,7 +638,7 @@ fn sinks(_s: &State) -> Vec<&'static str> {
 }
 
 pub(super) fn check(trace: bool) -> bool {
-    println!("== #5237 E-Stop 전면 폐기: 1회성 부팅 이행·복원 정화·410 계약 모델 ==");
+    println!("== #5237 E-Stop 전면 폐기: 2단계 부팅 이행·복원 정화·410 계약 모델 ==");
     let base = explore(
         INIT,
         &Cfg::default(),
@@ -472,9 +648,9 @@ pub(super) fn check(trace: bool) -> bool {
         None::<fn(&State) -> &'static str>,
         None::<fn(&State) -> bool>,
     );
-    let props = ["M1", "M2", "M3", "M4", "M5", "M6", "R1"];
+    let props = ["M1", "M2", "M3", "M4", "M5", "M6", "M_OVR", "R1"];
     let mut allok = report(
-        "설계(7대 안전 불변식 + 410 폐기 응답)",
+        "설계(7대 안전 불변식 + 2단계 저장 + 410 폐기 응답)",
         &base,
         &FIELDS,
         true,
@@ -483,29 +659,46 @@ pub(super) fn check(trace: bool) -> bool {
     );
 
     type Goal = (&'static str, fn(&State) -> bool);
-    let goals: [Goal; 6] = [
+    let goals: [Goal; 8] = [
         ("active_db_migrated_and_chat_open", |s| {
             s[F_PHASE] == PHASE_READY
                 && s[F_WAS_ACTIVE] == 1
+                && s[F_FROM_RESTORE] == 0
                 && s[F_LEGACY_ESTOP] == 0
                 && s[F_BOT] == BOT_PAUSED
                 && s[F_ROOM] == ROOM_HALTED_LOOP
                 && s[F_AUTO_ON] == 0
-                && s[F_OVERRIDE_ON] == 0
+                && s[F_OVERRIDE] == OVERRIDE_NULL
                 && s[F_FACTORY] == FACTORY_ASSISTED
                 && s[F_SLICE] == SLICE_CLOSED_KEEP_ROW
+                && s[F_PENDING_AUTO] == 0
                 && s[F_CHAT_OK] == 1
                 && s[F_EPOCH] > s[F_INIT_EPOCH]
         }),
-        ("clean_db_boot_preserves_epoch_and_bots", |s| {
+        (
+            "explicit_false_override_preserved_on_active_migration",
+            |s| {
+                s[F_PHASE] == PHASE_READY
+                    && s[F_WAS_ACTIVE] == 1
+                    && s[F_OVERRIDE] == OVERRIDE_FALSE
+                    && s[F_FALSE_OVR_CLEARED] == 0
+            },
+        ),
+        ("clean_db_boot_preserves_state_and_epoch", |s| {
             s[F_PHASE] == PHASE_READY
                 && s[F_WAS_ACTIVE] == 0
+                && s[F_FROM_RESTORE] == 0
                 && s[F_BOT] == BOT_ACTIVE
+                && s[F_AUTO_ON] == 1
+                && s[F_FACTORY] == FACTORY_AUTO
                 && s[F_EPOCH] == s[F_INIT_EPOCH]
                 && s[F_CLEAN_MUTATED] == 0
         }),
         ("legacy_estopped_room_unlocked_on_clean_db", |s| {
-            s[F_PHASE] == PHASE_READY && s[F_WAS_ACTIVE] == 0 && s[F_ROOM] == ROOM_HALTED_LOOP
+            s[F_PHASE] == PHASE_READY
+                && s[F_WAS_ACTIVE] == 0
+                && s[F_FROM_RESTORE] == 0
+                && s[F_ROOM] == ROOM_HALTED_LOOP
         }),
         ("migration_failure_rolls_back_without_false", |s| {
             s[F_PHASE] == PHASE_FAILED && s[F_STATUS] == STATUS_UNAVAILABLE
@@ -515,8 +708,16 @@ pub(super) fn check(trace: bool) -> bool {
         }),
         ("restore_active_backup_sanitized_epoch_bumped", |s| {
             s[F_PHASE] == PHASE_READY
+                && s[F_FROM_RESTORE] == 1
                 && s[F_BACKUP_ESTOP] == 1
                 && s[F_LEGACY_ESTOP] == 0
+                && s[F_EPOCH] > s[F_INIT_EPOCH]
+        }),
+        ("restore_clean_backup_still_bumps_epoch", |s| {
+            s[F_PHASE] == PHASE_READY
+                && s[F_FROM_RESTORE] == 1
+                && s[F_BACKUP_ESTOP] == 0
+                && s[F_WAS_ACTIVE] == 0
                 && s[F_EPOCH] > s[F_INIT_EPOCH]
         }),
     ];
@@ -550,7 +751,7 @@ pub(super) fn check(trace: bool) -> bool {
             "M1",
         ),
         (
-            "F6 복원 세대 증가 누락",
+            "F6 정상/활성 복원 세대 증가 누락",
             Cfg {
                 restore_drops_epoch_bump: true,
                 ..Cfg::default()
@@ -558,7 +759,7 @@ pub(super) fn check(trace: bool) -> bool {
             "M3",
         ),
         (
-            "F3 estopped 봇을 active로 해제",
+            "F3 estopped/active 봇을 active로 유지",
             Cfg {
                 release_bots_to_active: true,
                 ..Cfg::default()
@@ -574,9 +775,57 @@ pub(super) fn check(trace: bool) -> bool {
             "M1",
         ),
         (
-            "automation_projects.enabled_override 정리 누락",
+            "automation_schedules.enabled_override=true 정리 누락",
             Cfg {
                 skip_override_clear: true,
+                ..Cfg::default()
+            },
+            "M2",
+        ),
+        (
+            "automation_schedules.enabled_override=false를 NULL로 초기화",
+            Cfg {
+                clear_false_override: true,
+                ..Cfg::default()
+            },
+            "M_OVR",
+        ),
+        (
+            "2단계 순서 역전(DB 먼저 삭제 → settings.json 쓰기 실패)",
+            Cfg {
+                db_cleared_before_settings_file: true,
+                ..Cfg::default()
+            },
+            "M2",
+        ),
+        (
+            "settings.automations.enabled=false 저장 누락",
+            Cfg {
+                skip_auto_on_disable: true,
+                ..Cfg::default()
+            },
+            "M2",
+        ),
+        (
+            "팩토리 autonomy_mode assisted 하향 누락",
+            Cfg {
+                skip_factory_downgrade: true,
+                ..Cfg::default()
+            },
+            "M2",
+        ),
+        (
+            "대기 한도 재개·재시작 이어 하기·핸드오프 만료 누락",
+            Cfg {
+                skip_pending_auto_expire: true,
+                ..Cfg::default()
+            },
+            "M2",
+        ),
+        (
+            "실행 중 턴 policy_stop 종결 누락(migrate.rs:874 재예약)",
+            Cfg {
+                skip_turn_close: true,
                 ..Cfg::default()
             },
             "M2",
@@ -606,9 +855,17 @@ pub(super) fn check(trace: bool) -> bool {
             "M1",
         ),
         (
-            "이행 실패 시 status.estop=false 허위 보고",
+            "이행/복원 실패 시 status.estop=false 허위 보고",
             Cfg {
                 false_ready_on_failure: true,
+                ..Cfg::default()
+            },
+            "M5",
+        ),
+        (
+            "이행 완료 전 status.estop=false 조기 노출",
+            Cfg {
+                early_false_before_ready: true,
                 ..Cfg::default()
             },
             "M5",
@@ -628,6 +885,14 @@ pub(super) fn check(trace: bool) -> bool {
                 ..Cfg::default()
             },
             "M3",
+        ),
+        (
+            "깨끗한 estop=0 DB에 이행을 잘못 적용",
+            Cfg {
+                migrate_clean_db_bug: true,
+                ..Cfg::default()
+            },
+            "M4",
         ),
     ];
 
