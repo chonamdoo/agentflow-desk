@@ -98,6 +98,7 @@ export const CapabilityId = z.enum([
   "sessions.limit_resume_policy",
   "sessions.limit_reset_notify",
   "sessions.schedules",
+  "sessions.agents",
   "sessions.completion_checks",
   "sessions.inline_reports",
   "sessions.results",

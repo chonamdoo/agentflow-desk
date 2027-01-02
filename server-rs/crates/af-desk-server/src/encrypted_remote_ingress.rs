@@ -929,7 +929,13 @@ fn is_standard_remote_route(method: &Method, parts: &[&str], is_read: bool) -> b
         ["", "api", "sessions", sid, "diff"] => {
             is_safe_single_segment(sid) && (is_read || *method == Method::POST)
         }
-        ["", "api", "sessions", sid, "items" | "events" | "artifacts"]
+        [
+            "",
+            "api",
+            "sessions",
+            sid,
+            "items" | "events" | "artifacts" | "agents",
+        ]
         | ["", "api", "sessions", sid, "git", "status"] => is_read && is_safe_single_segment(sid),
         [
             "",

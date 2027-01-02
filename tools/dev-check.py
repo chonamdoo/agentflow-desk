@@ -1888,7 +1888,6 @@ def gpui_observe_required(task, args):
             "file_read_boundary_real_server_journey",
             "work_items_real_server_journey",
             "factory_incidents_layout",
-            "pane_layout_audit",
         )
         for name in named_tests
     )

@@ -35,6 +35,7 @@ pub mod derived_sessions;
 pub mod direct_api_binding;
 pub mod direct_api_ledger;
 pub mod doctor_probe;
+pub mod estop_retirement;
 pub mod external_paired_bots;
 pub mod factory;
 pub mod factory_duration;
@@ -406,35 +407,38 @@ fn expire_pending_session_tool_approvals_on_estop_adapter(
     Ok(ids)
 }
 
+pub(crate) fn bots_deps(
+    protected_login_dirs: Option<af_desk_db_core::ProtectedLoginDirs>,
+) -> af_desk_db_bots::BotsDeps {
+    af_desk_db_bots::BotsDeps {
+        get_inbox_item: read::get_inbox_item_on_conn,
+        get_session: af_desk_db_sessions::session_read::get_session_on_conn,
+        bot_runtime_selection: direct_api_binding::bot_runtime_selection_on_conn,
+        is_provider_disabled: settings::is_provider_disabled,
+        read_disabled_providers: settings::read_disabled_providers,
+        tombstone_if_purging: storage_maintenance::tombstone_if_bot_conversation_purging,
+        reject_personal_action:
+            personal_connections::actions::reject_personal_action_for_approval_on_tx,
+        apply_work_answer: pm_swarm::work::apply_work_answer_on_conn,
+        work_request_prefix: WORK_REQUEST_PREFIX,
+        invalidate_personal_definition: bot_workflows::personal::invalidate_definition,
+        evaluate_af_delegation_policy: rooms::evaluate_af_delegation_policy_on_conn,
+        spill_oversized_tool_events: history_paging::spill_oversized_tool_events_on_conn,
+        stop_limit_resumes_on_estop: limit_resume::stop_limit_resumes_on_estop_on_conn,
+        record_stop_for_estop: record_stop_for_estop_adapter,
+        revoke_pending_personal_actions_on_estop:
+            personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx,
+        expire_pending_session_tool_approvals_on_estop:
+            expire_pending_session_tool_approvals_on_estop_adapter,
+        sync_item_search_by_id: write_sessions::sync_item_search_by_id_on_conn,
+        verify_connector_owner: personal_connections::verify_connector_owner,
+        protected_login_dirs,
+    }
+}
+
 impl DeskDb {
     pub(crate) fn bots(&self) -> af_desk_db_bots::BotsDb<'_> {
-        af_desk_db_bots::BotsDb::new(
-            &self.handle,
-            af_desk_db_bots::BotsDeps {
-                get_inbox_item: read::get_inbox_item_on_conn,
-                get_session: af_desk_db_sessions::session_read::get_session_on_conn,
-                bot_runtime_selection: direct_api_binding::bot_runtime_selection_on_conn,
-                is_provider_disabled: settings::is_provider_disabled,
-                read_disabled_providers: settings::read_disabled_providers,
-                tombstone_if_purging: storage_maintenance::tombstone_if_bot_conversation_purging,
-                reject_personal_action:
-                    personal_connections::actions::reject_personal_action_for_approval_on_tx,
-                apply_work_answer: pm_swarm::work::apply_work_answer_on_conn,
-                work_request_prefix: WORK_REQUEST_PREFIX,
-                invalidate_personal_definition: bot_workflows::personal::invalidate_definition,
-                evaluate_af_delegation_policy: rooms::evaluate_af_delegation_policy_on_conn,
-                spill_oversized_tool_events: history_paging::spill_oversized_tool_events_on_conn,
-                stop_limit_resumes_on_estop: limit_resume::stop_limit_resumes_on_estop_on_conn,
-                record_stop_for_estop: record_stop_for_estop_adapter,
-                revoke_pending_personal_actions_on_estop:
-                    personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx,
-                expire_pending_session_tool_approvals_on_estop:
-                    expire_pending_session_tool_approvals_on_estop_adapter,
-                sync_item_search_by_id: write_sessions::sync_item_search_by_id_on_conn,
-                verify_connector_owner: personal_connections::verify_connector_owner,
-                protected_login_dirs: self.protected_login_dirs,
-            },
-        )
+        af_desk_db_bots::BotsDb::new(&self.handle, bots_deps(self.protected_login_dirs))
     }
 }
 pub use write::CreateQaRequestOutcome;

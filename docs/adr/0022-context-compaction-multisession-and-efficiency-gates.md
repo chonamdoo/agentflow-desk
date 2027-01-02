@@ -1,6 +1,6 @@
 # ADR-0022: 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책
 
-> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. G7 행이 인용한 TS CLI `bots-commands.ts`와 `backup-sqlite-sanitize-p45.ts`도 함께 지워졌다. 현재 위치는 같은 행이 인용한 Rust 쓰기 경로 `af-desk-db-bots/src/write_bots.rs`(`set_estop`), `routes_batch3/bots_platform.rs`, `features/realtime/mcp_endpoint.rs`, `host_adopt.rs`다. 오프라인 백업 정제의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. G7 행이 인용한 TS CLI `bots-commands.ts`와 `backup-sqlite-sanitize-p45.ts`도 함께 지워졌다. 현재 위치는 같은 행이 인용한 Rust 쓰기 경로 `af-desk-db-bots/src/write_bots.rs`(`set_estop`), `routes_batch3/bots_platform.rs`, `features/realtime/mcp_endpoint.rs`, `host_adopt.rs`다. 오프라인 백업 정제의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다. *(또한 `estop` 전역 정지·`R3-5`·`G7`은 2027-01-02 `#5237`·`ADR-0035 §11`으로 전역 E-Stop이 폐기되어 역사 기록이다.)*
 
 - **상태**: 채택 (Accepted)
 - **날짜**: 2026-12-04
@@ -8,7 +8,7 @@
 - **적용 범위**: `server-rs` (`af-desk-db`, `af-desk-server`), Mac GPUI (`desk-protocol`, `desk-gpui`), `app/apps/web`
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0015`](0015-prompt-cache-and-context.md), [`ADR-0016`](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md), [`ADR-0017`](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md), [`ADR-0020`](0020-production-runtime-stability-and-release-verification.md), [`ADR-0021`](0021-bot-and-room-deep-drill-policy.md)
 
-**결정 한 줄:** `main@7476533df` 4대 영역 감사·적대적 교차 검토·선결 게이트(G1–G9) 실측을 바탕으로, **Class A 영구 코어**(정직한 단일 턴 컨텍스트 텔레메트리, `/compact` 중단 턴 상태 정확성, 그룹방 예산 강제, `/side-chat`·`/review` fail-closed 안전 경계)와 **Class B 삭제 가능한 하네스**(엄격한 Claude `auto` 거절 단기 캐시, `[Turn Context]` 동일 일자 중복 생략)만 즉시 실행하고, 미검증 전송·격리·원장 의미 전환 항목은 G1–G9 재개 조건 하에 보류하며, 공유 워크트리 다중 쓰기 탭과 `estop` 폴링 전면 교체는 비권장(기각)으로 고정한다.
+**결정 한 줄:** `main@7476533df` 4대 영역 감사·적대적 교차 검토·선결 게이트(G1–G9) 실측을 바탕으로, **Class A 영구 코어**(정직한 단일 턴 컨텍스트 텔레메트리, `/compact` 중단 턴 상태 정확성, 그룹방 예산 강제, `/side-chat`·`/review` fail-closed 안전 경계)와 **Class B 삭제 가능한 하네스**(엄격한 Claude `auto` 거절 단기 캐시, `[Turn Context]` 동일 일자 중복 생략)만 즉시 실행하고, 미검증 전송·격리·원장 의미 전환 항목은 G1–G9 재개 조건 하에 보류하며, 공유 워크트리 다중 쓰기 탭과 `estop` 폴링 전면 교체*(과거 기록: 전역 E-Stop은 `#5237`로 폐기)*는 비권장(기각)으로 고정한다.
 
 ### 지금 상태 (2027-01-01에 코드와 대조)
 
@@ -86,7 +86,7 @@
 - **대상 경로**: `server-rs/crates/af-desk-server/src/room_runner.rs`, `server-rs/crates/af-desk-db/src/rooms.rs`
 - **관측 원인 (G8)**:
   - DB에서 관측된 `p4_room_chains.tokens_used = 0` 행 10건(`token_budget = 50,000`, 실제 `usage_ledger` 소모 `893,220` 토큰 = 17.9배 초과)은 모두 `2026-12-02 14:31–21:03 KST`에 실행된 레거시 행이며, `reserve_chain_pass`/`settle_chain_pass` 커밋(`add20408c`, `2026-12-02 21:54 KST`)은 마지막 룸 체인 종료 약 51분 뒤에 도입됐다.
-  - 현재 `HEAD`는 `Succeeded`/`Failed` 시 실사용 토큰을 정산하고 `HALTED_BUDGET`으로 차단하지만(`room_runner.rs:2219-2295, 2371, 2440`), `Cancelled`/`Stopped(Estop|RoomInactive)` 경로(`room_runner.rs:2346-2363`)는 `0` 토큰으로 정산해 부분 소모량이 누락되는 경계 공백이 남아 있다.
+  - 현재 `HEAD`는 `Succeeded`/`Failed` 시 실사용 토큰을 정산하고 `HALTED_BUDGET`으로 차단하지만(`room_runner.rs:2219-2295, 2371, 2440`), `Cancelled`/`Stopped(Estop|RoomInactive)` 경로(`room_runner.rs:2346-2363`, *전역 E-Stop은 `#5237`·`ADR-0035 §11`으로 폐기, 과거 기록*)는 `0` 토큰으로 정산해 부분 소모량이 누락되는 경계 공백이 남아 있다.
 - **확정 결정**: `reserve_chain_pass` / `settle_chain_pass`와 `accumulate_chain_tokens_tx` 폴백 경로 전체에서 실제 소모 토큰이 빠짐없이 `p4_room_chains.tokens_used`에 정산되고 `token_budget` 초과 시 즉시 `HALTED_BUDGET`으로 중단됨을 검증·보강하며, 통합 회귀 테스트로 고정한다.
 
 ### 1.5 `R3-6(a)`: 엄격한 Claude `--permission-mode auto` 거절 판정 및 프로세스 범위 단기 TTL 캐시 `[Class B 삭제 가능한 하네스]`
@@ -129,7 +129,7 @@
   4. REST `GET/POST/PATCH /api/sessions/:id/work-items*`, MCP `desk_session_work_items_{list,upsert,transition}`, 세션 스냅샷(`workItems`·`projectArchived`) 및 실시간 이벤트 동기화, GPUI 스레드 체크리스트 UI는 영구 코어로 유지한다.
   5. 3개 프로바이더(Claude·Codex·AGY) 세션 턴 실행 시 세션 스코프 토큰으로 바인딩된 로컬 MCP(`afdesk_work_items`, `desk_session_work_items_{list,upsert,transition}`, `sessionId` 생략 자동 바인딩·배치 `items[]`·`in_progress` 우선 정렬)를 자동 주입하는 경계는 Class A 영구 코어로 유지하며, `ADR-0012` 권한 격리 경계를 다음과 같이 엄격히 고정한다:
      - **차단 경계 (`NoTools` · `UnattendedReject` · 비유인 격리)**: `ToolProfile::NoTools`, `TurnPermissionPolicy::UnattendedReject`, 또는 비유인 비-`full`(`rejects_interactive_prompts() == true`) 세션에는 `session_runner`·3개 프로바이더 어댑터·AGY ACP 권한 판정기 전 계층에서 `afdesk_work_items` MCP 서버·토큰·`--allowedTools`·`allow_once` 예외를 절대 주입하거나 허용하지 않는다(`reject_once`).
-     - **원장 3도구 예외 경계 (유인 `ReadOnly` · `plan_mode`)**: 유인(`attended`) 세션의 `ReadOnly`(`ReadOnlyExplorer`·`plan_mode`·`read_only` 자율성) 및 `Supervised`/`WorkspaceAutoEdit`/`FullBypass` 모드에서는 워크스페이스 쓰기·임의 명령 차단을 유지한 채, `afdesk_work_items` 서버의 닫힌 원장 3도구(`desk_session_work_items_{list,upsert,transition}`)에 한해 자동 주입 및 AGY `allow_once` 예외를 허용한다. 동 서버의 타 도구(`desk_bots_estop` 등)와 타 MCP 서버 도구는 `reject_once` 및 HTTP `403`으로 차단한다.
+     - **원장 3도구 예외 경계 (유인 `ReadOnly` · `plan_mode`)**: 유인(`attended`) 세션의 `ReadOnly`(`ReadOnlyExplorer`·`plan_mode`·`read_only` 자율성) 및 `Supervised`/`WorkspaceAutoEdit`/`FullBypass` 모드에서는 워크스페이스 쓰기·임의 명령 차단을 유지한 채, `afdesk_work_items` 서버의 닫힌 원장 3도구(`desk_session_work_items_{list,upsert,transition}`)에 한해 자동 주입 및 AGY `allow_once` 예외를 허용한다. 동 서버의 타 도구(`desk_bots_estop` 등, *`#5237`로 폐기 예정인 과거 예시*)와 타 MCP 서버 도구는 `reject_once` 및 HTTP `403`으로 차단한다.
      - **옛 도구 이름의 제거(Unship) 조건**: 점이 든 옛 이름 호환은 `design/SPEC/CONTRACTS.md` §54.5의 90일 조건에 따라 제거한다.
      - **토큰 수명주기 및 기동 청소**: 턴 단위 토큰 폐기는 DB 폐기 성공 시에만 완료 표시하고 실패 시 `Drop` 재시도를 유지하며, 서버 기동 시 비정상 종료로 남은 `role = 'session_work_items'` 토큰을 일괄 삭제하고 `<data_dir>/tmp/afdesk-work-items-mcp-*.json` 잔존 임시 파일을 정리한다.
 - **수명주기 및 아카이브 정책 (안 1 채택)**:
@@ -171,7 +171,9 @@
 2. **이중 탐색 계층 충돌**: 기존 좌측 사이드바(`Project → Sessions`)와 워크트리 상단 탭 바가 공존하면 사용자 탐색 모델과 상태 소유권이 둘로 갈라진다.
 3. **높은 개편 비용 대비 대체 가능성**: `af-desk-db`의 워크트리 1급 컨테이너 승격과 `desk-gpui` 단일 `DeskApp.thread_pane`(`main.rs:1583`)의 재귀 이진 분할 엔진 전면 개편이 필요하지만, 실제 사용자 요구(미커밋 diff 위 질문·교차 리뷰, 독립 작업 병렬 관찰)는 **R2-1(단일 writer + 격리 read-only `side-chat`) + R2-3(격리 워크트리 1:1 기반 2분할 뷰)** 조합으로 더 안전하게 충족된다.
 
-### 3.2 `R3-5`: `estop` SQLite 폴링의 `tokio::sync::watch` 전면 교체 `[전면 교체 비권장]`
+### 3.2 `R3-5`: `estop` SQLite 폴링의 `tokio::sync::watch` 전면 교체 `[과거 기록 — #5237로 전역 E-Stop 폐기]`
+
+> **2027-01-02 안내 (`#5237`, `ADR-0035 §11`):** 아래 내용은 2026-12-04 결정 당시의 기록이다. 전역 E-Stop 기능 자체를 5-PR 단계로 폐기하므로 신규 구현 기준으로 쓰지 않는다.
 
 1. **안전장치 단일 장애점(Fail-Open) 회귀 위험**: `estop`은 봇·그룹방 실행을 강제 중단하는 최후 안전장치다. 폴링을 제거하고 메모리 내 `watch` 알림으로만 의존하면, 향후 추가되는 DB 쓰기 경로나 오프라인 복원·채택 경로(`host_adopt.rs:1641-1680`) 중 한 곳만 알림을 누락해도 정지 불능 회귀가 발생한다.
 2. **실측 대비 미미한 경합 이득 (G7·D8)**: G7 실측에서 `~/.agentflow-desk/agentflow.db`는 **`PRAGMA journal_mode = wal`**로 동작함이 확인됐다. WAL 모드에서 봇(150ms × 3쿼리 = 20 QPS)·룸(200ms × 2쿼리 = 10 QPS)의 소형 읽기 트랜잭션은 쓰기를 막지 않는다.
@@ -191,7 +193,7 @@
 | **G4** | `usage_ledger`의 `cache_write_5m` vs `cache_write_1h` 및 `idle_gap_ms` 분포 | 전체 61행 중 **`cache_write_5m_tokens`는 61/61행 전부 `0`**. ADR-0015 이후 세분화 비영(non-zero) 행은 총 **`N = 8`**(`claude/bot` 5/5행 100% 1h `118,874`; `claude/user` 3/3행 100% 1h `12,713`; `claude/room` 16행은 전부 ADR-0015 이전; `codex` 19행 전부 `cw = 0`). `idle_gap_ms` 분포: `claude/bot`(6건 중 `<5m` 1건 7.5s, `5m..1h` **0건**, `>=1h` 5건 1.04h–23.99h), `claude/user`(5건 중 `<5m` 1건 실패 58.7s, `5m..1h` **0건**, `>=1h` 4건 1.24h–26.67h), `codex/bot`(2건: 94.6s, 23.97h). | **표본 미달(`N = 8 < 20`, `5m..1h` 0건).** 관측분은 100% 1h이나 통계적 근거 부족 → `R1-C`, `R3-2` 보류 유지 |
 | **G5** | `CONTRACTS.md` 계약 및 실호출자(`side-chat`, `review`, `handoff`, `promote`, `compact`) | `design/SPEC/CONTRACTS.md`에 해당 5개 HTTP 라우트 정의 **0건**(`promote`는 `af` abort-intent 승격 용어만 존재). 정본 스키마는 `app/packages/contracts/src/api.ts:361-465`·`app/docs/DESIGN.md:122, 226-257`에 있으며 `side-chat`/`review`는 신규 read-only child `{ sessionId }` 반환으로 정의. 실호출자: `experiments/desk-gpui/` **0건**, `mobile/` **0건**, 레거시 웹 UI `app/apps/web`의 `http-client.ts:193-213` 및 4개 컴포넌트(`review-dialog.tsx:85`, `promote-everyday.tsx:32`, `command-palette.tsx:144,168`, `composer.tsx:328`)만 연결. | **계약 충돌 없음 확정.** `R2-1 단계 0`에서 4개 파생 라우트(`/side-chat`·`/review`·`/handoff`·`/promote`)를 `501` fail-closed 차단(레거시 웹 UI 4곳 영향 명시) |
 | **G6** | one-shot CLI 네이티브 압축 지원 (`--help`·문서) | • `claude 2.1.336 --help`: 온디맨드 압축 플래그·서브커맨드 **없음**(`--autocompact <auto\|tokens>` 및 `--system-prompt-snapshot`만 존재). `app/docs/DESIGN.md:238`은 상주 스트림 입력(`--input-format stream-json`) 전제.<br>• `codex --help` / `codex exec --help` / `codex exec resume --help`: `compact` 매칭 **0건**(`resume`, `fork`, `review`, `help`만 존재). `app/docs/DESIGN.md:246` 기준 압축은 `codex app-server` JSON-RPC `thread/compact/start` 전용. | **one-shot 미지원 확정.** `R1-B` 보류 유지 |
-| **G7** | SQLite `journal_mode` 및 `estop` 쓰기 경로 전수 조사 | `PRAGMA journal_mode` = **`wal`**. 프로덕션 `estop` 쓰기 경로: ① 런타임 `DeskDb::set_estop`(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1668-1731`) 호출 2곳(`POST /api/bots/estop` `bots_platform.rs:1809-1825`, MCP `desk.bots.estop` `mcp_endpoint.rs:1302-1310`), ② 오프라인 복원·채택 `host_adopt.rs:1641-1680`. `crates/`(`af` 코어) 참조 **0건**, CLI(`bots-commands.ts:567-588`)는 HTTP 경유, `backup-sqlite-sanitize-p45.ts`는 오프라인 백업 정제 전용. | **WAL 확정 + 오프라인 쓰기 경로 존재.** `R3-5` 폴링 전면 교체 비권장 확정 |
+| **G7** | SQLite `journal_mode` 및 `estop` 쓰기 경로 전수 조사 | `PRAGMA journal_mode` = **`wal`**. 프로덕션 `estop` 쓰기 경로: ① 런타임 `DeskDb::set_estop`(`server-rs/crates/af-desk-db-bots/src/write_bots.rs:1668-1731`) 호출 2곳(`POST /api/bots/estop` `bots_platform.rs:1809-1825`, MCP `desk.bots.estop` `mcp_endpoint.rs:1302-1310`), ② 오프라인 복원·채택 `host_adopt.rs:1641-1680`. `crates/`(`af` 코어) 참조 **0건**, CLI(`bots-commands.ts:567-588`)는 HTTP 경유, `backup-sqlite-sanitize-p45.ts`는 오프라인 백업 정제 전용. | **WAL 확정 + 오프라인 쓰기 경로 존재.** `R3-5` 폴링 전면 교체 비권장 확정 *(과거 기록: `#5237`·`ADR-0035 §11`으로 전역 E-Stop 폐기)* |
 | **G8** | `p4_room_chains.tokens_used = 0` 원인 및 커밋 이력 | DB의 `p4_room_chains` 10행(`tokens_used = 0`, `token_budget = 50,000`)과 `source='room'` 25행은 모두 `2026-12-02 14:31–21:05 KST` 기록이며 `chain_pass`는 0행. `3ad4d91a5`(`20:52 KST`)에서 예산 누적이 최초 추가됐고 **`add20408c`(`21:54 KST`)**·`a92cfef4d`·`ac1bee96f`에서 `reserve_chain_pass`/`settle_chain_pass`가 도입·강화됨(마지막 DB 체인 종료 약 51분 뒤). 현재 `HEAD`는 `Succeeded`/`Failed` 시 정산·`HALTED_BUDGET` 차단하나, `Cancelled`/`Stopped`는 `0` 정산. | **레거시 시점 차이 + 취소 경로 공백 확인.** `G8` 정산 정합 점검·회귀 시험 즉시 실행 |
 | **G9** | `IsolationScope::Bot` · `--no-session-persistence` · `--ephemeral` 근거 ADR | `docs/adr/0015-prompt-cache-and-context.md`(C1 L21, §2.5 L279-292, §3.2 L328)가 외부 저장소 경계(`CONTRACTS.md §26.4`), B-2 격리·결속, 미확보 세션 미발견 시그니처, 미측정 구독 가중치를 이유로 명시적 비활성 및 소유자 게이트를 고정. `ADR-0012`(L81, L90)·`ADR-0016`(L45-47)이 `IsolationScope::Bot`을 `ReadOnlyExplorer`/`NoTools` 상한과 임시 `0600` `--mcp-config`·`--strict-mcp-config`로 제한. | **의도적 격리 설계 확정.** `R3-2`, `R3-3` 보류 및 소유자 승인 게이트 유지 |
 

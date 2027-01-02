@@ -94,6 +94,16 @@ impl DeskDb {
             .record_af_abort_unknown_without_run_id(delegation_id, reason)
     }
 
+    pub fn record_af_abort_timeout(
+        &self,
+        delegation_id: &str,
+        max_attempts: u32,
+        base_backoff_ms: i64,
+    ) -> Result<AfAbortTimeoutRecord, DbError> {
+        self.bots()
+            .record_af_abort_timeout(delegation_id, max_attempts, base_backoff_ms)
+    }
+
     pub fn mark_cancelled_af_delegation_abort_pending(
         &self,
         delegation_id: &str,

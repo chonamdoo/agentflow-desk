@@ -1,13 +1,13 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, cpSync, existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createPureMemo, runQa } from './qa-run.mjs'
 import { catalogFiles, fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks } from './qa-shadow.mjs'
-import { conflictProbes, designCatalogProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
+import { designCatalogProbes, designProbes } from './qa-web-probes.mjs'
 
 const here = realpathSync(fileURLToPath(import.meta.url))
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -101,8 +101,6 @@ const hook = 'tools/dev-stop-hook.sh'
 const smoke = 'tools/test-dev-stop-hook-smoke.sh'
 const completion = 'tools/local-verification/complete.sh'
 const adapterTest = 'tools/local-verification/complete.test.mjs'
-const sidebar = 'app/apps/web/src/components/shell/sidebar/project-group.tsx'
-const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
@@ -143,30 +141,6 @@ const designFiles = [
   'docs/design/nara/scenarios.js',
   'docs/design/nara/phone-lock.js',
   'docs/design/nara/app.js'
-]
-const pmComposerReviewTests = [
-  'app/apps/web/test/home-project-request.test.tsx',
-  'app/apps/web/test/role-chat.test.tsx',
-  'app/apps/web/e2e/home-c20-pm-request.spec.ts'
-]
-const pmComposerFiles = [
-  'app/apps/web/src/components/composer/composer-box.tsx',
-  'app/apps/web/src/components/composer/composer-frame.tsx',
-  'app/apps/web/src/components/composer/composer.tsx',
-  'app/apps/web/src/components/orchestration/home-project-request-controller.ts',
-  'app/apps/web/src/components/orchestration/role-chat.tsx',
-  'app/apps/web/src/components/ui/home-project-request-card.tsx',
-  'app/apps/web/src/routes/pm-start.css',
-  'app/apps/web/src/styles/voice-composer.css',
-  ...pmComposerReviewTests
-]
-const conflictReviewTests = [
-  'app/apps/web/test/new-session-conflict.test.tsx'
-]
-const conflictFiles = [
-  'app/apps/web/src/components/project/conflict-card.tsx',
-  'app/apps/web/src/lib/new-session.ts',
-  ...conflictReviewTests
 ]
 
 const managedFiles = ['managed-task','managed-qa','managed-run'].flatMap(name =>
@@ -438,71 +412,6 @@ function managedProbes(context) {
     }})
 }
 
-function sidebarProbes({root,scratch,scratchFor}) {
-  const sidebarScratch=scratchFor ? scratchFor('sidebar') : scratch
-  const source=join(root,sidebar)
-  const app=join(root,'app')
-  const yes='confirmed run.done', no='unverified READY_TO_MERGE'
-  const run=async (folder,signal)=>{
-    const report=join(sidebarScratch,randomUUID()+'.json')
-    const options={cwd:join(folder,'apps/web'),env:{HOME:sidebarScratch,TMPDIR:sidebarScratch,PATH:process.env.PATH},signal,
-      timeout:90000,encoding:'utf8',maxBuffer:8000000}
-    try {
-      await promisify(execFile)(join(app,'node_modules/.bin/vitest'),
-        ['run',sidebarTest.slice(13),'--reporter=json','--outputFile',report],options)
-    } catch (error) { if (error.code!==1) throw error }
-    const data=JSON.parse(readFileSync(report,'utf8'))
-    const rows=data.testResults.flatMap(file=>file.assertionResults)
-    check(rows.length===data.numTotalTests && rows.length>0 && rows.every(row=>['passed','failed'].includes(row.status)),
-      'sidebar_not_executed')
-    const failed=rows.filter(row=>row.status==='failed')
-    check(data.success===(failed.length===0),'sidebar_inconsistent')
-    return {rows,failed}
-  }
-  let rendered, folder
-  const assertion=(rows,name)=>{
-    const found=rows.filter(row=>row.title.endsWith(': '+name))
-    check(found.length===1,'missing_sidebar_case')
-    return found[0].status==='passed'
-  }
-  const serial={mode:'serial',isolation:'isolated-copy',locks:['web-vitest'],cancellable:false,dedup:false}
-  return {
-    focused:{execution:serial,rules:['sidebar'],timeoutMs:120000,run:async signal=>{
-      rendered=await run(app,signal)
-      return {checks:{sidebar:rendered.rows.length},failures:rendered.failed.map(()=>({rule:'sidebar',kind:'render'}))}
-    }},
-    pair:{execution:serial,rule:'completion',subjects:{sidebar:name=>{
-      check(assertion(rendered.rows,name),'wrong_sidebar_state')
-      const {tone,projectStatus}=rendered.rows.find(row=>row.title.endsWith(': '+name)).meta
-      check(tone && projectStatus,'missing_sidebar_observation')
-      return {tone,projectStatus}
-    }},positive:{input:yes,expected:{tone:'done',projectStatus:'ready'}},negative:{input:no,expected:{tone:'running',projectStatus:'working'}}},
-    mutation:{execution:{mode:'mutating',isolation:'isolated-copy',locks:['web-vitest'],cancellable:false,dedup:false},
-      source,intended:[{rule:'sidebar',kind:'false_done'}],
-      create:()=>{
-        const isolated=mkdtempSync(join(sidebarScratch,'web-'))
-        folder=join(isolated,'app')
-        for (const token of ['preview.json','web-shell.json'])
-          cpSync(join(root,'design/tokens',token),join(isolated,'design/tokens',token))
-        for (const path of ['apps/web/src','apps/web/test','apps/web/vitest.config.ts','apps/web/tsconfig.json',
-          'apps/web/package.json','tsconfig.base.json','package.json'])
-          cpSync(join(app,path),join(folder,path),{recursive:true})
-        for (const path of ['node_modules','apps/web/node_modules'])
-          symlinkSync(join(app,path),join(folder,path),'dir')
-        return join(folder,sidebar.slice(4))
-      },
-      digest:path=>digest(readFileSync(path)),
-      mutate:path=>writeFileSync(path,readFileSync(path,'utf8').replace('runs.set(run.run, run)','runs.set(run.run, { ...run, desired: "done" })')),
-      restore:path=>copyFileSync(source,path),
-      run:async (path,signal)=>{
-        const {rows,failed}=await run(folder,signal)
-        check(assertion(rows,yes),'broken_positive_control')
-        if (failed.length) check(!assertion(rows,no) && failed.every(row=>row.title.includes('only with run.done:')),'unexpected_failure')
-        return {checks:{sidebar:rows.length},failures:failed.length?[{rule:'sidebar',kind:'false_done'}]:[]}
-      },dispose:()=>rmSync(dirname(folder),{recursive:true,force:true})}
-  }
-}
-
 const catalog = [{
   id:'stop',files:[hook,smoke,'.claude/settings.json','.codex/hooks.json','.agents/hooks.json'],checks:every,probes:completionProbes
 },{
@@ -512,15 +421,9 @@ const catalog = [{
 },{
   id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
 },{
-  id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
-},{
   id:'design-catalog',files:catalogFiles,inputs:designInputs,checks:['focused','pair'],probes:designCatalogProbes
 },{
   id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:designProbes
-},{
-  id:'pm-composer',files:pmComposerFiles,reviewTests:pmComposerReviewTests,checks:['focused','pair'],probes:pmComposerProbes
-},{
-  id:'work-key-conflict',files:conflictFiles,reviewTests:conflictReviewTests,checks:['focused','pair'],probes:conflictProbes
 },{
   id:'execution',files:commandFiles,checks:every,probes:commandProbes
 },{

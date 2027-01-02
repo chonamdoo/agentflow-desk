@@ -4,31 +4,9 @@ import { webThirdPartyNoticesPlugin } from "./vite-notices-plugin";
 
 const DOM_TS_TESTS = [
   "test/attention.test.ts",
-  "test/bot-archive-api.test.ts",
-  "test/bot-conversation-send.test.ts",
-  "test/bot-drafts-scope.test.ts",
-  "test/bot-outbound-send.test.ts",
-  "test/composer-attachments.test.ts",
-  "test/cross-device-session-continuity.test.ts",
   "test/decision-card-hostile-fixtures.test.ts",
-  "test/factory-lanes.test.ts",
-  "test/features.test.ts",
-  "test/handoff.test.ts",
-  "test/layout-terminal-removal.test.ts",
-  "test/new-session-logic.test.ts",
-  "test/personal-draft-style.test.ts",
   "test/property-client.test.ts",
   "test/provider-binding-http.test.ts",
-  "test/read-aloud.test.ts",
-  "test/real-client.test.ts",
-  "test/realtime-inbox.test.ts",
-  "test/realtime.test.ts",
-  "test/review.test.ts",
-  "test/schedule.test.ts",
-  "test/session-limits-realtime.test.ts",
-  "test/session-start-identity.test.ts",
-  "test/snapshot-inbox.test.ts",
-  "test/update-source.test.ts",
 ];
 
 export default defineConfig({

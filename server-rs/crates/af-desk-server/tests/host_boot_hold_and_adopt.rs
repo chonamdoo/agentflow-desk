@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_desk_db::estop_retirement::{
+    LiveExecutionFence, retire_legacy_estop_in_staged_db, retire_legacy_estop_on_boot,
+};
 use af_desk_db::rusqlite::{Connection, OpenFlags, params};
 use af_desk_server::boot_hold::{
     BOOT_HOLD_ALLOWED_STARTUP_STEPS, NORMAL_ONLY_STARTUP_STEPS, StartupStep,
@@ -1848,4 +1851,357 @@ fn adopt_sanitizes_and_verifies_d2_tables_zero_replay_and_atomic_rollback() {
     assert_eq!(rb_eff_state, "reserved");
     assert_eq!(rb_pending, 300);
     assert_eq!(rb_confirmed, 200);
+}
+
+const LEGACY_ESTOP_SETTINGS: &str =
+    r#"{"automations":{"enabled":true,"keep":"yes"},"language":"ko"}"#;
+
+const LEGACY_ESTOP_TABLES: [&str; 17] = [
+    "desk_flags",
+    "bots",
+    "bot_runs",
+    "projects",
+    "factory_loops",
+    "automation_schedules",
+    "sessions",
+    "turns",
+    "session_limit_resumes",
+    "session_restart_continues",
+    "completion_check_chains",
+    "pm_swarm_slices",
+    "workflow_runs",
+    "workflow_handoffs",
+    "bot_approvals",
+    "p4_rooms",
+    "events",
+];
+
+fn seed_legacy_estop_home(home: &Path, estop: &str) -> Connection {
+    fs::create_dir_all(home).expect("create legacy home");
+    fs::write(home.join("settings.json"), LEGACY_ESTOP_SETTINGS).expect("write settings");
+    let db_path = home.join("agentflow.db");
+    DeskDb::open(&db_path, Some(&migrations_dir()))
+        .expect("open legacy db")
+        .close()
+        .expect("close legacy db");
+    let conn = Connection::open(&db_path).expect("open legacy rows");
+    let hex = "a".repeat(64);
+    let at = "2026-11-26T00:00:00.000Z";
+    conn.execute_batch(&format!(
+        r#"
+        INSERT INTO desk_flags (key, value, updated_at) VALUES
+            ('estop', '{estop}', 1), ('estop_epoch', '5', 1)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+        INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, state, created_at, updated_at) VALUES
+            ('b-active', 'b-active', 'A', 'specialist', 'qa', '{hex}', 'active', 1, 1),
+            ('b-stopped', 'b-stopped', 'B', 'specialist', 'qa', '{hex}', 'estopped', 1, 1),
+            ('b-archived', 'b-archived', 'C', 'specialist', 'qa', '{hex}', 'archived', 1, 1);
+        INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) VALUES
+            ('run-1', 'b-active', 'research', 'chain-1', 'owner', 0, 1, 1, 'RUNNING', 1000, 1, 1);
+        INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) VALUES
+            ('app-1', 'b-active', 'run-1', 'act-1', 'write_scoped', 0, 1, '{hex}', 1, 'pending', 1, 9999999999999);
+        INSERT INTO projects (id, kind, name, slug, path, autonomy_mode, kill_switch, created_at, updated_at, archived_at) VALUES
+            ('p-factory', 'git', 'F', 'p-factory', '/nonexistent/f', 'software_factory', 0, '{at}', '{at}', NULL),
+            ('p-manual', 'git', 'M', 'p-manual', '/nonexistent/m', 'manual', 0, '{at}', '{at}', NULL),
+            ('p-archived', 'git', 'R', 'p-archived', '/nonexistent/r', 'dark_factory', 0, '{at}', '{at}', '{at}');
+        INSERT INTO factory_loops (project_id, state, loop, updated_at) VALUES
+            ('p-factory', 'idle', '{{"mode":"software_factory","factoryEnabledAt":1}}', '{at}');
+        INSERT INTO automation_schedules (automation_id, project_id, enabled_override, updated_at) VALUES
+            ('auto-on', 'p-manual', 1, '{at}'),
+            ('auto-off', 'p-manual', 0, '{at}'),
+            ('auto-unset', 'p-manual', NULL, '{at}');
+        INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at) VALUES
+            ('s-running', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k1', '{{}}', 'claude', 'supervised', 'running', '/nonexistent/m', '{at}', '{at}'),
+            ('s-recovery', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k2', '{{}}', 'claude', 'supervised', 'queued', '/nonexistent/m', '{at}', '{at}'),
+            ('s-limited', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k3', '{{}}', 'claude', 'supervised', 'idle', '/nonexistent/m', '{at}', '{at}'),
+            ('af:p-manual:card:coding', 'p-manual', 'worker', '{{"kind":"user"}}', 'test', 'k4', '{{}}', 'claude', 'supervised', 'running', '/nonexistent/m', '{at}', '{at}');
+        INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES
+            ('af:p-manual:card:coding', 't-coding', 'th', 'running', '{at}', NULL),
+            ('s-running', 't-running', 'th', 'running', '{at}', NULL),
+            ('s-recovery', 't-recovery', 'th', 'queued', '{at}', 'resume_recovery');
+        INSERT INTO session_restart_continues (session_id, cut_turn_id, turn_id, state, provider, estop_epoch, created_at) VALUES
+            ('s-recovery', 't-cut', NULL, 'pending', 'claude', 5, '{at}');
+        INSERT INTO session_limit_resumes (session_id, failed_turn_id, resume_at, estop_epoch, provider, provenance) VALUES
+            ('s-limited', 't-failed', '2099-01-01T00:00:00.000Z', 5, 'claude', 'user');
+        INSERT INTO completion_check_chains (id, project_id, session_id, origin_turn_id, state, commands_hash, estop_epoch, origin_elevation_grant, origin_autonomy, created_at, updated_at) VALUES
+            ('chain-1', 'p-manual', 's-limited', 't-done', 'check_pending', 'hash', 5, 'absent', 'supervised', '{at}', '{at}');
+        INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, authorized_estop_epoch, request_id, pinned_provider, pinned_model, created_at, updated_at) VALUES
+            ('slice-approved', 'p-manual', 'single', 'approved', 'user', '[]', 5, 'req-1', 'claude', 'm', '{at}', '{at}'),
+            ('slice-submitted', 'p-manual', 'single', 'submitted', 'user', '[]', 5, 'req-2', 'claude', 'm', '{at}', '{at}');
+        INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, declared_owned_paths_json, authorized_estop_epoch, request_id, pinned_provider, pinned_model, created_at, updated_at, executor, completion_kind, parent_session_id) VALUES
+            ('work-approved', 'p-manual', 'plan', 'approved', 'user', '[]', 5, 'req-3', 'claude', 'm', '{at}', '{at}', 'desk_session', 'human_choice', 's-limited'),
+            ('work-coding', 'p-manual', 'plan', 'submitted', 'user', '[]', 5, 'req-4', 'claude', 'm', '{at}', '{at}', 'af_run', 'checks', 's-limited'),
+            ('work-submitted', 'p-manual', 'plan', 'submitted', 'user', '[]', 5, 'req-5', 'claude', 'm', '{at}', '{at}', 'desk_session', 'human_choice', 's-limited');
+        INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_sha256, bot_id, status, step_count, state_json, state_sha256, created_at, updated_at) VALUES
+            ('wf-1', 'wf', '{hex}', 'b-active', 'WAITING_HANDOFF', 2, '{{}}', '{hex}', 1, 1);
+        INSERT INTO workflow_handoffs (handoff_id, workflow_run_id, step_index, generation, kind, token_sha256, goal_json, deadline_at, state, created_at, updated_at) VALUES
+            ('ho-1', 'wf-1', 0, 1, 'model', '{hex}', '{{}}', 9999999999999, 'queued', 1, 1);
+        INSERT INTO p4_rooms (room_id, name, mode, state, turn_seq, policy_epoch, max_hops, chain_token_budget, pending_is_lease_retry, pending_pipeline_targets_json, pending_pipeline_index, standup_next_index, lease_retry_count, interrupt_requested, ingress_queue_json, recent_route_timestamps_json, archived_at) VALUES
+            ('room-stopped', 'S', 'pipeline', 'ESTOPPED', 3, 1, 5, 2000, 0, '[]', 0, 0, 0, 0, '[]', '[]', NULL),
+            ('room-archived', 'R', 'pipeline', 'ESTOPPED', 3, 1, 5, 2000, 0, '[]', 0, 0, 0, 0, '[]', '[]', 1),
+            ('room-idle', 'I', 'pipeline', 'IDLE', 3, 1, 5, 2000, 0, '[]', 0, 0, 0, 0, '[]', '[]', NULL);
+        "#
+    ))
+    .expect("seed legacy rows");
+    conn
+}
+
+fn dump_rows(conn: &Connection, tables: &[&str]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+            .expect("prepare dump");
+        let columns = stmt.column_count();
+        let found = stmt
+            .query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get_ref(i).map(|v| format!("{v:?}")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .expect("dump rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read dump");
+        rows.extend(
+            found
+                .into_iter()
+                .map(|row| format!("{table}|{}", row.join("|"))),
+        );
+    }
+    rows
+}
+
+fn lookup(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.prepare(sql)
+        .expect("prepare lookup")
+        .query_map([], |r| r.get(0))
+        .expect("run lookup")
+        .collect::<Result<_, _>>()
+        .expect("read lookup")
+}
+
+fn assert_legacy_stop_retired(conn: &Connection, generation: &str) {
+    for (sql, expected) in [
+        (
+            "SELECT key || '=' || value FROM desk_flags WHERE key IN ('estop', 'estop_epoch')",
+            vec![format!("estop_epoch={generation}")],
+        ),
+        (
+            "SELECT bot_id || '=' || state FROM bots ORDER BY 1",
+            strings(&["b-active=paused", "b-archived=archived", "b-stopped=paused"]),
+        ),
+        (
+            "SELECT status FROM bot_approvals UNION ALL SELECT state FROM bot_runs",
+            strings(&["void", "ESTOPPED"]),
+        ),
+        (
+            "SELECT id || '=' || autonomy_mode || ':' || kill_switch FROM projects ORDER BY 1",
+            strings(&[
+                "p-archived=assisted:0",
+                "p-factory=assisted:0",
+                "p-manual=manual:0",
+            ]),
+        ),
+        (
+            "SELECT json_extract(loop, '$.mode') || ':' || (json_extract(loop, '$.factoryEnabledAt') IS NULL) \
+             FROM factory_loops WHERE project_id = 'p-factory'",
+            strings(&["assisted:1"]),
+        ),
+        (
+            "SELECT automation_id || '=' || COALESCE(enabled_override, 'null') \
+             FROM automation_schedules ORDER BY 1",
+            strings(&["auto-off=0", "auto-on=null", "auto-unset=null"]),
+        ),
+        (
+            "SELECT id || '=' || COALESCE(NULLIF(stop_reason, 'server_restart'), 'null') FROM turns ORDER BY 1",
+            strings(&[
+                "t-coding=null",
+                "t-recovery=policy_stop",
+                "t-running=policy_stop",
+            ]),
+        ),
+        (
+            "SELECT session_id FROM session_restart_continues WHERE state <> 'closed'",
+            Vec::new(),
+        ),
+        (
+            "SELECT session_id || '=' || reason FROM session_limit_resumes",
+            strings(&["s-limited=stopped"]),
+        ),
+        (
+            "SELECT stopped_by FROM completion_check_chains",
+            strings(&["estop"]),
+        ),
+        (
+            "SELECT slice_id || '=' || state || ':' || COALESCE(stop_reason, 'null') || ':' || (stopped_at IS NOT NULL) \
+             FROM pm_swarm_slices ORDER BY 1",
+            strings(&[
+                "slice-approved=withdrawn:null:0",
+                "slice-submitted=submitted:null:0",
+                "work-approved=approved:user:1",
+                "work-coding=submitted:null:0",
+                "work-submitted=submitted:user:1",
+            ]),
+        ),
+        (
+            "SELECT status FROM workflow_runs UNION ALL SELECT state FROM workflow_handoffs",
+            strings(&["NEEDS_YOU", "expired"]),
+        ),
+    ] {
+        assert_eq!(lookup(conn, sql), expected, "{sql}");
+    }
+    assert_rooms_unlocked(conn);
+}
+
+fn assert_rooms_unlocked(conn: &Connection) {
+    assert_eq!(
+        lookup(
+            conn,
+            "SELECT room_id || '=' || state FROM p4_rooms ORDER BY 1"
+        ),
+        strings(&[
+            "room-archived=ARCHIVED",
+            "room-idle=IDLE",
+            "room-stopped=HALTED_LOOP"
+        ])
+    );
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn read_settings(home: &Path) -> String {
+    fs::read_to_string(home.join("settings.json")).expect("read settings")
+}
+
+#[test]
+fn legacy_estop_retirement_stops_old_work_once_and_leaves_clean_homes_alone() {
+    let env = TestEnv::new("legacy-estop-boot");
+    let untouched: Vec<&str> = LEGACY_ESTOP_TABLES
+        .into_iter()
+        .filter(|table| !matches!(*table, "p4_rooms" | "events"))
+        .collect();
+
+    for (index, raw) in ["1", " TRUE ", "On"].into_iter().enumerate() {
+        let home = env.home.join(format!("active-{index}"));
+        let conn = seed_legacy_estop_home(&home, raw);
+
+        fs::write(home.join("settings.json"), "{broken").expect("break settings");
+        let before = dump_rows(&conn, &LEGACY_ESTOP_TABLES);
+        retire_legacy_estop_on_boot(&conn, &home)
+            .expect_err("unsaved settings must keep the old stop");
+        assert_eq!(dump_rows(&conn, &LEGACY_ESTOP_TABLES), before);
+        fs::write(home.join("settings.json"), LEGACY_ESTOP_SETTINGS).expect("repair settings");
+
+        let first = retire_legacy_estop_on_boot(&conn, &home).expect("retire active stop");
+        assert!(first.was_active);
+        assert_eq!((first.unlocked_rooms, first.execution_generation), (2, 6));
+        let settings: Value = serde_json::from_str(&read_settings(&home)).expect("parse settings");
+        assert_eq!(
+            settings,
+            json!({"automations": {"enabled": false, "keep": "yes"}, "language": "ko"})
+        );
+        assert_legacy_stop_retired(&conn, "6");
+
+        let settled = dump_rows(&conn, &LEGACY_ESTOP_TABLES);
+        let second = retire_legacy_estop_on_boot(&conn, &home).expect("repeat retirement");
+        assert!(!second.was_active);
+        assert_eq!((second.unlocked_rooms, second.execution_generation), (0, 6));
+        assert_eq!(dump_rows(&conn, &LEGACY_ESTOP_TABLES), settled);
+        drop(conn);
+
+        DeskDb::open(&home.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("boot after retirement")
+            .close()
+            .expect("close booted db");
+        let booted = Connection::open(home.join("agentflow.db")).expect("reopen booted db");
+        assert_legacy_stop_retired(&booted, "6");
+    }
+
+    let home = env.home.join("clean");
+    let conn = seed_legacy_estop_home(&home, "0");
+    let before = dump_rows(&conn, &untouched);
+    let clean = retire_legacy_estop_on_boot(&conn, &home).expect("clean boot");
+    assert!(!clean.was_active);
+    assert_eq!((clean.unlocked_rooms, clean.execution_generation), (2, 5));
+    assert_eq!(dump_rows(&conn, &untouched), before);
+    assert_eq!(read_settings(&home), LEGACY_ESTOP_SETTINGS);
+    assert_rooms_unlocked(&conn);
+}
+
+#[test]
+fn restored_db_retires_legacy_estop_in_staging_and_always_advances_the_generation() {
+    let env = TestEnv::new("legacy-estop-restore");
+    for (label, live_active, live_generation, backup, expected) in [
+        ("backup-active", false, 2, "on", "6"),
+        ("live-active", true, 9, "0", "10"),
+        ("both-clean", false, 9, "0", "10"),
+    ] {
+        let home = env.home.join(label);
+        let conn = seed_legacy_estop_home(&home, backup);
+        let kept: Vec<&str> = LEGACY_ESTOP_TABLES
+            .into_iter()
+            .filter(|table| !matches!(*table, "desk_flags" | "p4_rooms" | "events"))
+            .collect();
+        let before = dump_rows(&conn, &kept);
+        drop(conn);
+
+        let result = retire_legacy_estop_in_staged_db(
+            &home.join("agentflow.db"),
+            LiveExecutionFence {
+                estop_active: live_active,
+                execution_generation: live_generation,
+            },
+        )
+        .expect("retire staged stop");
+        assert_eq!(result.execution_generation.to_string(), expected, "{label}");
+        assert_eq!(result.was_active, label != "both-clean", "{label}");
+        assert_eq!(read_settings(&home), LEGACY_ESTOP_SETTINGS, "{label}");
+
+        let conn = Connection::open(home.join("agentflow.db")).expect("reopen staged db");
+        assert_eq!(
+            lookup(&conn, "PRAGMA journal_mode"),
+            strings(&["delete"]),
+            "{label}"
+        );
+        if result.was_active {
+            assert_legacy_stop_retired(&conn, expected);
+        } else {
+            assert_eq!(dump_rows(&conn, &kept), before);
+            assert_rooms_unlocked(&conn);
+            assert_eq!(
+                lookup(
+                    &conn,
+                    "SELECT key || '=' || value FROM desk_flags \
+                     WHERE key IN ('estop', 'estop_epoch') ORDER BY 1"
+                ),
+                strings(&["estop=0", "estop_epoch=10"])
+            );
+        }
+    }
+
+    seed_adopt_home(&env.home);
+    let db_path = env.home.join("agentflow.db");
+    Connection::open(&db_path)
+        .expect("open adopt db")
+        .execute("UPDATE desk_flags SET value = '0' WHERE key = 'estop'", [])
+        .expect("clear backup stop");
+    let mut opts = AdoptRestoredHostOptions::new(
+        env.home.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    opts.min_estop_epoch = 8;
+    adopt_restored_host(opts).expect("adopt clean backup");
+    assert_eq!(
+        lookup(
+            &Connection::open(&db_path).expect("open adopted db"),
+            "SELECT key || '=' || value FROM desk_flags \
+             WHERE key IN ('estop', 'estop_epoch') ORDER BY 1"
+        ),
+        strings(&["estop=0", "estop_epoch=9"])
+    );
 }

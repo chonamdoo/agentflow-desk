@@ -1,0 +1,8 @@
+:root,
+.f,
+.pg {
+  --r1: var(--r-sm);
+  --r2: var(--r-md);
+  --r3: var(--r-lg);
+  --r4: var(--r-xl);
+}

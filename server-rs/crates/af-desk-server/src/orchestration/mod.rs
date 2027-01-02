@@ -20,6 +20,7 @@ pub mod pm_workflow;
 pub mod role_wake;
 pub mod run_start;
 pub mod scope_runtime;
+pub mod session_agents;
 pub mod transport;
 
 /// Class B 30s per-project transition-notice wake coalescer (1-commit Unship; pass-through under `AFDESK_B_OFF=1`).

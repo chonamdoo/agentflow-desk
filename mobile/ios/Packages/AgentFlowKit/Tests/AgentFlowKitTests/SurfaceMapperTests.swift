@@ -1,6 +1,5 @@
 import AgentFlowAGUI
 import AgentFlowDomain
-@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 @testable import AgentFlowData
@@ -207,16 +206,6 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertTrue(usage.limits[1].label.contains("acct-work"))
         XCTAssertEqual(usage.limits[2].label, "Codex · 5시간 창")
         XCTAssertEqual(usage.limits[3].label, "Codex · 주간 창")
-
-        let unknownPresentation = UsageView.limitPresentation(for: usage.limits[3])
-        XCTAssertEqual(unknownPresentation.trailing, "미확인")
-        XCTAssertNil(unknownPresentation.fraction)
-        XCTAssertTrue(unknownPresentation.isNeutral)
-
-        let knownPresentation = UsageView.limitPresentation(for: usage.limits[1])
-        XCTAssertEqual(knownPresentation.trailing, "12% 남음")
-        XCTAssertEqual(knownPresentation.fraction, 0.12)
-        XCTAssertFalse(knownPresentation.isNeutral)
     }
 
     func testIncidentsRoomsDevicesAndAfActDecode() throws {

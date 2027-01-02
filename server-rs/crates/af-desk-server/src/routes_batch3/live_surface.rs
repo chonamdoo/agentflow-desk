@@ -350,15 +350,14 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     #[cfg(not(any(test, feature = "test-support")))]
     let ios_available = qa_tooling::ios_simctl_tooling_present_cached();
     #[cfg(any(test, feature = "test-support"))]
-    let idb_available = ctx.state.live_surface_bridges.has_test_tool_override("idb")
-        || qa_tooling::idb_companion_present();
+    let ios_input_available = ctx.state.live_surface_bridges.ios_live_input_available();
     #[cfg(not(any(test, feature = "test-support")))]
-    let idb_available = qa_tooling::idb_companion_present();
+    let ios_input_available = qa_tooling::ios_live_input_tooling_present();
     let probe = ProbeCtx::default()
         .with_live_browser_available(chrome_available)
         .with_live_android_available(android_available)
         .with_live_ios_available(ios_available)
-        .with_live_idb_available(idb_available);
+        .with_live_idb_available(ios_input_available);
     let kind_cap = match req.kind {
         LiveSurfaceKind::Chrome => Capability::LiveChrome,
         LiveSurfaceKind::Ios => Capability::LiveIos,

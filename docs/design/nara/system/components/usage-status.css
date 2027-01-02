@@ -1,0 +1,10 @@
+.usageIndicator {
+  margin-inline-start: auto;
+  color: var(--amb);
+  font-size: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.usageIndicator[data-state="exhausted"],
+.usageIndicator[data-state="mixed"] {
+  color: var(--red);
+}

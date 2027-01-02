@@ -2401,6 +2401,17 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_af_abort_timings(
+        &self,
+        timeout: Option<Duration>,
+        base_backoff_ms: Option<i64>,
+    ) {
+        self.state
+            .batch4_state
+            .set_af_abort_timings(timeout, base_backoff_ms);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_pm_work_busy_interval(&self, interval: Option<Duration>) {
         if let Ok(mut guard) = self.state.batch3_state.session.pm_work_busy_interval.lock() {
             *guard = interval;
@@ -5759,7 +5770,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         )
         .with_live_ios_available(af_desk_routes::qa_tooling::ios_simctl_tooling_present_cached())
         .with_live_android_available(af_desk_routes::qa_tooling::android_adb_tooling_present())
-        .with_live_idb_available(af_desk_routes::qa_tooling::idb_companion_present())
+        .with_live_idb_available(af_desk_routes::qa_tooling::ios_live_input_tooling_present())
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )

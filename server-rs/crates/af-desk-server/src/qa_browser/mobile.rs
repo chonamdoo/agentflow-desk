@@ -16,8 +16,8 @@ use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
 use af_desk_core::capability_status::{Capability, Reason};
-use af_desk_core::qa_tooling::tool_path;
 pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_present};
+use af_desk_core::qa_tooling::{is_remote_automation_timeout, tool_path};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AVD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2300,12 +2300,6 @@ async fn ios_booted_device_scale(udid: &str) -> QaResult<f64> {
 enum AxeExecError {
     Qa(QaError),
     Failed(String),
-}
-
-fn is_remote_automation_timeout(detail: &str) -> bool {
-    detail
-        .to_ascii_lowercase()
-        .contains("remote automation session")
 }
 
 async fn axe_tool(args: &[&str], stdin_bytes: Option<&[u8]>) -> QaResult<()> {

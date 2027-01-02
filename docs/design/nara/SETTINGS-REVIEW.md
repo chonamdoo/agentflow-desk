@@ -92,7 +92,7 @@
 
 | 확인할 화면 | 확인할 동작 |
 |---|---|
-| [작은 웹 창 280×280](Nara-설정-비교.html?platform=web&layout=b&screen=answerLong&size=280x280&theme=light) · [모바일 웹 260×300](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong&size=260x300) | 질문 번호와 접기, 선택지, 직접 답변, 이전과 다음을 차례로 확인한다. 카드 안을 스크롤해 마지막 선택지를 누른다. |
+| [작은 웹 창 500×288](Nara-설정-비교.html?platform=web&layout=b&screen=answerLong&size=500x288&theme=light) · [모바일 웹 320×480](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong&size=320x480) | 질문 번호와 접기, 선택지, 직접 답변, 이전과 다음을 차례로 확인한다. 카드 안을 스크롤해 마지막 선택지를 누른다. |
 | [Mac 400×380](Nara-설정-비교.html?platform=mac&layout=b&screen=answerLong&size=400x380) · [웹 500×400](Nara-설정-비교.html?platform=web&layout=b&screen=answerLong&size=500x400&theme=light) | 좁으면 세로로 쌓고, 낮고 폭이 충분하면 질문과 직접 답변을 나란히 둔다. 일반 메시지와 답변을 구분해 보낸다. |
 | [iPhone 가로 568×320](Nara-설정-비교.html?platform=phone&layout=b&screen=answerLong&size=568x320) · [Android 접은 폭 344×882](Nara-설정-비교.html?platform=phone&layout=a&screen=answerLong&size=344x882) | 두 번째 질문에서 여러 줄을 적는다. 크기만 884×852로 바꾸고 다시 줄여도 답과 일반 초안이 남는지 확인한다. |
 | [키보드를 연 높이 667×200](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerMany&size=667x200&theme=light) | 질문을 펼치면 위쪽 제목을 숨겨 이전과 다음의 높이를 확보한다. 질문을 접으면 제목이 돌아온다. |
@@ -100,9 +100,9 @@
 
 [피처맵에서 크기 선택](Nara-피처맵.html?size=500x400&theme=light)으로 다른 화면을 연다. 작은 창에서는 질문 본문을 스크롤해 선택지와 답변 칸에 닿는지 확인한다. 1440×900에서 280×280으로 줄이면 열려 있던 스레드가 질문을 가리지 않아야 한다. 667×200에서 연결이 끊겨도 이전과 다음은 카드 안에 보여야 한다. 실제 기기의 키보드와 운영체제의 최소 창 크기는 별도로 확인한다.
 
-[#4548](https://github.com/chonamdoo/agentflow-desk/issues/4548)에서 공용 질문 카드(`VC`)의 스크롤 보존 규칙을 보완했다. 선택지 마지막 버튼의 하단 여백(`3px`)을 제거하고 `ResizeObserver`로 스크롤 영역과 입력칸 크기 변화를 추적한다. 재마운트·스크롤 주체 전환·제자리 축소 모두 단일 `applyKeep` 순서(수동 위치 `st` 보존 → 끝 위치 `stick` 유지(선택 행이 보이지 않거나 마지막 행일 때) 또는 보이는 선택 행 `ensureIn` 유지 → 활성 답변 칸 `K`)로 맞췄다. `.replyScroll`과 `.replyBody` 전환 및 웹 데스크톱↔휴대폰 재마운트(`960×720↔280×280`, `700×300→580×300→340×300→280×280`) 때는 `mT`의 공유 `keep` 참조로 선택 상태, 일반 초안, 스크롤 위치, 활성 입력(`기타 답변`·`메시지`·키보드 선택 행)과 커서 범위를 보존한다. 선택지 초점 복원 시 스크롤을 덮는 `ensureIn`은 호출하지 않고 실제 재마운트가 일어날 때만 기록해 `[w]` 처리 뒤 잔류 값을 비운다. 부분 노출 답변 칸의 마우스 클릭·터치 탭·길게 누름은 타이머 없이 포인터·취소·키보드 상태로 구분해 스크롤과 커서를 보존한다. `web 280×280`·`320×320`·`344×330`과 `phoneWeb 390×280`·`421×280`처럼 좁고 낮은 창에서는 기존 `--limit:44px;--pad:1px`와 `margin-top:4px`를 재사용해 마지막 선택지(`48px`)와 답변 칸(2줄, 내부 스크롤)을 함께 보인다. `field-sizing` 미지원 환경(`field-sizing:fixed`)에서도 리사이즈 시 인라인 높이를 다시 맞춘다.
+[#4548](https://github.com/chonamdoo/agentflow-desk/issues/4548)에서 정한 질문 선택, 직접 쓴 답과 커서 위치를 유지한다. 웹은 960×720과 500×288 사이에서 크기를 바꾼다. 접은 뒤 펼쳐도 선택한 행을 다시 찾을 수 있어야 한다. 사용자가 위로 올려 읽던 위치를 강제로 맨 아래로 보내지 않는다.
 
-[#4562](https://github.com/chonamdoo/agentflow-desk/issues/4562)에서 질문 제출 뒤 `.historyLog`의 마지막 답변 노출과 작은 창·가로 화면의 두 줄 초안 잘림을 고쳤다. `.historyLog article>.mine:last-child` 하단 여백(`24px`)을 제거하고 `max-height:360px`에서 본문 하단 여백을 `--s1u`(`4px`)로 줄여 초기 노출 높이를 확보했다. 좁은 데스크톱(`composer < 340px`, `max-height:640px`)은 `height:auto;border-block:0`으로, 휴대폰(`max-height:360px`)은 `max-height:46px`로 맞춰 두 줄 초안이 잘리지 않게 했다. `max-height:360px` 데스크톱의 `.titlebar`(`36px`)와 `.mirDock` 여백을 정리하고, `max-height:299px`에서는 데스크톱 입력창 여백을 `--s0_5u`(`2px`)로 줄이고 휴대폰(`.netline`·`.packing`·`.replyScroll` 없음)은 `.phoneheader`(`메뉴`·`스레드` 유지, `display:flex;justify-content:space-between`), `.historyHead`, `.activityRow`를 높이 `--s8u`(`48px`) 한 행(`row-gap:var(--s0_5u)`)으로 합쳐 `667×200`에서도 마지막 답변의 온전한 한 줄과 위쪽 스크롤, 메뉴·스레드·바로가기·미러·에이전트·첨부·음성·전송·탭 접근, 터치 크기(`iOS/웹 44px`, `Android 48px`), 1px 입력창 선을 유지한다. `.jumpIndex`가 열리면 `.phoneheader`를 숨기고(`visibility:hidden;pointer-events:none`) `.historyWrap`에 `z-index:3`을 줘 `질문 전체`·`북마크`·`목록 닫기` 클릭을 가로채지 않는다. 폭 `599px` 이하에서는 `turn-rail-mobile-trigger`의 텍스트·꺾쇠만 숨기고 `turn-rail-back-btn`(`원래 위치`)의 아이콘은 보존한다.
+[#4562](https://github.com/chonamdoo/agentflow-desk/issues/4562)와 [D17 입력창](MODEL-MODES.md#입력할-공간을-먼저-남긴다)을 함께 확인한다. 질문을 제출한 뒤 마지막 답변을 읽을 수 있어야 한다. 낮은 창과 휴대폰 가로 화면에서 두 줄 초안의 아래쪽이 잘리면 안 된다. 말하기 버튼이 접힌 화면에서는 ＋를 열어 접근한다. 667×200은 키보드가 열린 예외다. 최소 크기를 내리는 기준으로 쓰지 않는다.
 
 ## 설정의 업데이트 알림
 
@@ -161,7 +161,7 @@
 | iPhone | 390×844 | 다크·라이트 | 4 | 702.0 (60 / 82) | 315.9 | 315.9 | 362 / 362 | 60 / 44 | — |
 | iPhone | 667×200 | 다크·라이트 | 4 | 160.0 (40 / 0) | 72.0 | 72.0 | 643 / 643 | 52 / 44 | — |
 
-33개 조합과 작은 화면 전송/0건 완료 18개 조합을 `node docs/design/nara/check-feature-links.mjs approvals`로 실행해 확인했다. 포함 범위는 대화칸 외곽(머리줄·하단 탭 마진·연결 안내) 차감, 입력창과 독 폭 일치(`≤ 1px`), 공용 입력창 1px 안쪽 선(초점 전·후 동일), 초안 2줄 보존, 가로 넘침 없음, `접기`/`펼치기`·승인 버튼의 휴대폰 터치 크기(Android·모바일 웹 48px, iOS 44px), 작은 화면(`높이 ≤ 520px` 또는 `폭 < 600px`) 2줄 전송 시 자동 접기와 `Range` 글자 표시(`≥ 22px`), `새 응답` 미표시(`unread="false"`, `away="false"`), `펼치기` 재오픈, 0건 처리 완료 시 빈 목록 상자 완전 제거와 입력창 초점 이동·하단 탭 복귀(`tabs.bottom ≤ innerHeight`), `667×200` `.inputChip` 미잘림·인접 유지, 지속 `role="status" aria-live="polite"` 노드 동일성, 모바일 `확인`·`프로젝트` 탭 전환, 모바일(`회의록 요약`)·데스크톱 다른 대화 전환 해제·복귀, `Enter` 반복 `keydown`(keyup 없음) 연속 승인 방지다.
+승인 39개 조합과 작은 화면 전송/0건 완료 30개 조합을 `node docs/design/nara/check-feature-links.mjs approvals`로 실행해 확인했다. 포함 범위는 대화칸 외곽(머리줄·하단 탭 마진·연결 안내) 차감, 입력창과 독 폭 일치(`≤ 1px`), 공용 입력창 1px 안쪽 선(초점 전·후 동일), 초안 2줄 보존, 가로 넘침 없음, `접기`/`펼치기`·승인 버튼의 휴대폰 터치 크기(Android·모바일 웹 48px, iOS 44px), 작은 화면(`높이 ≤ 520px` 또는 `폭 < 600px`) 2줄 전송 시 자동 접기와 `Range` 글자 표시(`≥ 22px`), `새 응답` 미표시(`unread="false"`, `away="false"`), `펼치기` 재오픈, 0건 처리 완료 시 빈 목록 상자 완전 제거와 입력창 초점 이동·하단 탭 복귀(`tabs.bottom ≤ innerHeight`), `667×200` `.inputChip` 미잘림·인접 유지, 지속 `role="status" aria-live="polite"` 노드 동일성, 모바일 `확인`·`프로젝트` 탭 전환, 모바일(`회의록 요약`)·데스크톱 다른 대화 전환 해제·복귀, `Enter` 반복 `keydown`(keyup 없음) 연속 승인 방지다.
 
 | 기기 | 크기 | 테마 | 전송 후 자동 접기 (S1) | `Range` 글자 노출 (S1) | `펼치기` 높이 | 0건 완료 (S3) | `Range` 글자 노출 (S3) | 하단 탭 하단 / 창 높이 |
 | --- | --- | --- | --- | ---: | ---: | --- | ---: | --- |

@@ -1082,6 +1082,24 @@ pub(crate) fn emit_room_message_event_tx(
     Ok(())
 }
 
+pub(crate) fn unlock_estopped_rooms_on_tx(tx: &Connection, now: i64) -> Result<usize, DbError> {
+    let room_ids: Vec<String> = tx
+        .prepare("SELECT room_id FROM p4_rooms WHERE state = 'ESTOPPED' ORDER BY room_id")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for room_id in &room_ids {
+        tx.execute(
+            "UPDATE p4_rooms SET \
+                 state = CASE WHEN archived_at IS NULL THEN 'HALTED_LOOP' ELSE 'ARCHIVED' END, \
+                 turn_owner = NULL, turn_seq = turn_seq + 1, updated_at = ?1 \
+             WHERE room_id = ?2",
+            params![now, room_id],
+        )?;
+        emit_room_updated_event_tx(tx, room_id)?;
+    }
+    Ok(room_ids.len())
+}
+
 pub(crate) fn emit_room_updated_event_tx(tx: &Connection, room_id: &str) -> Result<(), DbError> {
     let row = load_room_row(tx, room_id)?;
     let members = load_room_members(tx, room_id)?;

@@ -28,8 +28,9 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
   --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
 bash experiments/desk-gpui/scripts/test-codesign-identity.sh
 swift test --package-path native/computer-use-macos --filter CodeSigningTests
+sh tools/gallery-gate.sh
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features test-support \
-  --test agent_config_scroll_layout --test pane_layout_audit --test project_header_layout --test settings_pane_layout --test ux_reliability_layout
+  --test settings_pane_layout
 ```
 
 ---
@@ -95,10 +96,11 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **RT-7** | 라이브 모델 탐색 후 `GET /api/snapshot` 계약 파싱 | 백그라운드 라이브 모델 탐색 완료 후(Codex raw `ultra` 등 신규 effort 값, 홈 러너 미연결 `responsive`/`capabilities`, `claude`/`codex` agent-config root 포함) Web 클라이언트 로드 | `app/packages/contracts` `Snapshot.safeParse`와 `agent-config` 파싱이 오류 없이 통과하고 UI 설정 변경·저장이 정상 동작한다. |
 | **RT-8** | 팀 결과가 빠진 채 끝난 턴의 알림과 작업 요청 (#5062) | 화면을 연 채 팀원을 띄운 작업 턴이 결과를 낸 뒤, ① 후속 답 없이 끝남 ② 실패하거나 멈춤 ③ 줄 선 다음 턴에서만 팀 결과가 빠짐 (`pm_work_tasks_e2e`의 `a_result_handed_in_without_its_team_is_told_and_not_counted`, `only_the_turn_that_lost_its_team_loses_its_request`) | ①은 새로고침 없이 답 **아래**에 `팀 결과가 빠졌을 수 있어요`가 보이고 그 턴의 요청을 거둔다. ②도 요청을 거두며, 팀이 없던 턴의 요청은 남는다. ③에서 앞 턴의 요청은 그대로 승인할 수 있다. 팀이 도는 턴의 요청은 `409 team_still_working`이다. |
 | **RT-9** | 팀원까지 합친 사용량과 끊긴 턴 (#4988) | 팀원을 띄운 턴에서 대화의 사용량을 연 채 ① 도는 중에 본다 ② 정상으로 끝난다 ③ 도는 중에 서버를 강제로 끄고 다시 켠 뒤 이어 한다 ④ 멈춘다 ⑤ `agy` 봇이 답하는 방을 멈춘다 (`pm_team_usage_e2e`) | ① 도는 값에 `약`이 붙고 까닭이 한 줄 보인다. ② 확정값 하나로 바뀌고 `약`이 사라진다. 팀원 몫을 두 번 더하지 않는다. ③ 꺼지기 전의 몫이 남고, 다음 턴은 늘어난 만큼만 더하며, `약`은 남는다. ④·⑤ 그때까지 쓴 값이 `0`으로 바뀌지 않고 `약`이 붙는다. |
-| **RT-10** | 보드와 PM 요약의 팀원 수와 팀 상태 (#4991) | ① 작업이 0개인 PM 대화에서 팀원을 띄운다 ② 같은 팀원이 다음 턴에 다시 나온다 ③ 끝난 팀원의 늦은 진행이 온다 ④ 작업 세션이 팀원을 띄운다 ⑤ 팀이 없는 대화를 연다 (`pm_work_tasks_e2e`의 `one_team_count_reaches_the_list_the_summary_and_the_notice_even_without_tasks`) | ①·④ 목록, 대화 상세, PM 요약의 수와 상태가 같고 알림의 `revision`이 목록과 같다. ② 한 번만 센다. ③ 끝난 팀원이 일하는 중으로 돌아가지 않는다. ⑤ `team`은 `null`이고 PM 요약에 팀 줄이 없다. 다른 프로젝트의 휴대폰은 `404`, 잘못된 토큰은 `401`이다. |
+| **RT-10** | 보드와 PM 요약의 팀원 수와 팀 상태 (#4991) | ① 작업이 0개인 PM 대화에서 팀원을 띄운다 ② 같은 팀원이 다음 턴에 다시 나온다 ③ 끝난 팀원의 늦은 진행이 온다 ④ 작업 세션이 팀원을 띄운다 ⑤ 팀이 없는 대화를 연다 (`pm_work_tasks_e2e`의 `one_team_count_reaches_the_list_the_summary_and_the_notice_even_without_tasks`) | ①·④ 목록, 대화 상세, PM 요약의 수와 상태가 같고 알림의 `revision`이 목록과 같다. ② 한 번만 센다. ③ 끝난 팀원이 일하는 중으로 돌아가지 않는다. ⑤ `team`은 `null`이고 PM 요약에 팀 줄이 없다. 다른 프로젝트의 휴대폰은 `404`, 잘못된 토큰은 `401`이다. 실패한 턴의 팀은 `stopped`, 꺼졌는지 확인 못 한 CLI가 남으면 `stopping`, `estop`은 `policy_stop`이면서 오류 코드가 없거나 `estop_active`일 때만이다. |
 | **RT-11** | 팀원까지 멈춘 것을 확인하고 답하기 (#4989) | ① 도는 팀원이 있는 대화를 멈춘다 ② 신호 없이 남는 프로세스가 있는 PM 대화(작업 0개 포함)를 `"workTasks":"stop"`으로 보관한다 ③ 그 상태로 서버를 다시 켠다 ④ `checkOnly: true`로 다시 확인한다 ⑤ 작업 둘을 멈추는 중에 서버를 강제로 끈다 (`pm_work_tasks_e2e`의 `a_conversation_without_tasks_is_put_away_only_after_its_whole_team_ended`, `checking_again_sends_no_signal_even_to_a_proven_teammate`, `a_server_killed_while_stopping_leaves_no_task_half_stopped`) | ① 팀원까지 끝난 뒤 답한다. 정상으로 끝난 턴의 개발 서버는 남는다. ② `409 work_tasks_not_stopped`이고 보관은 0건이며 PID와 끝내는 방법이 보인다. ③ `stopping`이 그대로다. ④ 신호를 보내지 않고, 사람이 직접 끝내면 풀린다. ⑤ 일부만 멈춘 작업이 없고 다시 켜도 시작하지 않는다. |
+| **RT-12** | 대화의 에이전트 목록 (#5231) | ① 일반 대화에서 팀원 둘을 띄우고 한 명이 끝난 뒤 늦은 진행이 온다 ② 다음 턴에 같은 팀원이 다시 나온다 ③ PM 대화에서 작업 셋을 시작하고 그 안에서 팀원을 띄운다 ④ 첫 페이지를 읽은 뒤 목록이 바뀐다 ⑤ 팀원을 볼 수 없는 제공자의 대화를 연다 ⑥ 휴대폰으로 프로젝트 대화와 프로젝트 없는 대화를 읽는다 ⑦ 다시 시도한 작업의 앞 시도 대화를 보관한다 (`pm_work_tasks_e2e`의 `prior_attempt_is_read_only_and_detail_adds_attempts_without_changing_list`, `every_conversation_lists_its_agents_once_and_says_what_it_cannot_see`) | ① 끝난 팀원이 진행으로 돌아가지 않고 `session_agents`의 `revision`이 목록과 같다. ② 두 번 세지 않는다. ③ 작업 세션과 run은 따로 세지 않고 팀원의 `parentKey`가 작업이다. 모든 페이지의 줄 수가 `counts`와 같다. ④ `409 agents_cursor_stale`이다. ⑤ `counts`가 `null`이고 `0`으로 보이지 않는다. ⑥ 허용 프로젝트와 프로젝트 없는 대화는 `200`이고 `accountLabel`이 없다. 다른 프로젝트는 `404`이고 알림도 오지 않는다. ⑦ 앞 시도의 `target`이 지금 시도의 작업을 가리키고, 팀원을 볼 수 없으면 `counts`가 `null`이다. |
 
-- [ ] **RT-1 ~ RT-11** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
+- [ ] **RT-1 ~ RT-12** GPUI, Web, Server 실시간 동기화 회귀 검증 통과
 
 ---
 
@@ -117,7 +119,7 @@ cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpu
 | **UI-4** | Web UI DOM 오버플로 및 무오류 | 실제 `af-desk-server --web-dir app/apps/web/dist` 대상으로 Chromium에서 `설정 → 일반`, `에이전트 → 메모리`, 주요 세션 화면 검증 | 가로 overflow `0건` (`scrollWidth <= clientWidth`), `console` 오류 `0건`, `pageerror` `0건`, 예상 외 HTTP 4xx/5xx `0건`. |
 | **UI-5** | 네 제공자 훅 설정 조회 및 경계 차단 (`#5006`) | 격리 홈·프로젝트에 `claude`(`.claude/settings.json`), `codex`(`.codex/hooks.json`·`.codex/config.toml`), `agy`(`.gemini/config/hooks.json`·`.agents/hooks.json`), `grok`(`.grok/hooks/*.json`·`.grok/config.toml`) 훅을 배치하고 `GET /api/agent-config/hooks`, `GET /api/sessions/:id/agent-config/loaded`, `/agents?tab=hooks` 확인 | 모델 호출 `0회`로 네 제공자 훅이 각 출처 파일과 함께 모두 표시되고, 세션별 조회는 해당 제공자 훅만 반환한다. 심볼릭 링크·중간 조상 링크·잘못된 JSON/TOML은 오류로 분리되며 다른 제공자 훅 조회는 깨지지 않는다. TOML 오류 원문 줄과 민감 키/커스텀 헤더/배열 값/URL/matcher 비밀 값은 마스킹된다. |
 
-- [ ] **UI-1 ~ UI-3** `pane_layout_audit`, `agent_config_scroll_layout`, `settings_pane_layout`, `ux_reliability_layout` 전 조합 통과
+- [ ] **UI-1 ~ UI-3** `sh tools/gallery-gate.sh`, `settings_pane_layout` 전 조합 통과
 - [ ] **UI-4** 실제 브라우저 DOM 오버플로 `0건` 확인
 - [ ] **UI-5** 네 제공자 훅 조회·경계 차단·비밀 마스킹(`#5006`) 확인
 
@@ -200,9 +202,9 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 |---|---|---|---|
 | **Q2-1** | 구독 사용 가능 집계·오류 거부 (`T-D1`, `T-D2`) | `GET /api/af/review/status?projectId=<id>`, `PUT /api/af/review/config`, `POST /api/af/review/floor` | 미로그인·비활성·미설치 공급자 제외 후 `usableCount`와 `drift`(`fewer`/`none`/`more`)를 계산한다. `provider_unusable`(`409`), `invalid_effort`(`422`), `confirm: true` 누락(`400`)을 거부한다. |
 | **Q2-2** | Web/GPUI 슬롯·병렬 제한·하한 확인 (`T-D3`, `T-D4`) | Web `af-workflow-dialog`/`af-start-dialog`, GPUI `AfWorkflowModal`/`AfStartTaskModal` | `usableCount < 2`이면 `af-review-parallel-2`를 숨기고 `af-review-degraded-notice`를 표시한다. `supportsEffort=false` 공급자는 강도 선택기를 숨기고, `af-review-floor-toggle`은 확인 후 `confirm: true`만 전송한다. |
-| **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `review_slots_layout` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `review_slots_layout`과 `af-feature-map-check`를 모두 통과한다. |
+| **Q2-3** | 실행 카드 원장 스냅샷 분리 (`T-D5`, `T-D6`) | `af-board/1` `runs[].review`, Web `AfRunReviewersView`, GPUI `render_run_reviewers`, `sh tools/gallery-gate.sh` | 실행 카드는 라이브 구독 캐시가 아닌 `run.review` 원장 스냅샷으로만 배지(`단일 리뷰` 포함)를 렌더링하며, 다크/라이트·창 크기별 `sh tools/gallery-gate.sh`와 `af-feature-map-check`를 모두 통과한다. |
 
-- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web `af-review-panel.test.tsx`, GPUI `review_slots_layout`, `af-feature-map-check` 통과
+- [ ] **Q2-1 ~ Q2-3** `af_review_q2_e2e`, Web 실서버 리뷰 슬롯 점검, `sh tools/gallery-gate.sh`, `af-feature-map-check` 통과
 
 ---
 

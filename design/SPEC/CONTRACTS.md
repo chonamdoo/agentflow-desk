@@ -1952,7 +1952,7 @@ gates:
   - 정의 변경·상태 손상으로 무효화된 `NEEDS_YOU` 실행은 소유자 취소만 허용하고 늦게 도착한 `DONE_VERIFIED`·봉인은 무시한다. 종결 이후 도착한 응답은 실행 상태를 변경하지 않는다. 과거 `SUCCEEDED` 기록은 재작성하지 않는다.
 - **놓친 워크플로 예약 건너뛰기(#5216, 소유자 결정 2027-01-02).** 봇 워크플로 예약(`type: "schedule"`)은 예정 시각에서 10분 넘게 지난 회차를 실행하지 않고 건너뛴다. 정확히 10분 늦은 회차는 실행하고, 그보다 늦으면 건너뛴다. 이 규칙은 봇 루틴의 `missedPolicy`와 자동화의 `catchUpMissed`에는 적용하지 않는다.
 - **워크플로 예약 시간대(#5226, 소유자 결정 2027-01-02).** 봇 워크플로 예약(`type: "schedule"`)은 기존 예약과 새 예약 모두 현지 시간 계산 하나만 쓴다(`timezoneRule`과 `legacy` 계산 없음). `timezone`이 있으면 `CronTimezone::resolve_local`로 해당 IANA 지역과 서머타임 규칙(사라진 시각은 직후 첫 유효 시각, 반복 시각은 첫 1회)으로 계산한다. `CronTimezone::resolve_local`은 `UTC+09:00` 같은 고정 시차 값과 기존 약어(`KST` 등)도 해석하고 저장을 허용한다. 다만 웹 미리보기(`/api/schedules/preview`)는 IANA 이름만 계산하므로, IANA가 아닌 저장값은 오류 대신 안내 문구를 보인다. `timezone`이 없거나 이미 저장된 값을 풀 수 없으면 서버 컴퓨터의 시간대(`CronTimezone::Local`, `TZ` 환경 변수가 유효한 IANA면 그 값)로 계산한다. 새로 만들거나 `trigger`를 고칠 때는 알 수 없는 시간대를 `400 invalid_timezone`으로 거절하며, `trigger`를 보내지 않는 수정은 거절하지 않는다. 저장된 정의는 옮기거나 고치지 않아 정의 내용·해시·버전을 보존한다. 10분 제한(#5216)과 중복 방지 키 형식은 그대로 두며, 봇 일정·자동화의 `timezoneRule`(#4659)은 바꾸지 않는다.
-- **워크플로 취소 뒤 `af abort` 완결(#5220).** `cancel_workflow_run_with_abort_targets`는 한 트랜잭션에서 `workflow_runs.status = 'CANCELLED'`와 연결된 진행 중 위임(`PENDING`·`SUBMITTED`·`RUNNING`·`NEEDS_YOU`)의 `CANCELLED` 전이를 함께 기록한다. `af_run_id`가 있거나 `start_attempted = 1`이면 `afAbort = 'pending'`을 같이 적고, 둘 다 아니면 `afAbort`를 적지 않는다. 취소 라우트는 취소 커밋부터 인메모리 취소, 연결 위임 중단, 이벤트 동기화까지 하나의 `tokio::spawn` 안에서 실행하고 그 결과를 기다린 뒤 같은 응답을 돌려준다. 실행 ID가 이미 있던 위임은 취소 라우트가 `af abort`를 보낸다. 실행 ID가 없던 취소 위임은 `bind_cancelled_af_delegation_run_id_for_abort`(`status = 'CANCELLED'`, `af_run_id` 비어 있음, `afAbort`가 `pending` 또는 `unknown`)로 실행 ID를 원자적으로 먼저 저장한 주체(`af start` 완료 경로, 부팅 조회, 취소 뒤 조회) 한 곳만 `af abort`를 보낸다. `af start`가 불확정 실패(시간 초과·호출 오류·실행 ID 누락·영속 실패)로 끝났는데 위임이 이미 취소됐거나 `NEEDS_YOU`(`start_attempted = 1`, 실행 ID 없음)를 취소하면 재시작 없이 `af status --board`로 조회한 뒤 중단한다. 실행 ID 저장이 DB 오류로 실패하면 최대 3번 시도하고, 그래도 실패하면 소유권을 확인할 수 없으므로 중복 전송을 감수하고 `af abort`를 바로 보낸다. `SUCCEEDED`·`FAILED`로 끝난 워크플로에 늦게 온 취소는 연결 위임을 바꾸지 않는다. 조회가 먼저 실행 ID를 못 찾아 `afAbort = 'unknown'`이 돼도 나중에 `af start`가 실행 ID를 돌려주면 재바인딩해 중단한다. 실행 ID를 못 찾아 적는 `unknown`은 `af_run_id`가 비어 있을 때만 기록해, 다른 경로가 이미 중단 중인 행을 덮지 않는다. 프로젝트를 읽다가 난 일시적 DB 오류는 `unknown`이 아니라 `pending`으로 둔다. 부팅 회수는 단일 순차 작업으로 항목마다 종료 신호를 확인하며 `afAbort = 'pending'`인 행과 `workflow_runs.status = 'CANCELLED'`인데 위임이 아직 진행 중(`PENDING`·`SUBMITTED`·`RUNNING`·`NEEDS_YOU`)인 이전 버전 중단 DB 행만 회수한다. 이미 `CANCELLED`이고 `afAbort`가 없는 행(외부 중단·늦은 완료·구버전 이력)은 건드리지 않는다. `af status --board` 조회가 시간 초과·오류로 실패하면 `afAbort = 'pending'`을 그대로 둬 다음 부팅에서 다시 시도하고, 정상 응답에서 실행 ID를 못 찾거나 프로젝트 경로가 없으면 `afAbort = 'unknown'`으로 남긴다. 부팅 조회가 실행 ID를 `RUNNING`으로 저장한 뒤 워크플로 상태를 다시 읽어 `CANCELLED`면 즉시 중단한다.
+- **워크플로 취소 뒤 `af abort` 완결(#5220, #5253).** `cancel_workflow_run_with_result`는 한 트랜잭션에서 `workflow_runs.status = 'CANCELLED'`(단, 이미 `SUCCEEDED`·`FAILED`·`CANCELLED`면 상태를 덮어쓰지 않음)와 연결된 진행 중 위임(`PENDING`·`SUBMITTED`·`RUNNING`·`NEEDS_YOU`)의 `CANCELLED` 전이를 함께 기록한다. `af_run_id`가 있거나 `start_attempted = 1`이면 `afAbort = 'pending'`을 같이 적고, 둘 다 아니면 `afAbort`를 적지 않는다. 이미 `SUCCEEDED`·`FAILED`로 끝난 워크플로에 늦게 온 취소는 `workflow_runs.status`를 절대 `CANCELLED`로 덮어쓰지 않고(`workflow.run.cancelled` 이벤트 미발행), 연결된 진행 중 위임이 남아 있으면 `reason = 'workflow_cancelled_after_terminal'`로 `CANCELLED` 전이·중단 요청(`af abort` 또는 `NEEDS_YOU` 즉시 조회)까지 수행한다. 이미 `run.done`이 검증되어 `WorkflowDelegationAdvance::Ignored`로 닫히거나 대체·`NEEDS_YOU`로 정리되는 `close_orphaned_workflow_delegation`은 `CloseOnly`로만 상태·사유를 닫고 `afAbort` 기록이나 `af abort` 호출을 하지 않는다(`WCA2`). 살아 있는 고아 위임의 폴러(`poll_af_delegation_until_terminal`), 늦은 `af start` 완료(`submit_persisted_delegation`), 불확정 `af start` 실패(`fail_uncertain_workflow_or_delegation`, 거절 `af_start_declined` 제외), 부팅 복구(`abort_cancelled_workflow_delegation_on_boot`·`lookup_and_bind_workflow_af_run_or_needs_you`)는 워크플로가 `CANCELLED`·`FAILED`·`SUCCEEDED`이면 `reason = 'workflow_cancelled_after_terminal'`(`CANCELLED`는 `'workflow_cancelled'`)로 `CANCELLED` 전이·조회·`af abort`를 수행하며, 기존 `workflow_cancelled_after_terminal` 사유는 이후 바인딩·재진입·`unknown` 기록 시 `workflow_cancelled`로 덮어쓰지 않는다. 취소 응답의 `workflowRun` 객체는 기존 `WorkflowRunRecordSchema`(`z.strictObject`) 호환성을 위해 필드를 추가하지 않고, 최상위 봉투에만 `cancelOutcome`(`cancelled`·`already_cancelled`·`already_terminal`)과 `already_terminal`일 때 `residualDelegationsStopped`·`residualAbortsRequested`·`notice` 안내 문구를 돌려준다. 취소 라우트는 취소 커밋부터 인메모리 취소, 연결 위임 중단, 이벤트 동기화까지 하나의 `tokio::spawn` 안에서 실행하고 그 결과를 기다린 뒤 같은 응답을 돌려준다. 실행 ID가 이미 있던 위임은 취소 라우트가 `af abort`를 보낸다. 실행 ID가 없던 취소 위임은 `bind_cancelled_af_delegation_run_id_for_abort`(`status = 'CANCELLED'`, `af_run_id` 비어 있음, `afAbort`가 `pending` 또는 `unknown`)로 실행 ID를 원자적으로 먼저 저장한 주체(`af start` 완료 경로, 부팅 조회, 취소 뒤 조회) 한 곳만 `af abort`를 보낸다. `af start`가 불확정 실패(시간 초과·호출 오류·실행 ID 누락·영속 실패)로 끝났는데 위임이 이미 취소됐거나 `NEEDS_YOU`(`start_attempted = 1`, 실행 ID 없음)를 취소하면 재시작 없이 `af status --board`로 조회한 뒤 중단한다. 실행 ID 저장이 DB 오류로 실패하면 최대 3번 시도하고, 그래도 실패하면 소유권을 확인할 수 없으므로 중복 전송을 감수하고 `af abort`를 바로 보낸다. `ensure_cancelled_abort_and_send`의 DB 오류 분기도 단일 실행 슬롯과 타임아웃 재시도 경로(`send_af_abort_and_record_with_shutdown`)를 그대로 타며, DB 미기록으로 `record_af_abort_timeout`이 `NotPending`을 반환해도 상한(3회, `WCA6`) 내에서 백오프 재시도 및 최종 `failed`(`af_abort_timeout`) 최선 노력 기록을 수행한다. `mark_cancelled_af_delegation_abort_pending`은 `afAbort`가 `ok`·`pending`·`failed`인 행을 재진입시키지 않으며(`WCA6` 상한 보장), 전이 시 `afAbortReason`과 `afAbortNextRetryAt`을 제거한다. 조회가 먼저 실행 ID를 못 찾아 `afAbort = 'unknown'`이 돼도 나중에 `af start`가 실행 ID를 돌려주면 재바인딩해 중단한다. 실행 ID를 못 찾아 적는 `unknown`은 `af_run_id`가 비어 있을 때만 기록해, 다른 경로가 이미 중단 중인 행을 덮지 않는다. 프로젝트를 읽다가 난 일시적 DB 오류는 `unknown`이 아니라 `pending`으로 둔다. `af abort`가 10초 시간 초과(`af_abort_timeout`)로 끝나면 즉시 영구 `failed`로 버리지 않고 최대 3회(`AF_ABORT_TIMEOUT_MAX_ATTEMPTS = 3`)까지 지수 백오프(기본 1초, 최대 30초)로 재시도한다. 상한 미만에서는 `afAbort = 'pending'`, `afAbortReason = 'af_abort_timeout'`, `afAbortAttempts`, `afAbortNextRetryAt`을 기록해 프로세스 내 백오프 재시도와 부팅 복구(`retry_pending_abort_on_boot`)가 모두 재진입할 수 있게 두고, 상한에 도달하면 `afAbort = 'failed'`, `afAbortReason = 'af_abort_timeout'`으로 최종 확정하며 `afAbortNextRetryAt`을 제거한다. 비시간초과 오류(`af_abort_failed`, `af_abort_unavailable`)는 즉시 `afAbort = 'failed'`로 기록한다. 서버 인스턴스당 `delegation_id` 단위 단일 실행 슬롯으로 동시 중복 `af abort` 재시도를 막으며, 취소 라우트·불확정 실패 조회·부팅 회수 경로 모두 `shutdown_rx`를 전파해 종료 시 대기 중인 재시도 태스크를 즉시 정리한다. 부팅 회수는 단일 순차 작업으로 항목마다 종료 신호를 확인하며 `afAbort = 'pending'`인 행과 `workflow_runs.status IN ('CANCELLED', 'FAILED', 'SUCCEEDED')`인데 위임이 아직 진행 중(`PENDING`·`SUBMITTED`·`RUNNING`·`NEEDS_YOU`)인 이전 버전 중단 DB 행만 회수한다. 이미 `CANCELLED`이고 `afAbort`가 없는 행(외부 중단·늦은 완료·구버전 이력)은 건드리지 않는다. `afAbort = 'pending'`인 행은 `afAbortAttempts`가 상한 이상이면 재호출 없이 최종 `failed`(`af_abort_timeout`)로 닫고, `afAbortNextRetryAt`이 미래면 남은 시각까지 대기한 뒤 재시도한다. `af status --board` 조회가 시간 초과·오류로 실패하면 `afAbort = 'pending'`을 그대로 둬 다음 부팅에서 다시 시도하고, 정상 응답에서 실행 ID를 못 찾거나 프로젝트 경로가 없으면 `afAbort = 'unknown'`으로 남긴다. 부팅 조회가 실행 ID를 `RUNNING`으로 저장한 뒤 워크플로 상태를 다시 읽어 `CANCELLED`·`FAILED`·`SUCCEEDED`면 즉시 중단한다.
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
@@ -1961,7 +1961,7 @@ gates:
 >
 > **구버전 `desk_flags.estop = 1` DB 1회성 안전 이행 7대 불변식 (PR 3 발효):**
 > 1. **부팅 이행 순서**: `finish_connection`에서 끊긴 턴 재시작 예약(`server-rs/crates/af-desk-db/src/migrate.rs:874`)보다 **먼저** 실행해 중단된 턴이 재시작 예약으로 다시 생성되지 않게 한다.
-> 2. **복원 재기록 중지**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:2563-2592`)이 마이그레이션 뒤에 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다.
+> 2. **복원 재기록 중지**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:1185-1196`)이 마이그레이션 뒤에 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다.
 > 3. **`estop_epoch` 세대 카운터 보존**: `server-rs/crates/af-protocol/src/hybrid_worker.rs:945`, `:1342` 등 원격 서명·복원 차단막·14개 DB 테이블에서 쓰이므로 `0`으로 초기화하지 않고 단조 증가(+1) 값으로 보존한다.
 > 4. **무단 자동 실행 `0`회 (파일-DB 2단계 크래시 안전 순서)**: ① `settings.json` 파일에 `automations.enabled = false`를 먼저 원자적으로 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤, ② SQLite 트랜잭션에서 `desk_flags.estop`을 지운다(두 단계 사이 크래시·실패 시 다음 부팅에서 `desk_flags.estop`이 남아 멱등 재실행한다). 같은 트랜잭션에서 `estopped`/`active` 봇을 모두 `paused`로 전환하고(기존 해제처럼 `active` 복귀 금지), `automation_schedules.enabled_override`는 `true` 덮어쓰기만 해제한다(명시적 `false` 덮어쓰기는 보존, `NULL` 일괄 초기화 금지, `server-rs/crates/af-desk-server/src/automation_engine.rs:714-728`). 팩토리 `autonomy_mode`는 `assisted`로 하향하고(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`), 대기 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 전환해 영구 잠금을 해소한다(`estop=0` DB 잔존 방 포함). 진행 중인 코딩 `af` run에는 신호나 `af abort`를 보내지 않는다.
 > 5. **폐기 쓰기 API 계약**: `POST /api/bots/estop`·`/release-challenge`는 `410 Gone` (`code: "estop_retired"`)을 반환하고 본문의 `active`/`estopEpoch`를 해석하지 않는다.
@@ -1983,7 +1983,7 @@ gates:
 - **기억한 비밀 값을 디스크에서 지우지 못할 때(`#2878`).** 전에 디스크에 기억한 비밀 값을 메모리에만 두도록 바꾸거나 연결의 종류를 바꾸는 저장은, 디스크의 옛 값을 지울 수 없으면 아무것도 바꾸지 않고 `500 vault_write_failed`로 거절하며, 이유와 다시 저장하는 방법을 응답에 적는다.
 - **비밀 값 파일 보존(`#2878`).** 연결과 MCP의 비밀 값을 디스크에 기억하라는 저장에서, 서버는 전에 저장한 비밀 값 파일(`<home>/vault.enc.json`)이 있는데 읽지 못하면 파일을 바꾸지 않고 `500 vault_write_failed`로 거절하며, 이유와 다시 저장하는 방법을 응답에 적는다. 브라우저 로그인으로 연결하는 경우에는 로그인을 시작할 때 같은 조건을 먼저 확인해 같은 코드로 거절한다. 그 밖에 메모리에만 두는 저장과 이미 연결된 비밀 값은 그대로 동작한다. 전에 저장한 파일이 없는 경우의 동작은 바꾸지 않는다.
 - **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
-  1. `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 단조 증가 세대 차단막을 보존한다. **(`#5237` 개정, PR 3 발효)**: 구 `desk_flags.estop = MAX(live_estop, backup_estop)` 재기록은 폐기한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automations.enabled = 0`, `automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`, `1`·`true`·`on`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 자동화 꺼짐만 남고 라이브 DB는 무변경으로 fail-safe이며 다음 부팅에서 멱등 재실행한다).
+  1. `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 단조 증가 세대 차단막을 보존한다. **(`#5237` 개정, PR 3 발효)**: 구 `desk_flags.estop = MAX(live_estop, backup_estop)` 재기록은 폐기한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`, `1`·`true`·`on`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 라이브 DB는 무변경이다. `live=1`이면 다음 부팅에서 이행을 재실행하고, `live=0`이면 복원을 다시 실행하며 자동화 꺼짐만 남는 fail-safe다).
   2. 모든 봇의 `policy_epoch`를 `MAX(COALESCE(policy_epoch, 0), COALESCE(live_epoch, 0)) + 1`로 상향한다.
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
   4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
@@ -2695,7 +2695,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **직접 확인 표지(#3223).** `sessions.human_checks`를 등록한다. 기본은 `Unavailable(Disabled)`이며 정적 라우트 게이트는 `POST /api/sessions/*/human-checks`다. 서버와 웹 검증이 끝나면 연다. `items`에 없으면 앱은 화면을 숨긴다.
 - 실제 실행기가 연결되지 않은 스튜디오 세션은 status: "running"으로 저장·반환하지 않고 미실행 상태를 내려 주며, 화면은 서버 상태만 그대로 표시한다.
 - **인라인 시각 보고서 표지 (D17 S0, §37 제9~10항, `NotBuilt == 0` 래칫 준수).** `sessions.inline_reports`(`CapabilityId::SessionsInlineReports`)를 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 새 HTTP 라우트가 없으므로 `routes: []`다. `afdesk_report` MCP 연결과 `render_report` 호출만 이 표지로 게이트한다. 꺼져 있어도 이미 DB에 저장된 `report.v1` 기록의 읽기 전용 표시와 재생은 막지 않는다. 같은 실제 서버로 Web·Mac GPUI·Android·iOS 4앱 통합 검증을 통과한 뒤에만 `available`로 연다. `capabilities.schema`는 `1`을 유지한다.
-- **통합 앱 내 실시간 미러링 표지 (D21 S0/S4/S5, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`, `routes: []`). 각 표지는 호스트 실행 환경 프로브 결과에 따라 노출한다: `live.chrome`은 헤드리스 브라우저 바이너리 존재 시 `Available`(없으면 `MissingDependency`), `live.ios`는 macOS에서 `xcrun --find simctl` 성공 시 `Available`(비-macOS `UnsupportedPlatform`, 미설치 `MissingDependency`), `live.android`는 실행 가능한 `adb` 존재 시 `Available`(없으면 `MissingDependency`)다. `live.surface`는 세 플랫폼 중 하나 이상이 `Available`일 때, `live.remote_control`은 실제 입력 가능한 대상이 하나 이상(`live.chrome`, `live.android`, 또는 `idb`가 함께 설치된 `live.ios`)일 때만 `Available`이다. 시뮬레이터/에뮬레이터 프로브는 기동 시 비차단 프리워밍하며 타임아웃은 `false`로 캐시하지 않는다. `POST /api/sessions/:sid/live-surfaces` 생성 시 `live.surface` 및 대상 플랫폼 표지 미가용은 `503`/`501 capability_unavailable`로, Chrome `url` 스킴/SSRF 위반·Android `targetId` 누락/형식 위반·iOS UDID 형식 위반은 `400`으로 사전 거절하며, iOS `"booted"`/`None`은 구체적 부팅 UDID로 해석해 단일 점유(`409 in_use`)를 강제한다. 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이며, 민감 화면·기기 잠금 감지 시(Chrome URL/DOM 검사, Android `dumpsys window` 잠금·포커스 `FLAG_SECURE` 검사, iOS 캡처 실패 오류 메시지 표지 기반) 자동으로 `sensitive_screen_redacted`·`device_locked`로 전환해 프레임 발행을 중단하고 제한 해제 시 `Live`로 자동 복귀한다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
+- **통합 앱 내 실시간 미러링 표지 (D21 S0/S4/S5, §27.8, `NotBuilt == 0` 래칫 준수).** `live.surface`, `live.android`, `live.ios`, `live.chrome`, `live.remote_control` 5종을 등록한다(공용 키 상수는 `af-protocol::live_surface`, `routes: []`). 각 표지는 호스트 실행 환경 프로브 결과에 따라 노출한다: `live.chrome`은 헤드리스 브라우저 바이너리 존재 시 `Available`(없으면 `MissingDependency`), `live.ios`는 macOS에서 `xcrun --find simctl` 성공 시 `Available`(비-macOS `UnsupportedPlatform`, 미설치 `MissingDependency`), `live.android`는 실행 가능한 `adb` 존재 시 `Available`(없으면 `MissingDependency`)다. `live.surface`는 세 플랫폼 중 하나 이상이 `Available`일 때, `live.remote_control`은 실제 입력 가능한 대상이 하나 이상(`live.chrome`, `live.android`, 또는 `idb`나 `axe`가 함께 설치된 `live.ios`)일 때만 `Available`이다. 시뮬레이터/에뮬레이터 프로브는 기동 시 비차단 프리워밍하며 타임아웃은 `false`로 캐시하지 않는다. `POST /api/sessions/:sid/live-surfaces` 생성 시 `live.surface` 및 대상 플랫폼 표지 미가용은 `503`/`501 capability_unavailable`로, Chrome `url` 스킴/SSRF 위반·Android `targetId` 누락/형식 위반·iOS UDID 형식 위반은 `400`으로 사전 거절하며, iOS `"booted"`/`None`은 구체적 부팅 UDID로 해석해 단일 점유(`409 in_use`)를 강제한다. 표지가 열려도 `mobile:readonly`의 원격 조작·입력은 항상 `403 forbidden`이며, 민감 화면·기기 잠금 감지 시(Chrome URL/DOM 검사, Android `dumpsys window` 잠금·포커스 `FLAG_SECURE` 검사, iOS 캡처 실패 오류 메시지 표지 기반) 자동으로 `sensitive_screen_redacted`·`device_locked`로 전환해 프레임 발행을 중단하고 제한 해제 시 `Live`로 자동 복귀한다. 전환 기간 동안 `/ws/browser`의 기존 가용성 정책은 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **대표 PM 자율 위임 예약 표지 (D22 Option A, `ADR-0041`).** 기능 표지 ID `"sessions.pm_auto_delegation"`을 예약한다(`routes: []`, 기본 상태 `Unavailable(Disabled)`). 기존 `sessions.pm_work_tasks`(§54.8)와는 별도 표지다. S0-Contract 단계에서는 아직 `CapabilityId`에 등록하지 않으며, 후속 `D22 S2b`에서 타입 생성과 함께 등록해 게이트 릴리스 전까지 `disabled`로 유지한다. `capabilities.schema`는 `1`을 유지한다.
 - **자율 Todo 수명주기 표지 유보 (D23 S0 + S1C, `ADR-0042`).** S0 + S1C 계약 단계에서는 새 `CapabilityId`를 `capabilities.rs`에 등록하지 않는다. 런타임 배선 시 등록하며 `capabilities.schema`는 `1`을 유지한다.
 - **결과물 표지(#3224).** `sessions.results`를 등록한다. `routes: []`다. 기본은 `Unavailable(Disabled)`이며 서버와 웹 검증이 끝나면 연다. 기존 `/api/artifacts`는 이 표지로 닫지 않는다. `items`에 없으면 앱은 대화의 `결과`를 숨긴다. `AFDESK_B_OFF=1`이어도 읽기는 열어 둔다.
@@ -2708,6 +2708,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
 - **대화 예약 표지 (`sessions.schedules`, `#5230`, §61).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 §61의 경로는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 대화 예약 화면을 보인다.
+- **대화 에이전트 목록 표지 (`sessions.agents`, `#5231`, §62).** 데이터베이스와 데이터 폴더가 있으면 `available`이다. 없으면 `disabled`이고 `GET /api/sessions/*/agents`는 `503 capability_unavailable`이다. 앱은 이 표지가 `available`일 때만 §62를 읽는다.
 - **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].capabilities`, `runner.providers[].models[]`, ADR-0013 §2.2)
@@ -5805,7 +5806,88 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ---
 
+## 62. 대화의 에이전트 목록 (`#5231`)
+
+대화 하나에서 일하는 에이전트와 일한 에이전트를 페이지로 나눠 읽는다. 일반 대화와 PM 대화 모두 읽는다. 읽기만 한다. 새 표는 없다. 표지는 `sessions.agents`다(§28).
+
+### 62.1 경로
+
+`GET /api/sessions/:id/agents?scope=active|past&limit=&cursor=`
+
+- `scope`를 빼면 `active`다. `limit`은 1~100이고 빼면 50이다. 다른 값은 `400 invalid_request`다.
+- 인증이 없으면 `401`이다. 허용 프로젝트 밖이거나 없는 대화는 같은 `404 session_not_found`다. `mobile:readonly`도 읽는다. 프로젝트가 없는 대화는 `GET /api/sessions/:id`와 같은 범위 규칙으로 읽는다.
+- `settings.sessions.pmWorkTasks`가 꺼져 있으면 작업을 읽지 않고 `af`도 부르지 않는다. 작업 줄은 없고 `taskCounts`는 `null`이다. 대화의 팀원은 그대로 준다.
+- 한 응답의 대화·작업·앞 시도·팀원은 DB의 한 순간을 함께 읽은 것이다. run의 상태는 그다음에 읽는다.
+
+```json
+{"schema":"desk-session-agents/1","sessionId":"<대화>","projectId":"<프로젝트 또는 null>",
+ "scope":"active","revision":"<16자리>","observation":"observed","unobserved":[],
+ "counts":{"running":1,"waiting":1,"blocked":0,"done":1,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":2,"past":2,"total":4},
+ "taskCounts":{"running":0,"waiting":1,"blocked":0,"done":0,"failed":1,"cancelled":0,"unconfirmed":0,
+   "active":1,"past":1,"total":2},
+ "items":[{"key":"thread:<대화>:<childThreadId>","parentKey":null,"kind":"teammate","status":"running",
+   "title":"자료 조사","role":null,"provider":"<id>","model":"<모델 또는 null>","reason":null,"detail":null,
+   "attempt":null,"startedAt":"2027-01-02T05:00:00.000Z","endedAt":null,"unobserved":[],
+   "target":{"type":"teammate","sessionId":"<대화>","threadId":"<childThreadId>","turnId":"<턴>","itemId":"<카드>"},
+   "accountLabel":"<소유자에게만>"}],
+ "nextCursor":null}
+```
+
+### 62.2 세는 규칙
+
+- **한 실행은 한 줄이다.** 줄의 이름은 `key`다.
+  - 작업은 `task:<부모 대화>:<작업>:<시도>`다. 작업 세션과 `af` run은 따로 줄을 만들지 않는다. 앞 시도는 다른 줄이다. 승인을 기다리는 계획의 작업은 넣지 않는다.
+  - 팀원은 `thread:<대화>:<childThreadId>`다. 여러 턴에 나와도 한 줄이다. 중복 제거와 끝 판정은 §54.8의 집계 하나(`session_team_on_conn`, 모든 턴)를 그대로 쓴다. 토큰은 읽지 않는다. 끝난 뒤 늦게 온 진행은 되살리지 않는다. 감독 역할(`coordinator`, `monitor`, `narrator`)은 넣지 않는다.
+- `parentKey`는 부모 줄의 `key`다. 작업 안 팀원은 그 작업이나 부모 팀원을 가리킨다. 부모 줄은 다른 `scope`나 다른 페이지에 있을 수 있다.
+- `counts`는 작업과 팀원을 더한 줄 수다. `taskCounts`는 작업만 센다. 프로젝트가 있는 PM 대화가 아니면 `taskCounts`는 `null`이다. 작업 안 팀원은 `taskCounts`에 넣지 않는다.
+- `scope`마다 마지막 페이지까지 읽은 줄 수는 `counts.active`, `counts.past`와 같다.
+
+| 묶음 | `status` | 작업 | 팀원 |
+|---|---|---|---|
+| `active` | `running` | 일하는 중 | 일하는 중 |
+| `active` | `waiting` | 순서·자리·사람의 답을 기다림 | 차례나 승인을 기다림 |
+| `active` | `blocked` | 멈췄거나 막힘, 시작을 확인하지 못함 | 한도 |
+| `past` | `done` · `failed` | 완료 · 실패 | 완료 · 실패 |
+| `past` | `cancelled` | 취소, 또는 다시 시도해 바뀐 앞 시도(`reason: "superseded"`) | 취소나 거절 |
+| `past` | `unconfirmed` | 바뀌었지만 끝을 보지 못한 앞 시도 | 끝을 보지 못함 |
+
+- `reason`은 까닭의 코드다. 작업은 §54.4의 값과 `superseded`, 팀원은 `turn`, `approval`, `usage_limit`, `declined`다. `detail`은 기다리거나 막히거나 실패한 줄의 한 줄 설명이다(200자, 비밀 가림). 둘 다 없으면 `null`이다.
+- `target`은 상세로 갈 곳이다. `type`은 `session`(`sessionId`), `run`(`runId`), `task`(`sessionId`는 부모 대화, `taskId`), `teammate`(`sessionId`, `threadId`, `turnId`, `itemId`) 가운데 하나다. 모르는 값이면 이동을 그리지 않는다. 작업의 대화가 보관됐거나 지워졌으면 `session`을 쓰지 않는다. 앞 시도의 `task`는 지금 시도의 `taskId`를 가리킨다.
+- 새것이 먼저다. `active`는 시작, `past`는 끝난 시각 순이다. 끝을 확인한 앞 시도의 `endedAt`은 마지막 턴이 끝난 시각이다.
+
+### 62.3 확인할 수 없음
+
+`0`과 "모름"을 섞지 않는다.
+
+| `observation` | 뜻 | `counts` |
+|---|---|---|
+| `observed` | 모두 볼 수 있다. `0`은 정말 없다는 뜻이다 | 수 |
+| `unsupported` | 제공자가 팀원을 알려 주지 않는다 | `null` |
+| `unobservable` | 지금은 읽을 수 없다(모르는 제공자, 지워진 작업 대화, `AFDESK_B_OFF=1`) | `null` |
+
+- `unobserved`는 못 본 곳이다. `children`은 이 대화의 팀원, `taskChildren`은 작업 안 팀원이다. 못 본 작업 줄의 `unobserved`에는 `children`이 있다. 보관된 작업 대화의 팀원은 계속 읽는다.
+- 한 곳이라도 못 보면 `counts`는 `null`이다. 둘이 섞이면 `unobservable`이 이긴다. 본 줄은 `items`에 그대로 준다. `taskCounts`는 작업 기록에서 세므로 그대로 준다.
+
+### 62.4 이어 읽기
+
+- `cursor`는 뜻을 풀지 않는 문자열이다. `(대화, scope, revision)`에 묶인다.
+- 그사이 목록이 바뀌면 `409 agents_cursor_stale`이다. 첫 페이지부터 다시 읽는다. 다른 대화나 다른 `scope`의 커서, 깨진 커서, 목록 밖을 가리키는 커서는 `400 invalid_cursor`다.
+- `revision`은 두 `scope`의 모든 줄로 만든다. 누가 읽어도 같다. 진행 중인 팀원의 말과 토큰은 넣지 않으므로 그것만으로 커서가 낡지 않는다. 계정 이름도 넣지 않는다.
+
+### 62.5 계정 이름
+
+`accountLabel`은 소유자에게만 준다(`desktop_owner`, `ssh_attach`). 없으면 `null`이다. 다른 사람의 응답에는 이 필드가 없다. 지금 그 대화에 고른 계정이며, 앞 턴이 쓴 계정과 다를 수 있다.
+
+### 62.6 이벤트
+
+목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. `projectId`가 `null`이면 그 대화를 읽을 수 있는 휴대폰에 간다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
+
 ## 변경 기록
+
+### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 2단계: 이행 함수 준비와 복원 크래시 경계 정정 (`§26.3`·`§26.4`, #5237)
+
+복원 교체 단계에서 `settings.json` 저장과 DB `rename()` 사이에 크래시가 나면 라이브 DB에 따라 복구가 갈린다고 `§26.4`를 고쳤다. `live=1`이면 다음 부팅이 이행을 재실행하고, `live=0`이면 복원을 다시 실행하며 자동화 꺼짐만 남는다. `design/model/src/bin/abort_model/estop_retirement.rs`에 두 경로를 먼저 넣고 반례 0건을 확인했다. 스테이징 정화 목록에서 `automations.enabled = 0`을 뺐다. 전역 자동화는 교체 단계의 `settings.json`에서만 끄고, SQLite의 개별 `automations.enabled`는 보존한다. 이행 함수는 `af-desk-db`의 `estop_retirement`에 준비했고 부팅과 복원에는 아직 연결하지 않았다. 닿는 패키지: `af-desk-db`, `af-desk-db-bots`, `af-desk-db-delivery`, `af-desk-server`.
 
 ### 2027-01-02 · 대화 예약 (`§28`·`§55`·`§61`, #5230)
 
@@ -7046,6 +7128,13 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 |---|---|---|---|
 | 1 | §54.8의 `children`, `team`, `unobserved`, `childItems`를 구현됨으로 바꾸고 세는 범위, 중복 제거, `0`과 `null`의 뜻을 적었다. 선택 필드라 모르는 앱의 동작은 바뀌지 않는다. | 작업이 없는 PM 대화에서는 팀이 보이지 않았고, 화면마다 따로 세면 수가 달라진다. | `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
 | 2 | 팀 키와 상한이 생기기 전(`#4990`)의 `usedTokens`, `limitTokens`, `budget`의 한계를 적었다. | 아직 집행하지 않는 상한을 집행하는 것처럼 읽히면 안 된다. | 문서만 |
+
+### 2027-01-02 · 대화의 에이전트 목록 (`§28`·`§62`, #5231)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §62의 `GET /api/sessions/:id/agents`, 알림 `session_agents`, 표지 `sessions.agents`를 더했다. 표는 더하지 않았고 팀원 집계는 §54.8과 같은 구현을 쓴다. | 일반 대화에는 목록이 없었고, 최근 턴만 가진 앱이 세면 지난 수와 실패 수가 틀린다. | `af-protocol`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server` |
+| 2 | 못 본 것이 있으면 `counts`를 `null`로 준다. | `0`으로 보이면 에이전트가 없는 것으로 읽힌다. | `af-desk-server` |
 
 ### 2027-01-02 · 같은 대화 내 컨텍스트 인계 및 누적 인계 체인 (#5272)
 

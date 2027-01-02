@@ -1,0 +1,1988 @@
+.naraSection {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.naraSection header {
+  background: none;
+  position: static;
+  height: auto;
+  padding: 0 2px;
+  border: 0;
+  display: grid;
+  gap: 4px;
+}
+.naraSection header h3 {
+  font-size: var(--t4);
+  line-height: 1.42;
+  font-weight: 630;
+}
+.naraSection header p,
+.naraName small {
+  font-size: var(--t2);
+  color: var(--fg3);
+  line-height: 1.5;
+}
+.naraFields {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r3);
+  padding: 6px 16px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+.naraFields > * {
+  margin-block: 9px;
+}
+.naraFields > .naraItem,
+.naraFields > .naraField {
+  margin: 0;
+  padding: 13px 0;
+}
+.naraFields > .naraItem + .naraItem,
+.naraFields > .naraField + .naraField {
+  border-top: 1px solid var(--line);
+}
+.flowContent .naraItem {
+  display: flex;
+  width: 100%;
+  text-align: left;
+  align-items: center;
+  gap: 12px;
+  justify-content: flex-start;
+  min-height: 46px;
+  background: none;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--fg);
+  line-height: 1.45;
+}
+.flowContent button.naraItem:not(:disabled):hover {
+  background: var(--hov);
+  box-shadow: 0 0 0 6px var(--hov);
+  border-radius: var(--r1);
+}
+.naraItem > svg,
+.naraItem > img,
+.naraNotice > svg {
+  flex: none;
+  color: var(--fg3);
+}
+.naraName {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 140px;
+}
+.naraName strong {
+  font-weight: 540;
+}
+.flowContent .naraField {
+  gap: 7px;
+  font-size: var(--t3);
+  font-weight: 520;
+}
+.flowContent .naraField :is(input, textarea, select) {
+  font-size: var(--t3);
+  font-weight: 400;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.naraActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.naraFields > .naraActions {
+  margin: 8px 0 10px;
+}
+.naraNotice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  border-radius: var(--r2);
+  padding: 12px 14px;
+  background: var(--s2);
+  font-size: var(--t2);
+  color: var(--fg2);
+  line-height: 1.56;
+}
+.naraNotice svg {
+  margin-top: 2px;
+}
+@container (max-width: 525px) {
+  .flowContent[data-detail] {
+    gap: 20px;
+  }
+  .naraFields {
+    padding: 4px 12px;
+  }
+  .naraItem {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .naraName {
+    flex: 1 1 55%;
+  }
+  .naraActions > button {
+    flex: 1 1 auto;
+  }
+  .flowContent .naraField :is(input, textarea, select) {
+    font-size: var(--t4);
+  }
+}
+.historyWrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+  container-type: inline-size;
+}
+.historyHead {
+  display: flex;
+  align-items: center;
+  margin: 6px 12px 0;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.historyHead button {
+  color: var(--fg2);
+  font-size: 13px;
+  gap: 6px;
+}
+.historyHead span,
+.questionPeek span,
+.indexedQuestion span {
+  font-size: 12px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg3);
+}
+.historyLog {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  overscroll-behavior: contain;
+}
+.historyLog article {
+  width: min(680px, calc(100% - 80px));
+  padding: 16px 0 12px;
+}
+.turnPair {
+  margin-bottom: 36px;
+  outline: none;
+}
+.turnPair:last-child {
+  margin: 0;
+}
+.turnPair.arrived > .mine {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+}
+.waypoints {
+  position: absolute;
+  left: 4px;
+  top: calc(50% + 15px);
+  transform: translateY(-50%);
+  max-height: calc(100% - 50px);
+  width: 34px;
+  height: min(55%, 310px);
+  z-index: 1;
+}
+.waypoints > [role="slider"] {
+  height: 100%;
+  width: 100%;
+  outline-offset: 1px;
+  border-radius: var(--r1);
+  cursor: pointer;
+}
+.waypoints > [role="slider"] > span {
+  height: calc(100% / 12);
+  display: flex;
+  align-items: center;
+  padding-left: 8px;
+}
+.waypoints i {
+  height: 2px;
+  width: 8px;
+  border-radius: 4px;
+  background: var(--fg4);
+  opacity: 0.46;
+}
+.waypoints .marked i {
+  width: 14px;
+  opacity: 0.88;
+  background: var(--blue);
+}
+.waypoints .hovered i,
+.waypoints .here i {
+  width: 21px;
+  opacity: 1;
+  height: 3px;
+  background: var(--fg);
+}
+.waypoints .hovered i {
+  background: var(--blue);
+}
+.questionPeek,
+.jumpIndex {
+  background: var(--card);
+  border: 1px solid var(--edge);
+  border-radius: var(--r3);
+  box-shadow: var(--sh2);
+  padding: 10px;
+}
+.questionPeek {
+  position: absolute;
+  left: 32px;
+  transform: translateY(-50%);
+  width: min(345px, calc(100cqw - 56px));
+  max-height: 95cqh;
+  overflow: auto;
+}
+.questionPeek > .between {
+  padding-left: 8px;
+}
+.questionPeek > button,
+.indexedQuestion > button:first-child {
+  padding: 6px 8px 10px;
+  display: block;
+  width: 100%;
+  line-height: 1.55;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.questionPeek b,
+.indexedQuestion b {
+  color: var(--fg);
+  display: block;
+}
+.questionPeek small,
+.indexedQuestion small {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--fg3);
+  font-size: 13px;
+  margin-top: 3px;
+}
+.keepMark[aria-pressed="true"] {
+  color: var(--blue);
+}
+.keepMark[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+.jumpShade,
+.jumpShade:hover {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  z-index: 3;
+}
+.jumpIndex {
+  position: absolute;
+  z-index: 4;
+  left: 12px;
+  top: 46px;
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - 52px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.jumpIndex > .between {
+  flex: none;
+}
+.jumpIndex > .between button {
+  padding-inline: 9px;
+}
+.jumpIndex > div + div {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.indexedQuestion {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  padding-block: 4px;
+}
+.indexedQuestion > button:first-child {
+  display: flex;
+  align-items: baseline;
+  flex: 1;
+}
+.indexedQuestion span {
+  min-width: 18px;
+}
+.indexedQuestion small {
+  -webkit-line-clamp: 2;
+}
+.indexedQuestion.here span {
+  color: var(--blue);
+  font-weight: 600;
+}
+.historySmall .historyLog article {
+  width: calc(100% - 36px);
+}
+.historySmall button,
+.phone .planPanel button {
+  min-height: 44px;
+}
+.historySmall .keepMark,
+.historySmall .icon {
+  width: 44px;
+}
+.historySmall .jumpIndex {
+  top: 54px;
+  max-height: calc(100% - 60px);
+}
+.historySmall .historyHead {
+  margin-inline: 8px;
+}
+.historySmall .historyHead button {
+  padding-inline: 7px;
+}
+@container (max-width: 400px) {
+  .historyWrap .waypoints {
+    display: none;
+  }
+  .historyLog article {
+    width: calc(100% - 36px);
+  }
+  .jumpIndex > .between button {
+    font-size: 12px;
+    padding-inline: 6px;
+  }
+  .jumpIndex .line {
+    gap: 2px;
+  }
+}
+@media (max-height: 520px) {
+  .waypoints {
+    display: none;
+  }
+  .historyHead {
+    margin-top: 0;
+  }
+  .historySmall .jumpIndex {
+    top: 1px;
+    max-height: calc(100% - 2px);
+  }
+}
+.planPanel {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  max-width: 760px;
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+}
+.planPanel section {
+  margin: 24px 0;
+}
+.planPanel h2 {
+  margin-top: 20px;
+  font-size: 20px;
+}
+.planPanel .row {
+  width: 100%;
+  min-height: 64px;
+}
+.planPanel .row > .grow {
+  min-width: 0;
+}
+.planPanel .row b,
+.planPanel .row small {
+  display: block;
+}
+.planPanel .row span,
+.planPanel button.soft {
+  flex: none;
+  white-space: nowrap;
+}
+.planPanel fieldset,
+.planPanel label {
+  display: grid;
+  min-width: 0;
+  padding: 0;
+  gap: 7px;
+  border: none;
+  margin: 0;
+}
+.planPanel fieldset {
+  gap: 14px;
+  margin: 12px 0;
+}
+.planPanel :is(textarea, input, select) {
+  padding: 8px 10px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r2);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  min-height: 38px;
+  min-width: 0;
+  width: 100%;
+  resize: vertical;
+}
+.planPanel option {
+  background: var(--bg);
+  color: var(--fg);
+}
+.sayPlan,
+.planSave {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sayPlan {
+  background: var(--s1);
+  padding: 12px;
+  border-radius: var(--r2);
+}
+.sayPlan label {
+  flex: 1 1 180px;
+}
+.sayPlan button {
+  min-height: 38px;
+}
+.plannerGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.nextRuns {
+  display: flex;
+  gap: 8px 18px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--fg2);
+  font-variant-numeric: tabular-nums;
+}
+.nextRuns > .line {
+  flex-basis: 100%;
+  color: var(--fg);
+}
+.planSave {
+  align-items: center;
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+}
+.planSave small {
+  color: var(--fg3);
+}
+.planSave .line {
+  margin-left: auto;
+}
+.planPanel [role="alert"] {
+  color: var(--red);
+}
+.phone .planPanel {
+  padding: 12px 18px 30px;
+  width: 100%;
+  font-size: 15px;
+}
+.phone .planPanel :is(input, select) {
+  min-height: 44px;
+}
+.phone .planPanel .row {
+  padding-inline: 0;
+  flex-wrap: wrap;
+}
+.phone .planPanel .row .grow {
+  flex-basis: 45%;
+}
+.phone .planPanel .row > span {
+  font-size: 13px;
+}
+.phone .planPanel .row small {
+  font-size: 13px;
+}
+.planPanel {
+  container-type: inline-size;
+}
+@container (max-width: 311px) {
+  .plannerGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.historySmall:has(.jumpIndex) .historyLog {
+  visibility: hidden;
+}
+.historySmall .jumpIndex {
+  border-radius: var(--r2);
+  box-shadow: var(--sh1);
+}
+.historySmall .jumpIndex > .between .on {
+  outline: 0;
+}
+.phone .planPanel .between > button {
+  padding-inline: 2px;
+}
+.phone .planPanel .planSave {
+  gap: 10px;
+}
+.historySmall .historyLog .turnPair > .mine {
+  font-size: 15px;
+}
+.historySmall .historyLog .speaker {
+  margin-bottom: 8px;
+}
+@media (max-height: 600px) {
+  .historySmall .jumpIndex {
+    max-height: calc(100% - 8px);
+    top: 4px;
+  }
+}
+.historyLog {
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg4) transparent;
+  overflow-anchor: none;
+}
+.historyLog::-webkit-scrollbar {
+  width: 5px;
+}
+.historyLog::-webkit-scrollbar-thumb {
+  background: var(--fg4);
+  border-radius: 5px;
+}
+.readPosition {
+  position: absolute;
+  right: 3px;
+  top: 52px;
+  bottom: 12px;
+  width: 3px;
+  pointer-events: none;
+}
+.readPosition i {
+  display: block;
+  position: absolute;
+  height: 16%;
+  min-height: 15px;
+  background: var(--fg4);
+  border-radius: 4px;
+}
+.historyWrap:not(.historySmall) .readPosition {
+  opacity: 0;
+}
+.historySmall .historyLog {
+  scrollbar-width: none;
+}
+.historyWrap .toLatest {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translate(-50%);
+  background: var(--lift);
+  box-shadow:
+    var(--sh1),
+    0 0 0 1px var(--edge);
+  border-radius: 30px;
+  padding: 6px 14px;
+  gap: 5px;
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: 2;
+}
+.historyWrap:has(.packing) .toLatest {
+  bottom: 54px;
+}
+.packing {
+  align-self: center;
+  flex: none;
+  margin: 0 12px;
+  max-width: min(92%, 480px);
+  color: var(--fg2);
+}
+.packRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  gap: 7px;
+  min-height: 36px;
+}
+.packRow button {
+  min-width: 34px;
+  padding: 4px 8px;
+  justify-content: center;
+}
+.packRow:has([aria-expanded="true"]) ~ small {
+  display: block;
+  font-size: 12px;
+  padding: 0 8px 8px;
+}
+.historyWrap:has(.packing small) .toLatest {
+  bottom: 108px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .packRow > svg.lucide-loader-circle {
+    animation: rolling 1.5s linear infinite;
+  }
+}
+@keyframes rolling {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.htmlResult {
+  margin: 14px 0 6px;
+  border-radius: 15px;
+  background: var(--s1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--fg);
+  width: 100%;
+  max-width: 540px;
+  min-width: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  font-size: 14px;
+}
+.htmlResult > header {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.htmlResult > header > svg {
+  flex: none;
+  color: var(--fg3);
+  margin-right: 3px;
+}
+.htmlResult > header > b {
+  font-weight: 550;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.htmlResult > header button {
+  flex: none;
+  font-size: 12px;
+  justify-content: center;
+  min-width: 32px;
+  padding: 4px 9px;
+  line-height: 1.2;
+  border-radius: 8px;
+  color: var(--fg3);
+}
+.htmlResult > header button[aria-pressed="true"] {
+  background: var(--s3);
+  color: var(--fg);
+}
+.htmlResult > header .fileZoom {
+  padding-inline: 6px;
+}
+.htmlResult pre {
+  margin: 0;
+  padding: 16px;
+  font:
+    12px / 1.65 ui-monospace,
+    monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 270px;
+  overflow: auto;
+}
+.htmlContent {
+  padding: 18px 18px 14px;
+}
+.htmlContent h2 {
+  font-size: 16px;
+  line-height: 1.35;
+  margin: 0 0 10px;
+}
+.htmlContent table {
+  width: 100%;
+  font-size: 14px;
+  text-align: right;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.htmlContent th,
+.htmlContent td {
+  padding: 7px 0;
+  text-align: right;
+  color: var(--fg2);
+  font-weight: 450;
+}
+.htmlContent td strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.htmlContent th:first-child {
+  text-align: left;
+}
+.htmlContent thead th {
+  font-size: 12px;
+  color: var(--fg3);
+}
+.htmlContent tbody tr {
+  border-top: 1px solid var(--line);
+}
+.htmlContent p,
+.prose .htmlContent p {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--fg3);
+}
+.previewLarge {
+  padding: 0;
+  border: 0;
+  border-radius: 18px;
+  box-shadow: var(--sh2);
+  margin: auto;
+  width: min(800px, 94vw);
+  max-width: none;
+  max-height: 92dvh;
+  background: var(--s1);
+  color: var(--fg);
+}
+.previewLarge::backdrop {
+  background: var(--scrim);
+}
+.previewLarge .htmlResult {
+  margin: 0;
+  max-width: none;
+}
+.previewLarge .htmlContent {
+  padding: clamp(16px, 4vw, 36px);
+}
+.previewLarge .htmlContent h2 {
+  font-size: clamp(18px, 3vw, 26px);
+}
+.previewLarge .htmlContent table {
+  font-size: clamp(14px, 2vw, 20px);
+}
+.previewLarge .htmlContent :is(th, td) {
+  padding-block: 14px;
+}
+.previewLarge pre {
+  max-height: 70dvh;
+  font-size: 14px;
+}
+@container (max-width: 330px) {
+  .htmlResult > header {
+    padding: 4px 6px 4px 9px;
+  }
+  .htmlResult > header button {
+    padding: 4px 6px;
+  }
+  .htmlResult > header > svg {
+    display: none;
+  }
+  .htmlContent {
+    padding: 12px;
+  }
+  .htmlContent table {
+    font-size: 13px;
+  }
+  .htmlContent thead th,
+  .htmlContent p,
+  .prose .htmlContent p {
+    font-size: 11px;
+  }
+}
+.historySmall .htmlResult > header button {
+  min-width: var(--control-hit, var(--sz-control-lg));
+}
+@media (max-height: 430px) {
+  .packing small {
+    max-height: 42px;
+    overflow: auto;
+  }
+  .packRow {
+    min-height: 28px;
+  }
+}
+.activityRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 0;
+}
+.activityRow .mirDock button {
+  min-height: 44px;
+  min-width: 44px;
+}
+.activityRow .latestSlot {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  width: 0;
+  margin-left: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) ease-out;
+}
+.activityRow[data-away="true"] .latestSlot {
+  width: var(--control-hit, var(--sz-touch-ios));
+  margin-left: var(--s2u);
+  opacity: 1;
+  pointer-events: auto;
+}
+.activityRow[data-away="true"] .latestSlot[data-unread="true"] {
+  width: 94px;
+}
+.activityRow .latestAction {
+  flex: none;
+  width: 100%;
+  padding: 0;
+  min-width: 0;
+  gap: 5px;
+  background: var(--s2);
+  color: var(--fg);
+  font-size: 13px;
+  white-space: nowrap;
+  border-radius: 24px;
+  box-shadow: var(--sh1);
+  justify-content: center;
+}
+.activityRow .latestAction svg {
+  flex-shrink: 0;
+  transition: transform var(--dur) ease-out;
+}
+.activityRow[data-away="false"] .latestAction svg {
+  transform: scale(0.75);
+}
+.activityRow[data-away="false"] .latestSlot {
+  overflow: hidden;
+}
+.phoneMain:has(.phonewrite textarea:focus) .activityRow {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .activityRow .latestSlot,
+  .activityRow .latestAction svg {
+    transition: none;
+  }
+}
+.subtitle {
+  flex-wrap: wrap;
+}
+.subtitle small {
+  font-size: 12.5px;
+}
+.rowValue {
+  font-size: 13px;
+  color: var(--fg3);
+  white-space: nowrap;
+}
+.rowControls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.row small .negative,
+.row small.negative {
+  color: var(--red);
+}
+.setcontent > .netline.isError {
+  margin: -8px calc(var(--space) * -1) 18px;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 6px var(--space);
+}
+.setcontent .noticeSave {
+  white-space: normal;
+  height: auto;
+  padding-block: var(--s2u);
+  justify-content: space-between;
+  gap: var(--s3u);
+}
+.noticeSave .netlabel {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.noticeSave .netlabel small {
+  display: block;
+  margin-top: var(--s1u);
+  color: var(--fg2);
+  font-size: var(--t2);
+}
+.noticeSave .textActions {
+  flex: none;
+}
+.netline.isError .netlabel {
+  color: var(--red);
+  white-space: normal;
+}
+.setcontent .netline.cached {
+  flex-wrap: wrap;
+  white-space: normal;
+  height: auto;
+  padding-block: 8px;
+}
+.setcontent .netline.cached .netlabel {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  flex: 1 1 200px;
+}
+.releaseCenter > section {
+  margin-top: 24px;
+}
+.numBox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--s2);
+  border-radius: 10px;
+  padding: 2px;
+}
+.light .row .numBox {
+  background: var(--bg);
+}
+.numBox button {
+  min-height: 28px;
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--fg2);
+}
+.numBox input {
+  width: 42px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--fg);
+  padding: 2px 0;
+  -moz-appearance: textfield;
+}
+.numBox input::-webkit-outer-spin-button,
+.numBox input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.numUnit {
+  font-size: 13px;
+  color: var(--fg3);
+  padding-right: 8px;
+}
+@media (max-width: 652px) {
+  .setcontent .row {
+    flex-wrap: wrap;
+  }
+  .setcontent .row .grow {
+    min-width: 170px;
+  }
+  .setcontent .rowControls {
+    margin-left: auto;
+  }
+  .setcontent .numBox button {
+    min-height: 36px;
+    width: 36px;
+  }
+  .setcontent > .netline.isError {
+    margin: 0 calc(var(--space) * -1) 14px;
+    flex-wrap: wrap;
+  }
+}
+.releaseBody summary {
+  cursor: pointer;
+  font-size: var(--t2);
+  padding: 7px 0;
+}
+.releasePrefs {
+  cursor: pointer;
+}
+.phone .releasePrefs {
+  min-height: 48px;
+}
+.phone .releasePrefs button {
+  min-height: 0;
+  position: relative;
+}
+.phone .releasePrefs button:after {
+  content: "";
+  position: absolute;
+  width: max(100%, 48px);
+  height: 48px;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+.phone .releaseBody summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+.replyDock {
+  container: reply / inline-size;
+  width: min(680px, calc(100% - 52px));
+  margin: 0 auto;
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  font-size: var(--t3);
+  max-height: calc(100% - 240px);
+  min-height: 0;
+  line-height: 1.45;
+}
+.replyCard {
+  margin: 0;
+  background: var(--lift);
+  border-radius: var(--r4);
+  padding: 0 12px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.replyHead,
+.replyHead button,
+.replyActions {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.replyDock button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 40px;
+  min-height: 40px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r2);
+  padding: 0 8px;
+}
+.replyDock button:focus-visible,
+.replyDock textarea:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.replyHead {
+  font-size: var(--t2);
+  color: var(--fg2);
+}
+.replyHead button:first-child {
+  flex: 1;
+  min-width: 0;
+  justify-content: start;
+  white-space: nowrap;
+}
+.replyHead span + span {
+  font-size: var(--t1);
+  color: var(--fg3);
+}
+.replyDock button:hover {
+  background: var(--hov);
+}
+.replyDock button:disabled {
+  opacity: 0.38;
+}
+.replyBody {
+  display: contents;
+}
+.replyScroll {
+  overflow: auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: 40dvh;
+  overflow-wrap: anywhere;
+}
+.replyScroll > small,
+.replyScroll > h3,
+.replyCard > [role="status"] {
+  display: block;
+  margin: 0 8px 5px;
+  text-align: left;
+}
+.replyScroll h3 {
+  font-size: var(--t4);
+  line-height: 1.4;
+  font-weight: 600;
+}
+.replyScroll button {
+  -webkit-tap-highlight-color: transparent;
+  width: 100%;
+  min-height: 46px;
+  padding-block: 9px;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 11px;
+}
+.replyScroll button[data-dim="true"] {
+  color: var(--fg3);
+}
+.replyScroll button[aria-checked="true"] {
+  background: var(--s3);
+  color: var(--fg);
+}
+.replyScroll i {
+  display: grid;
+  place-items: center;
+  border: 1.4px solid var(--fg3);
+  border-radius: 50%;
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.replyScroll [role="checkbox"] i {
+  border-radius: 5px;
+}
+.replyScroll [aria-checked="true"] i,
+.replyActions .replyContinue,
+.replyActions .replyContinue:hover {
+  background: var(--solid);
+  color: var(--ink);
+  border-color: transparent;
+}
+.replyDock small,
+.replyCard > [role="status"] {
+  color: var(--fg3);
+  font-size: var(--t1);
+}
+.replyScroll button small {
+  display: block;
+  margin-top: 3px;
+}
+.replyScroll em {
+  margin-left: 7px;
+  padding: 2px 6px;
+  background: var(--sel);
+  color: var(--fg2);
+  font-style: normal;
+  font-size: var(--t1);
+  border-radius: var(--r1);
+}
+.replyScroll kbd {
+  margin-left: auto;
+  color: var(--fg3);
+}
+.replyHead svg {
+  margin-left: auto;
+}
+.replyHead button:first-child {
+  min-height: 44px;
+  gap: 10px;
+}
+.replyCard .replyScroll button {
+  margin-bottom: 3px;
+}
+.replyCard .replyScroll button:last-child {
+  margin-bottom: 0;
+}
+.replyActions {
+  padding: 8px 4px 12px;
+  gap: 8px;
+  justify-content: flex-end;
+  border: 0;
+}
+.replyActions small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.replyActions button:first-child:not(.replyContinue) {
+  margin-right: auto;
+}
+.replyActions small + .replyContinue {
+  margin-left: 0;
+}
+.replyActions button {
+  width: auto;
+  font-weight: 500;
+  min-height: 40px;
+  gap: 4px;
+}
+.replyActions .replyContinue {
+  padding-inline: 17px;
+  border-radius: 24px;
+  margin-left: auto;
+  min-width: 80px;
+  font-weight: 600;
+}
+.replyWrite {
+  display: block;
+  margin: 6px 4px 0;
+  min-width: 0;
+  flex: none;
+  border-radius: var(--r2);
+}
+.replyWrite textarea {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  line-height: 1.5;
+  resize: none;
+  field-sizing: content;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  --pad: 11px;
+  --limit: clamp(64px, 18dvh, 127px);
+  max-height: var(--limit);
+  max-height: calc(round(down, var(--limit) - 2 * var(--pad), 1lh) + 2 * var(--pad));
+  background: var(--well);
+  color: inherit;
+  border-block: var(--pad) solid transparent;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: inherit;
+}
+.replyWrite textarea::placeholder {
+  color: var(--fg3);
+}
+.phone .replyDock {
+  width: min(708px, 100%);
+  padding: 0 14px;
+  max-height: calc(100% - 310px);
+}
+:is(.phone, .flowPhone) .replyDock button {
+  min-height: var(--control-hit);
+  min-width: var(--control-hit);
+}
+:is(.phone, .flowPhone) .replyCard {
+  padding-inline: 8px;
+}
+:is(.phone, .flowPhone) .replyScroll button {
+  min-height: 48px;
+}
+:is(.phone, .flowPhone) .replyActions button {
+  min-width: 66px;
+}
+:is(.phone, .flowPhone) .replyActions .replyContinue {
+  min-width: 84px;
+}
+.historyLog .mine.replySent {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.historyLog article > .mine:last-child {
+  margin-bottom: 0;
+}
+@media (max-width: 599px), (pointer: coarse) {
+  .replyDock kbd {
+    display: none;
+  }
+}
+.light .replyWrite textarea {
+  background: var(--bg);
+}
+.replyWrite textarea {
+  box-shadow: 0 0 0 var(--border-hairline) var(--line);
+}
+.search:has(input),
+.mirInput,
+textarea:not(.compose textarea, .phonewrite textarea, .replyWrite textarea),
+input:not(
+  [type="checkbox"],
+  [type="radio"],
+  [type="range"],
+  [type="color"],
+  [type="file"],
+  .search input,
+  .mirInput input
+),
+select:not(.select select) {
+  box-shadow: var(--field-line);
+}
+.search:focus-within,
+.mirInput:focus-within {
+  box-shadow: inset 0 0 0 1px var(--fg3);
+}
+.compose textarea,
+.phonewrite textarea,
+.replyWrite textarea,
+.replyBody,
+.replyScroll {
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg4) transparent;
+}
+.compose textarea {
+  field-sizing: content;
+  min-height: 48px;
+  max-height: min(200px, 32dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+@supports (animation-timeline: scroll(self block)) {
+  .replyBody,
+  .replyScroll {
+    padding-right: 5px;
+    background-repeat: no-repeat;
+    background-size: 2px max(20px, 24%);
+    animation: replyPosition linear both;
+    animation-timeline: scroll(self block);
+  }
+  @keyframes replyPosition {
+    from {
+      background-image: linear-gradient(var(--fg4) 0 0);
+      background-position: right top;
+    }
+    to {
+      background-image: linear-gradient(var(--fg4) 0 0);
+      background-position: right bottom;
+    }
+  }
+}
+.historyLog .replyClosed {
+  font-size: var(--t2);
+  color: var(--fg2);
+  text-align: center;
+  padding: 10px 0;
+}
+.replyDock:not(:has(.replyScroll)) {
+  max-height: none;
+  flex: none;
+}
+.replyDock + .compose {
+  padding-top: 10px;
+}
+.chat:has(.replyDock) > .historyWrap {
+  flex-basis: 0;
+}
+.phoneMain:has(.replyDock) .phonewrite textarea {
+  min-width: 0;
+  max-height: 64px;
+}
+.phoneMain:has(.replyScroll) .phonebody {
+  min-height: 62px;
+}
+@media (min-width: 690px) and (min-height: 550px) {
+  .phone .phonewrite {
+    width: min(680px, calc(100% - 28px));
+    align-self: center;
+  }
+}
+@media (max-width: 652px) {
+  .chat .replyDock {
+    width: calc(100% - 28px);
+  }
+}
+@media (max-height: 640px) {
+  .replyActions {
+    padding-block: 4px;
+  }
+  .replyScroll > small:first-child {
+    display: none;
+  }
+  .replyWrite textarea {
+    --limit: 64px;
+  }
+  .replyDock:has(.replyScroll) {
+    container-type: size;
+    flex: 1;
+    max-height: none;
+    padding-top: 4px;
+  }
+  .replyDock:has(.replyScroll) .replyCard {
+    margin-top: auto;
+    max-height: 100%;
+  }
+  .replyScroll {
+    max-height: none;
+  }
+  .phone .replyDock:has(.replyScroll) ~ .phonetabs {
+    display: none;
+  }
+  .phone .phoneMain:has(.replyDock) .phonewrite {
+    padding-block: 3px;
+    margin: 8px 14px 6px;
+  }
+  .phoneMain:has(.replyDock) .phonewrite textarea {
+    max-height: 42px;
+    padding-block: 0;
+  }
+  .chat:has(.replyScroll) > .historyWrap,
+  .phoneMain:has(.replyScroll) .phonebody {
+    flex: 0 0 clamp(96px, 100dvh - 410px, 140px);
+    min-height: 0;
+    overflow: clip;
+  }
+  .chat .replyDock,
+  .chat .compose > div {
+    width: min(680px, calc(100% - 28px));
+  }
+  .replyDock + .compose {
+    padding-block: 8px 6px;
+  }
+  .replyDock + .compose textarea {
+    min-height: 32px;
+    max-height: 48px;
+  }
+  .chat:has(.replyScroll) .mirDock {
+    padding-block: 2px;
+  }
+  @container reply (width >= 450px) or ((width >= 352px) and (168px <= height < 232px)) {
+    .replyCard:has(.replyWrite) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 46%);
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      column-gap: 12px;
+    }
+    .replyHead {
+      grid-area: 1 / 1;
+    }
+    .replyScroll {
+      grid-area: 2 / 1 / 4 / 2;
+    }
+    .replyCard > [role="status"] {
+      grid-area: 1 / 2;
+      align-self: center;
+      margin: 4px;
+    }
+    .replyWrite {
+      grid-area: 1 / 2 / 3 / 3;
+      margin-top: 8px;
+      align-self: start;
+    }
+    .replyCard:has(> [role="status"]) .replyWrite {
+      grid-area: 2 / 2;
+      margin-top: 0;
+    }
+    .replyWrite textarea {
+      --limit: clamp(44px, 40cqh, 98px);
+      --pad: 7px;
+    }
+    .replyActions {
+      grid-area: 3 / 2;
+      gap: 4px;
+    }
+    .replyActions button {
+      flex: none;
+      padding-inline: 8px;
+      grid-row: 2;
+    }
+    .replyActions:has(button + small) {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      row-gap: 2px;
+    }
+    .replyActions small {
+      grid-area: 1 / 1 / 2 / 3;
+      text-align: right;
+    }
+    .replyActions .replyContinue {
+      grid-column: 2;
+    }
+    .replyCard:has(> [role="status"]) .replyWrite textarea {
+      --limit: clamp(44px, 100cqh - 108px, 98px);
+    }
+  }
+  @container reply (352px <= width < 450px) and (168px <= height < 232px) {
+    .replyCard:has(.replyWrite) {
+      padding-inline: 6px;
+      column-gap: 6px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 48%);
+    }
+    .replyActions {
+      gap: 0;
+      padding-inline: 2px;
+    }
+    .replyActions small:first-child {
+      margin-right: 6px;
+    }
+    .replyActions button {
+      padding-inline: 6px;
+    }
+    .replyWrite textarea,
+    .replyCard:has(> [role="status"]) .replyWrite textarea {
+      --limit: 44px;
+      --pad: 1px;
+    }
+  }
+  @container reply ((width < 352px) and (height < 248px)) or (
+    (width < 450px) and ((height < 168px) or (232px <= height < 248px))
+  ) {
+    .replyBody {
+      display: block;
+      overflow: auto;
+      min-height: 0;
+      min-width: 0;
+    }
+    .replyScroll {
+      overflow: visible;
+      padding-right: 0;
+    }
+    .replyWrite {
+      margin-top: 4px;
+      margin-bottom: 4px;
+    }
+  }
+  @container reply ((width < 352px) and ((height < 176px) or (196px <= height < 220px))) or (
+    (width < 450px) and (height < 168px)
+  ) {
+    .replyWrite textarea {
+      --limit: 44px;
+      --pad: 1px;
+    }
+  }
+  @container reply ((width < 352px) and (height < 196px)) or (
+    (width < 450px) and (height < 168px)
+  ) {
+    .replyCard:has(.replyScroll) {
+      display: grid;
+      grid-template-columns: 56px minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) auto auto;
+      padding: 4px 6px 0;
+      column-gap: 2px;
+    }
+    .replyHead {
+      grid-area: 1 / 1;
+      align-self: start;
+      flex-direction: column;
+    }
+    .replyHead button {
+      padding-inline: 2px;
+      width: 100%;
+    }
+    .replyHead button:first-child {
+      flex-direction: column;
+      justify-content: center;
+      gap: 1px;
+      padding: 0;
+    }
+    .replyHead span + span {
+      display: none;
+    }
+    .replyHead svg {
+      margin: 0;
+    }
+    .replyScroll > h3 {
+      margin: 0 4px 1px;
+    }
+    .replyCard > [role="status"] {
+      grid-area: 2 / 1 / 3 / -1;
+      margin-block: 2px;
+    }
+    .replyBody {
+      grid-area: 1 / 2;
+    }
+    .replyActions {
+      grid-area: 3 / 1 / 4 / -1;
+    }
+    .replyCard[data-single="true"]:not(:has(.replyHead button + button)) .replyHead {
+      grid-area: 3 / 1;
+      align-self: center;
+    }
+    .replyCard[data-single="true"]:not(:has(.replyHead button + button)) .replyActions {
+      grid-area: 3 / 2;
+    }
+    .replyCard[data-single="true"]:not(:has(.replyHead button + button)) .replyBody {
+      grid-column: 1 / -1;
+    }
+  }
+}
+@container reply (width < 300px) {
+  .replyActions {
+    gap: 4px;
+    padding-inline: 2px;
+  }
+  .replyActions button {
+    flex: none;
+    padding-inline: 6px;
+  }
+  .replyActions small {
+    line-height: 1.3;
+  }
+}
+@media (max-height: 440px) {
+  .phoneMain:has(.replyScroll) .phonebody,
+  .chat:has(.replyScroll) > :is(.mirDock, .historyWrap) {
+    display: none;
+  }
+  .chat .compose {
+    padding-block: 8px 6px;
+  }
+  .chat .compose textarea {
+    min-height: 32px;
+    max-height: 48px;
+  }
+}
+@media (max-height: 640px) {
+  @container composer (width < 340px) {
+    .compose > div {
+      padding-block: var(--s1u);
+    }
+    .compose textarea {
+      min-height: 32px;
+      max-height: 48px;
+      height: auto;
+      border-block: 0;
+    }
+  }
+  @container composer (width >= 340px) {
+    .compose > div {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+      align-items: center;
+      column-gap: 5px;
+      padding: 4px 8px;
+    }
+    .compose .inputChip {
+      grid-area: 1 / 1 / 2 / -1;
+    }
+    .compose textarea {
+      grid-area: 2 / 2;
+      min-height: 32px;
+      max-height: 48px;
+      height: auto;
+    }
+    .compose .line {
+      display: contents;
+    }
+    .compose .line button {
+      grid-row: 2;
+    }
+    .compose .line .grow {
+      display: none;
+    }
+    .compose .line .model .smallhide {
+      display: none;
+    }
+  }
+}
+@media (max-height: 360px) {
+  .stage:has(.replyDock) .titlebar {
+    height: 36px;
+  }
+}
+@media (max-height: 250px) {
+  .phone .phoneMain:has(.replyScroll) .phonewrite {
+    margin-block: var(--s1u) var(--s0_5u);
+  }
+  .phone .phoneMain:has(.replyScroll) > .netline:not(:has(button)) {
+    min-height: var(--sz-control-sm);
+  }
+  .phone .phoneMain:has(.replyScroll):has(> .netline) [data-part="input"].phonewrite {
+    padding-block: 0;
+    margin-block: var(--s0_5u);
+  }
+  .stage:has(.replyScroll) .titlebar,
+  .phone .phoneMain:has(.replyScroll) .phoneheader {
+    display: none;
+  }
+}
+@container reply (width >= 450px) and (height < 164px) {
+  .replyCard:has(.replyWrite) .replyActions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-block: 4px;
+  }
+  .replyCard:has(.replyWrite) .replyWrite textarea {
+    --limit: 44px;
+    --pad: 4px;
+  }
+  .replyCard:has(.replyWrite) .replyWrite {
+    margin-top: 4px;
+  }
+}
+@container reply (width >= 450px) and (height < 164px) {
+  .replyCard:has(> [role="status"]) {
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 46%);
+    column-gap: 6px;
+  }
+  .replyCard:has(> [role="status"]) .replyHead span + span {
+    display: none;
+  }
+  .replyCard:has(> [role="status"]) > [role="status"] {
+    grid-area: 1 / 2;
+    font-size: var(--t2);
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .replyCard:has(> [role="status"]) .replyScroll {
+    grid-area: 2 / 1 / 4 / 3;
+  }
+  .replyCard:has(> [role="status"]) .replyWrite {
+    grid-area: 1 / 3 / 3 / 4;
+    margin-top: 0;
+  }
+  .replyCard:has(> [role="status"]) .replyActions {
+    grid-area: 3 / 3;
+  }
+}
+@container reply (width >= 450px) and (height < 124px) {
+  .replyCard:has(.replyScroll) {
+    overflow: auto;
+    overscroll-behavior: contain;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .replyCard:has(.replyWrite) .replyActions {
+    padding-block: 0;
+  }
+  .replyCard:has(.replyWrite) .replyWrite {
+    margin-top: 0;
+  }
+}
+@container reply (width < 450px) and (height < 124px) {
+  .replyCard:has(.replyScroll) {
+    overflow: auto;
+    overscroll-behavior: contain;
+    grid-template-rows: auto minmax(56px, 1fr) auto;
+  }
+}
+:is(.phone, .flowPhone) .phonewrite .icon:not(.inputTool),
+.phone:not(.android) .phoneheader button,
+:is(.phone, .flowPhone) .replyActions .replyContinue {
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+:is(.phone, .flowPhone) .replyActions .replyContinue {
+  padding-inline: 15px;
+}
+:is(.phone, .flowPhone) .replyActions .replyContinue:has(svg) {
+  padding-inline: 16px;
+}
+:is(.phone, .flowPhone) .replyActions .replyContinue svg {
+  width: 14px;
+  height: 14px;
+}
+:is(.phone, .flowPhone) .phonewrite .icon svg,
+.phone .phoneheader button.icon svg {
+  width: 16px;
+  height: 16px;
+}
+.phone .phoneheader button:not(.icon) :is(svg, .material),
+.phone .phonetabs button svg {
+  width: 20px;
+  height: 20px;
+}
+.phone .phonetabs {
+  padding-block: var(--s1u);
+}
+@media (min-height: 511px) {
+  .phone .phonetabs {
+    padding-block: calc((var(--sz-mobile-tabs-height) - var(--sz-mobile-tab-hit)) / 2);
+  }
+  .phone .phonetabs button {
+    min-height: var(--sz-mobile-tab-hit);
+  }
+}
+.phone .phonetabs button {
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.phone .replyActions .replyContinue {
+  border-block-width: calc((var(--control-hit) - var(--sz-control-lg)) / 2 + var(--s0_5u));
+}
+@media (max-height: 360px) {
+  .historyLog article {
+    padding-bottom: var(--s1u);
+  }
+  .stage:has(.historyWrap):not(:has(.replyScroll)) .titlebar {
+    height: 36px;
+  }
+  .chat:has(.historyWrap):not(:has(.replyScroll)) .mirDock {
+    padding-block: 0;
+  }
+  .phone .phoneMain:has(.historyWrap):not(:has(.replyScroll)) .phoneheader {
+    min-height: 48px;
+  }
+  .phone .phoneMain:has(.historyWrap):not(:has(.replyScroll)) .mirDock {
+    padding-block: 0;
+  }
+  .phone .phoneMain:has(.historyWrap):not(:has(.replyScroll)) .phonewrite {
+    margin: 1px 12px 1px;
+    padding-block: 1px;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll))
+    .phonewrite:has(textarea:not(:placeholder-shown)) {
+    padding-block: 1px;
+  }
+  .phone .phoneMain:has(.historyWrap):not(:has(.replyScroll)) .phonewrite textarea {
+    max-height: 46px;
+  }
+  .phone .phoneMain:has(.historyWrap):not(:has(.replyScroll)) .phonetabs {
+    padding: 1px 6px;
+    margin: 1px 12px 2px;
+  }
+}
+@media (max-height: 299px) {
+  .chat:has(.historyWrap):not(:has(.replyScroll)) .compose {
+    padding-block: var(--s0_5u);
+  }
+  .chat:has(.historyWrap):not(:has(.replyScroll)) .compose > div {
+    padding-block: var(--s0_5u);
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .phoneheader {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    height: var(--s8u);
+    min-height: var(--s8u);
+    padding: 0 var(--s1u);
+    position: relative;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .phoneheader
+    b {
+    display: none;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .phoneheader
+    button {
+    pointer-events: auto;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .phonebody {
+    margin-top: calc(-1 * var(--s8u));
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyWrap {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: var(--s8u) minmax(0, 1fr);
+    row-gap: var(--s0_5u);
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyWrap
+    > .historyHead {
+    grid-area: 1 / 1;
+    align-self: center;
+    margin: 0;
+    padding-left: calc(var(--hit) + var(--s1u));
+    flex-wrap: nowrap;
+    gap: var(--s1u);
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyWrap
+    > .activityRow {
+    grid-area: 1 / 2;
+    align-self: center;
+    justify-content: flex-end;
+    padding-right: calc(var(--hit) + var(--s1u));
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyWrap
+    > .historyLog {
+    grid-area: 2 / 1 / 3 / -1;
+    min-height: 0;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .mirDock
+    > div {
+    padding-block: 0;
+  }
+  .phone .phoneMain:has(.historyWrap .jumpIndex) .phoneheader {
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .phone .phoneMain:has(.historyWrap .jumpIndex) .historyWrap {
+    z-index: 3;
+  }
+}
+@media (max-width: 599px) and (max-height: 299px) {
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyHead
+    [data-testid="turn-rail-mobile-trigger"],
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyHead
+    [data-testid="turn-rail-back-btn"] {
+    font-size: 0;
+    gap: 0;
+    justify-content: center;
+    width: var(--hit);
+    min-width: var(--hit);
+    padding: 0;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyHead
+    [data-testid="turn-rail-mobile-trigger"]
+    > :is(span, svg:last-child) {
+    display: none;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .historyHead
+    [data-testid="turn-rail-back-btn"]
+    svg {
+    display: block;
+    flex: none;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .mirDock
+    > div {
+    padding-inline: var(--s0_5u);
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .mirDock
+    button {
+    padding: 0;
+    gap: var(--s0_5u);
+    justify-content: center;
+    min-width: var(--hit);
+    min-height: var(--hit);
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .mirDock
+    button
+    + button {
+    font-size: 0;
+    gap: 0;
+  }
+  .phone
+    .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+    .mirDock
+    button
+    + button:before {
+    display: none;
+  }
+}
+.phone
+  .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+  :is(.historyHead button, .activityRow .mirDock button, .activityRow .latestAction) {
+  min-height: var(--hit);
+  min-width: var(--hit);
+}
+.phone
+  .phoneMain:has(.historyWrap):not(:has(.replyScroll)):not(:has(.netline)):not(:has(.packing))
+  .activityRow[data-away="true"]
+  .latestSlot:not([data-unread="true"]) {
+  width: var(--hit);
+}

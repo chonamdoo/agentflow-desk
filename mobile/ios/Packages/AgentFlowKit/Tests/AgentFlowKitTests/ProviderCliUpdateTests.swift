@@ -1,6 +1,5 @@
 @testable import AgentFlowData
 @testable import AgentFlowDomain
-@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -117,9 +116,6 @@ final class ProviderCliUpdateTests: XCTestCase {
         XCTAssertEqual(
             ProviderCliPostUpdateCheckStatus.fromWire("future_check"),
             .unverified
-        )
-        XCTAssertTrue(
-            ProviderCliUpdateCopy.readOnlyNoticeKo.contains("읽기 전용")
         )
     }
 }

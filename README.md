@@ -157,7 +157,7 @@ sh tools/lint-diff.sh --staged
 
 ```sh
 python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
+python3 tools/dev-check.py --parallel --wait 60 web test/af-workflow-codec.test.ts
 python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py --parallel --wait 60 core -p af-git --lib
@@ -397,7 +397,7 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 | **`딥 드릴`** | Mac과 휴대폰 앱의 봇·그룹 대화 입력창에서 켜고 끕니다. 질문을 먼저 다듬고 그다음에 실행하므로 모델을 두 번 씁니다. 스케줄·감시 전용 봇은 그룹 대화에 초대할 수 없습니다. |
 | **작업 흐름(DAG) 편집기** | `기본 개발 흐름`, `버그 수정`, `리팩터링`, `조사 보고서`, `문서 작성`, `병렬 작업`, `복합 오케스트레이션` 등 내장 흐름을 단계 그래프와 YAML 원문으로 편집하고, 단계마다 다른 AI 제공자와 모델을 지정합니다. |
 | **예약** | 문장으로 일정을 적으면 칸을 채웁니다. 새 일정은 일시정지 상태로 등록되고, 다음 3회 실행 시각을 미리 보여 줍니다. |
-| **로컬·모바일 QA와 기기 제어** | PR을 만들기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 기기 상태 확인, 부팅·종료 보호, 화면 캡처를 실행합니다. iOS 시뮬레이터의 터치와 글 입력은 Mac에 `idb`가 있을 때만 됩니다. |
+| **로컬·모바일 QA와 기기 제어** | PR을 만들기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 기기 상태 확인, 부팅·종료 보호, 화면 캡처를 실행합니다. iOS 시뮬레이터의 터치와 글 입력은 Mac에 `idb` 또는 `axe`가 있을 때 됩니다. |
 | **다중 계정과 자동 전환** | 프로바이더마다 여러 계정을 등록하고 남은 한도를 비교합니다. 한도에 닿았을 때의 자동 전환은 처음에 꺼져 있습니다. 켜면 같은 프로바이더의 내 계정끼리만 바꿉니다. 휴대폰에서 시작한 작업은 자동으로 전환하지 않습니다. 인증이 만료된 계정은 설정에서 다시 로그인합니다. |
 | **외부 채널과 Tailscale 모바일 연결** | Slack, Telegram, Discord, WhatsApp, Gmail, IMAP/SMTP를 외부 포트 개방 없이 연결하고 읽기·초안과 실제 발송 승인을 분리합니다. 모바일 동반 앱은 Tailscale Serve(`https://*.ts.net`)와 1회용 QR 코드로 페어링합니다. |
 

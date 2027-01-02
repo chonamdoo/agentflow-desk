@@ -65,11 +65,26 @@ pub fn encode_safe_android_text(raw: &str) -> Result<String, (&'static str, Stri
     Ok(out)
 }
 
+pub const MAX_IOS_AXE_TEXT_BYTES: usize = 4096;
+
 pub fn validate_ios_text(raw: &str) -> Result<(), (&'static str, String)> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return Err((
             "invalid_input",
             "Text contains control characters not permitted for iOS input dispatch.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_ios_axe_text(raw: &str) -> Result<(), (&'static str, String)> {
+    if raw.is_empty()
+        || raw.len() > MAX_IOS_AXE_TEXT_BYTES
+        || !raw.bytes().all(|b| (b' '..=b'~').contains(&b))
+    {
+        return Err((
+            "invalid_input",
+            "iOS simulator input text requires 1 to 4096 printable ASCII bytes.".to_owned(),
         ));
     }
     Ok(())
