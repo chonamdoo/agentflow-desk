@@ -23,6 +23,8 @@ pub const CLAUDE_SUPERVISED_ASK_TOOLS: &[&str] = &[
     "mcp__*",
 ];
 
+pub const CLAUDE_AUTO_EDIT_ASK_TOOLS: &[&str] = &["Bash(rm *)", "Bash(rmdir *)", "Bash(mv *)"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolApprovalVerdict {
     Allow,
