@@ -968,13 +968,36 @@ impl Fx {
         }
     }
 
-    async fn refuses_unstartable(&self, desk: &Desk, plan: &Value) {
+    async fn refuses_unstartable(&self, desk: &Desk, plan: &Value, unsupported: SupportedProvider) {
         let path = format!(
             "/api/projects/{}/swarm/batches/{}",
             desk.project_id,
             plan["data"]["plan_id"].as_str().expect("plan id")
         );
         let detail = self.ok(Method::GET, &path, None).await;
+        let batches = format!("/api/projects/{}/swarm/batches", desk.project_id);
+        let proposed = self.ok(Method::GET, &batches, None).await;
+        for warnings in [
+            &plan["data"]["warnings"],
+            &proposed["batches"][0]["warnings"],
+            &detail["warnings"],
+        ] {
+            let blocked = warnings
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .filter(|row| row["code"] == "provider_mcp_unsupported")
+                .collect::<Vec<_>>();
+            assert_eq!(blocked.len(), 1, "{warnings}");
+            assert!(
+                blocked[0]["message"]
+                    .as_str()
+                    .expect("message")
+                    .contains(unsupported.descriptor().display_name),
+                "{warnings}"
+            );
+            assert_eq!(blocked[0].get("unblock"), Some(&Value::Null));
+        }
         for item in detail["slices"].as_array().expect("slices") {
             let blocked = item["ref"] == "blocked";
             assert_eq!(item["startable"], !blocked, "{detail}");
@@ -7720,7 +7743,7 @@ async fn a_plan_with_an_mcp_unsupported_provider_cannot_be_approved() {
         Some(2),
         "{plan}"
     );
-    fx.refuses_unstartable(&desk, &plan).await;
+    fx.refuses_unstartable(&desk, &plan, unsupported).await;
     assert!(!synthetic_log.exists(), "unsupported provider executed");
 }
 
@@ -8162,7 +8185,7 @@ async fn mixed_checks_and_unsupported_human_plan_starts_nothing() {
         Some(2),
         "{plan}"
     );
-    fx.refuses_unstartable(&desk, &plan).await;
+    fx.refuses_unstartable(&desk, &plan, unsupported).await;
     assert!(!grok_log.exists(), "unsupported provider executed");
 }
 

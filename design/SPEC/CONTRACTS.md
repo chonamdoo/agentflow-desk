@@ -5488,7 +5488,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `inbox` | `확인`(INBOX) |
 | `null` | 없음. `activity`에 적힌 대로 고친다 |
 
-승인 전에도 같은 이유를 보인다. `checks` 작업이 있는 `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. `code`는 `worker_permission`, `reviewers_missing`(`af doctor`의 `host.reviewers` 경고), `reviewer_auth_missing`(`af doctor`의 `host.reviewer_auth` 안내, `unblock: null`, 비밀 값·홈 경로 마스킹 적용)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
+승인 전에도 같은 이유를 보인다. `proposed` 계획은 `plan_slices`의 답과 `GET /api/projects/:id/swarm/batches`, `GET …/batches/:batchId`에 `warnings: [{"code","message","unblock"}]`을 담는다. 결과 제출이 필요한 작업은 §54.3과 같은 기준으로 검사한다. 제출이나 격리를 지원하지 않으면 작업자 종류마다 `provider_mcp_unsupported`를 한 번 담는다. `message`에 작업자 이름과 다른 작업자를 고르라는 안내를 넣고 `unblock`은 `null`로 둔다. 승인 시에는 다시 검사하고 §54.3에 따라 거절한다.
+
+`checks` 작업에만 실행 권한과 검토자 경고를 더한다. `code`는 `worker_permission`, `reviewers_missing`(`af doctor`의 `host.reviewers` 경고), `reviewer_auth_missing`(`af doctor`의 `host.reviewer_auth` 안내, `unblock: null`, 비밀 값·홈 경로 마스킹 적용)이다. 경고는 승인을 막지 않는다. 검토자 수를 낮추지 않는다. `af doctor`는 호스트와 프로젝트마다 60초에 한 번만 읽는다. 답은 3초까지만 기다린다. 요청 하나에 계획이 여러 개여도 한 번만 확인하고 그 결과를 함께 쓴다. 더 늦으면 이번 답에는 넣지 않고, 읽기는 30초까지 이어서 다음 답에 넣는다.
 
 작업 하나를 읽으면 `{"task":<위 목록의 한 줄>,"request":<요청 또는 null>,"result":<결과 또는 null>}`가 온다. `request`는 그 줄의 `request`에 `content`를 더한 것이다. 열린 요청이 없으면 `null`이다. `content`의 모양은 `request.type`이 정한다.
 

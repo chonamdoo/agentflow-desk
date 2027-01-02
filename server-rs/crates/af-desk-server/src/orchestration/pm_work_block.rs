@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
 use super::pm_mcp::PmPlanSlice;
-use super::pm_runtime::check_providers;
+use super::pm_work::{TaskProviderError, check_provider};
+use super::pm_work_view::PROVIDER_MCP_UNSUPPORTED;
 use crate::features::af_cli::attach_plan::{
     AttachSkipReason, ProviderBlock, exec_args_has_non_interactive_permission,
 };
@@ -179,6 +180,7 @@ pub struct PlanWarnings<'a> {
     db: &'a Arc<DeskDb>,
     data_dir: &'a Path,
     project_id: &'a str,
+    settings: OnceLock<Value>,
     reviewers: OnceCell<Vec<Value>>,
 }
 
@@ -188,21 +190,51 @@ impl<'a> PlanWarnings<'a> {
             db,
             data_dir,
             project_id,
+            settings: OnceLock::new(),
             reviewers: OnceCell::new(),
         }
     }
 
     pub async fn read_stored(&self, slices: &Value) -> Vec<Value> {
         let slices = Vec::<PmPlanSlice>::deserialize(slices).unwrap_or_default();
-        self.read(&check_providers(&slices)).await
+        self.read(&slices).await
     }
 
-    pub async fn read(&self, providers: &[String]) -> Vec<Value> {
-        if providers.is_empty() {
-            return Vec::new();
+    pub async fn read(&self, slices: &[PmPlanSlice]) -> Vec<Value> {
+        let mut warnings = Vec::new();
+        let mut checks = BTreeSet::new();
+        let mut sessions = BTreeSet::new();
+        for slice in slices {
+            if slice.work.uses_checks() {
+                checks.insert(slice.provider.as_str());
+            } else {
+                sessions.insert(slice.provider.as_str());
+            }
         }
-        let mut warnings: Vec<Value> = Vec::new();
-        for provider in providers {
+        if !sessions.is_empty() {
+            let settings = self
+                .settings
+                .get_or_init(|| af_desk_db::read_settings_json(self.data_dir));
+            for id in sessions {
+                if let Err(TaskProviderError::McpUnsupported) =
+                    check_provider(self.data_dir, id, false, settings)
+                    && let Ok(provider) = SupportedProvider::from_id(id)
+                {
+                    let name = provider.descriptor().display_name;
+                    warnings.push(warning_json(
+                        PROVIDER_MCP_UNSUPPORTED,
+                        &format!(
+                            "{name} 작업자는 결과를 제출할 수 없어요. 다른 작업자를 골라 주세요."
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
+        if checks.is_empty() {
+            return warnings;
+        }
+        for provider in checks {
             if let Some(block) =
                 start_block(self.db, self.data_dir, self.project_id, provider).await
             {

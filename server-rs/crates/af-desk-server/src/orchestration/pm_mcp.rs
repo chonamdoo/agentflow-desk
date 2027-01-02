@@ -322,7 +322,7 @@ pub trait PmMcpBackend: Send + Sync {
         Box::pin(async {})
     }
 
-    fn plan_warnings(&self, _providers: Vec<String>) -> BoxBackendFuture<'_, Vec<Value>> {
+    fn plan_warnings(&self, _slices: Vec<PmPlanSlice>) -> BoxBackendFuture<'_, Vec<Value>> {
         Box::pin(async { Vec::new() })
     }
 
@@ -2044,7 +2044,6 @@ impl PmShared {
         self.ensure_open()?;
         self.record_decision(&decision).await?;
 
-        let check_providers = super::pm_runtime::check_providers(&accepted);
         if let Some(existing_plan_id) = target_plan_id {
             let project_id = self.turn.project_id.clone();
             let check_plan_id = existing_plan_id.clone();
@@ -2134,7 +2133,7 @@ impl PmShared {
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
-                "warnings": self.turn.backend.plan_warnings(check_providers).await,
+                "warnings": self.turn.backend.plan_warnings(accepted).await,
             })));
         }
 
@@ -2198,7 +2197,7 @@ impl PmShared {
             "rejected": rejected_json,
             "started": false,
             "stage": decision.stage.as_str(),
-            "warnings": self.turn.backend.plan_warnings(check_providers).await,
+            "warnings": self.turn.backend.plan_warnings(accepted).await,
         })))
     }
 }
