@@ -7,7 +7,7 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::admission::{HostKeyFingerprint, random_route_id};
-use crate::config::RelayConfig;
+use crate::config::{DEFAULT_MAX_FRAME_BYTES, RelayConfig};
 use crate::metrics::RelayMetrics;
 use crate::quota::TokenBucket;
 use crate::relay_protocol::{
@@ -30,11 +30,43 @@ fn shard_index(host_id: &str) -> usize {
     (hash as usize) & (HOST_SHARDS - 1)
 }
 
+struct QueuedClientBytes {
+    bytes: Bytes,
+    len: usize,
+    client_queued_bytes: Arc<AtomicUsize>,
+    host_queued_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedClientBytes {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            self.client_queued_bytes
+                .fetch_sub(self.len, Ordering::AcqRel);
+            self.host_queued_bytes.fetch_sub(self.len, Ordering::AcqRel);
+        }
+    }
+}
+
+pub struct ClientOutboundReceiver {
+    rx: mpsc::Receiver<QueuedClientBytes>,
+}
+
+impl ClientOutboundReceiver {
+    pub async fn recv(&mut self) -> Option<Bytes> {
+        self.rx.recv().await.map(|item| item.bytes.clone())
+    }
+
+    pub fn try_recv(&mut self) -> Result<Bytes, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(|item| item.bytes.clone())
+    }
+}
+
 struct ClientSlot {
     session_slot: String,
     client_conn_id: String,
     is_pending_handover: bool,
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<QueuedClientBytes>,
+    queued_bytes: Arc<AtomicUsize>,
     shutdown_tx: Option<oneshot::Sender<&'static str>>,
     promoted_tx: Option<oneshot::Sender<()>>,
     frame_bucket: TokenBucket,
@@ -51,11 +83,21 @@ struct OutboundQueueState {
     fast_route_counts: HashMap<RouteId, usize>,
     bulk_routes: VecDeque<RouteId>,
     bulk_queues: HashMap<RouteId, VecDeque<QueuedOutbound>>,
+    route_data_len: HashMap<RouteId, usize>,
+    route_data_bytes: HashMap<RouteId, usize>,
     fast_streak: u8,
     control_len: usize,
     data_len: usize,
+    data_bytes: usize,
+    bulk_data_len: usize,
+    bulk_data_bytes: usize,
     control_cap: usize,
     data_cap: usize,
+    data_byte_cap: usize,
+    per_route_data_cap: usize,
+    per_route_byte_cap: usize,
+    bulk_data_cap: usize,
+    bulk_byte_cap: usize,
     closed: bool,
 }
 
@@ -63,6 +105,27 @@ impl OutboundQueueState {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.fast_queue.is_empty() && self.bulk_routes.is_empty() && self.bulk_queues.is_empty()
+    }
+
+    fn promote_bulk_route_to_fast(&mut self, route_id: RouteId) {
+        let Some(mut queue) = self.bulk_queues.remove(&route_id) else {
+            return;
+        };
+        self.bulk_routes.retain(|r| *r != route_id);
+        let moved = queue.len();
+        if moved == 0 {
+            return;
+        }
+        while let Some(item) = queue.pop_front() {
+            if !item.is_control {
+                self.bulk_data_len = self.bulk_data_len.saturating_sub(1);
+                self.bulk_data_bytes = self
+                    .bulk_data_bytes
+                    .saturating_sub(item.envelope.payload.len());
+            }
+            self.fast_queue.push_back(item);
+        }
+        *self.fast_route_counts.entry(route_id).or_insert(0) += moved;
     }
 
     fn pop_fast(&mut self) -> Option<QueuedOutbound> {
@@ -98,6 +161,12 @@ impl OutboundQueueState {
             } else {
                 self.bulk_routes.push_back(route_id);
             }
+            if !item.is_control {
+                self.bulk_data_len = self.bulk_data_len.saturating_sub(1);
+                self.bulk_data_bytes = self
+                    .bulk_data_bytes
+                    .saturating_sub(item.envelope.payload.len());
+            }
             return Some(item);
         }
         None
@@ -124,19 +193,39 @@ impl OutboundQueueState {
         if item.is_control {
             self.control_len = self.control_len.saturating_sub(1);
         } else {
+            let route_id = item.envelope.route_id;
+            let payload_len = item.envelope.payload.len();
             self.data_len = self.data_len.saturating_sub(1);
+            self.data_bytes = self.data_bytes.saturating_sub(payload_len);
+            if let Some(route_count) = self.route_data_len.get_mut(&route_id) {
+                *route_count = route_count.saturating_sub(1);
+                if *route_count == 0 {
+                    self.route_data_len.remove(&route_id);
+                }
+            }
+            if let Some(route_bytes) = self.route_data_bytes.get_mut(&route_id) {
+                *route_bytes = route_bytes.saturating_sub(payload_len);
+                if *route_bytes == 0 {
+                    self.route_data_bytes.remove(&route_id);
+                }
+            }
         }
         Some(item.envelope)
     }
 
     fn push(&mut self, envelope: RelayEnvelope, is_control: bool) {
         let route_id = envelope.route_id;
-        let is_bulk = !is_control && envelope.payload.len() > INTERACTIVE_MAX_PAYLOAD_BYTES;
+        let payload_len = envelope.payload.len();
+        let is_bulk = !is_control && payload_len > INTERACTIVE_MAX_PAYLOAD_BYTES;
         if let Some(queue) = self.bulk_queues.get_mut(&route_id) {
             queue.push_back(QueuedOutbound {
                 envelope,
                 is_control,
             });
+            if !is_control {
+                self.bulk_data_len = self.bulk_data_len.saturating_add(1);
+                self.bulk_data_bytes = self.bulk_data_bytes.saturating_add(payload_len);
+            }
         } else if is_bulk {
             let mut queue = VecDeque::new();
             queue.push_back(QueuedOutbound {
@@ -145,6 +234,8 @@ impl OutboundQueueState {
             });
             self.bulk_queues.insert(route_id, queue);
             self.bulk_routes.push_back(route_id);
+            self.bulk_data_len = self.bulk_data_len.saturating_add(1);
+            self.bulk_data_bytes = self.bulk_data_bytes.saturating_add(payload_len);
         } else {
             self.fast_queue.push_back(QueuedOutbound {
                 envelope,
@@ -156,6 +247,9 @@ impl OutboundQueueState {
             self.control_len = self.control_len.saturating_add(1);
         } else {
             self.data_len = self.data_len.saturating_add(1);
+            self.data_bytes = self.data_bytes.saturating_add(payload_len);
+            *self.route_data_len.entry(route_id).or_insert(0) += 1;
+            *self.route_data_bytes.entry(route_id).or_insert(0) += payload_len;
         }
     }
 }
@@ -171,9 +265,20 @@ struct OutboundSender {
 
 impl OutboundSender {
     fn try_send_control(&self, envelope: RelayEnvelope) -> bool {
+        self.try_send_control_after_route(None, envelope)
+    }
+
+    fn try_send_control_after_route(
+        &self,
+        predecessor_route: Option<RouteId>,
+        envelope: RelayEnvelope,
+    ) -> bool {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.control_len >= state.control_cap {
             return false;
+        }
+        if let Some(prev_route) = predecessor_route {
+            state.promote_bulk_route_to_fast(prev_route);
         }
         state.push(envelope, true);
         drop(state);
@@ -181,10 +286,22 @@ impl OutboundSender {
         true
     }
 
-    fn try_send_control_pair(&self, first: RelayEnvelope, second: RelayEnvelope) -> bool {
+    fn try_send_control_pair_after_route(
+        &self,
+        predecessor_route: Option<RouteId>,
+        first: RelayEnvelope,
+        second: RelayEnvelope,
+    ) -> bool {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.control_len.saturating_add(2) > state.control_cap {
             return false;
+        }
+        if let Some(prev_route) = predecessor_route {
+            state.promote_bulk_route_to_fast(prev_route);
+        }
+        state.promote_bulk_route_to_fast(first.route_id);
+        if second.route_id != first.route_id {
+            state.promote_bulk_route_to_fast(second.route_id);
         }
         state.push(first, true);
         state.push(second, true);
@@ -193,9 +310,35 @@ impl OutboundSender {
         true
     }
 
+    #[cfg(test)]
+    fn try_send_control_pair(&self, first: RelayEnvelope, second: RelayEnvelope) -> bool {
+        self.try_send_control_pair_after_route(None, first, second)
+    }
+
     fn try_send_data(&self, envelope: RelayEnvelope) -> bool {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.data_len >= state.data_cap {
+            return false;
+        }
+        let route_id = envelope.route_id;
+        let payload_len = envelope.payload.len();
+        if state.data_bytes.saturating_add(payload_len) > state.data_byte_cap {
+            return false;
+        }
+        let route_count = state.route_data_len.get(&route_id).copied().unwrap_or(0);
+        if route_count >= state.per_route_data_cap {
+            return false;
+        }
+        let route_bytes = state.route_data_bytes.get(&route_id).copied().unwrap_or(0);
+        if route_bytes.saturating_add(payload_len) > state.per_route_byte_cap {
+            return false;
+        }
+        let will_be_bulk = state.bulk_queues.contains_key(&route_id)
+            || payload_len > INTERACTIVE_MAX_PAYLOAD_BYTES;
+        if will_be_bulk
+            && (state.bulk_data_len >= state.bulk_data_cap
+                || state.bulk_data_bytes.saturating_add(payload_len) > state.bulk_byte_cap)
+        {
             return false;
         }
         state.push(envelope, false);
@@ -223,18 +366,54 @@ pub struct OutboundMerger {
     inner: Arc<OutboundQueueInner>,
 }
 
-fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, OutboundMerger) {
+fn outbound_channel_with_bytes(
+    control_cap: usize,
+    data_cap: usize,
+    data_byte_cap: usize,
+) -> (OutboundSender, OutboundMerger) {
+    let per_route_data_cap = if data_cap <= 4 {
+        data_cap
+    } else {
+        (data_cap / 2).max(1)
+    };
+    let bulk_data_cap = if data_cap < 8 {
+        data_cap
+    } else {
+        data_cap.saturating_sub(data_cap / 4)
+    };
+    let per_route_byte_cap = if data_cap <= 4 {
+        data_byte_cap
+    } else {
+        (data_byte_cap / 2)
+            .max(DEFAULT_MAX_FRAME_BYTES)
+            .min(data_byte_cap)
+    };
+    let bulk_byte_cap = if data_cap < 8 {
+        data_byte_cap
+    } else {
+        data_byte_cap.saturating_sub(data_byte_cap / 4)
+    };
     let inner = Arc::new(OutboundQueueInner {
         state: Mutex::new(OutboundQueueState {
             fast_queue: VecDeque::new(),
             fast_route_counts: HashMap::new(),
             bulk_routes: VecDeque::new(),
             bulk_queues: HashMap::new(),
+            route_data_len: HashMap::new(),
+            route_data_bytes: HashMap::new(),
             fast_streak: 0,
             control_len: 0,
             data_len: 0,
+            data_bytes: 0,
+            bulk_data_len: 0,
+            bulk_data_bytes: 0,
             control_cap,
             data_cap,
+            data_byte_cap,
+            per_route_data_cap,
+            per_route_byte_cap,
+            bulk_data_cap,
+            bulk_byte_cap,
             closed: false,
         }),
         notify: Notify::new(),
@@ -247,6 +426,15 @@ fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, Out
     )
 }
 
+#[cfg(test)]
+fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, OutboundMerger) {
+    outbound_channel_with_bytes(
+        control_cap,
+        data_cap,
+        crate::config::DEFAULT_MAX_QUEUE_BYTES,
+    )
+}
+
 impl Drop for OutboundMerger {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,9 +443,14 @@ impl Drop for OutboundMerger {
         state.fast_route_counts.clear();
         state.bulk_routes.clear();
         state.bulk_queues.clear();
+        state.route_data_len.clear();
+        state.route_data_bytes.clear();
         state.fast_streak = 0;
         state.control_len = 0;
         state.data_len = 0;
+        state.data_bytes = 0;
+        state.bulk_data_len = 0;
+        state.bulk_data_bytes = 0;
     }
 }
 
@@ -300,10 +493,12 @@ struct HostSlot {
     shutdown_tx: Option<oneshot::Sender<&'static str>>,
     outbound_frame_bucket: TokenBucket,
     outbound_byte_bucket: TokenBucket,
+    total_client_queued_bytes: Arc<AtomicUsize>,
     clients: HashMap<RouteId, ClientSlot>,
     session_routes: HashMap<String, RouteId>,
     pending_handovers: HashMap<String, RouteId>,
     recent_sessions: HashMap<String, (Instant, u64)>,
+    recent_detached_routes: HashMap<String, RouteId>,
     recent_order: VecDeque<(String, Instant, u64)>,
     next_recent_generation: u64,
 }
@@ -316,6 +511,7 @@ impl HostSlot {
                 if let Some((oldest, ts, generation)) = self.recent_order.pop_front() {
                     if self.recent_sessions.get(&oldest).copied() == Some((ts, generation)) {
                         self.recent_sessions.remove(&oldest);
+                        self.recent_detached_routes.remove(&oldest);
                     }
                 } else {
                     break;
@@ -342,6 +538,7 @@ impl HostSlot {
                     self.recent_order.pop_front().expect("checked front");
                 if self.recent_sessions.get(&key).copied() == Some((recorded_ts, generation)) {
                     self.recent_sessions.remove(&key);
+                    self.recent_detached_routes.remove(&key);
                 }
             } else {
                 break;
@@ -414,7 +611,7 @@ pub struct AttachedClient {
     pub route_id: RouteId,
     pub handover: bool,
     pub pending_handover: bool,
-    pub rx: mpsc::Receiver<Bytes>,
+    pub rx: ClientOutboundReceiver,
     pub shutdown_rx: oneshot::Receiver<&'static str>,
     pub promoted_rx: Option<oneshot::Receiver<()>>,
 }
@@ -492,8 +689,11 @@ impl RelayHub {
         key_fingerprint: HostKeyFingerprint,
         replace_existing: bool,
     ) -> Result<RegisteredHost, RegisterHostError> {
-        let (outbound_tx, outbound_rx) =
-            outbound_channel(self.control_queue_depth(), self.config.max_queue_depth);
+        let (outbound_tx, outbound_rx) = outbound_channel_with_bytes(
+            self.control_queue_depth(),
+            self.config.max_queue_depth,
+            self.config.max_queue_bytes,
+        );
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let now = Instant::now();
         let mut evicted_host: Option<HostSlot> = None;
@@ -538,10 +738,12 @@ impl RelayHub {
                         now,
                     ),
                     outbound_byte_bucket: TokenBucket::new(self.config.host_byte_burst as f64, now),
+                    total_client_queued_bytes: Arc::new(AtomicUsize::new(0)),
                     clients: HashMap::new(),
                     session_routes: HashMap::new(),
                     pending_handovers: HashMap::new(),
                     recent_sessions: HashMap::new(),
+                    recent_detached_routes: HashMap::new(),
                     recent_order: VecDeque::new(),
                     next_recent_generation: 1,
                 },
@@ -691,24 +893,34 @@ impl RelayHub {
                 false
             };
 
+            let prev_detached_route = host.recent_detached_routes.get(&session_slot).copied();
             let displaced = if let Some((prev_id, env)) = superseded_env {
-                if !host.outbound.try_send_control_pair(env, attached_env) {
+                if !host.outbound.try_send_control_pair_after_route(
+                    prev_detached_route,
+                    env,
+                    attached_env,
+                ) {
                     if reserved_global_slot {
                         self.total_clients.fetch_sub(1, Ordering::AcqRel);
                     }
                     self.metrics.inc_backpressure_disconnect();
                     return Err(AttachClientError::Backpressure);
                 }
+                host.recent_detached_routes.remove(&session_slot);
                 host.pending_handovers.remove(&session_slot);
                 host.clients.remove(&prev_id)
             } else {
-                if !host.outbound.try_send_control(attached_env) {
+                if !host
+                    .outbound
+                    .try_send_control_after_route(prev_detached_route, attached_env)
+                {
                     if reserved_global_slot {
                         self.total_clients.fetch_sub(1, Ordering::AcqRel);
                     }
                     self.metrics.inc_backpressure_disconnect();
                     return Err(AttachClientError::Backpressure);
                 }
+                host.recent_detached_routes.remove(&session_slot);
                 None
             };
 
@@ -726,6 +938,7 @@ impl RelayHub {
                     client_conn_id,
                     is_pending_handover,
                     tx,
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
                     shutdown_tx: Some(shutdown_tx),
                     promoted_tx,
                     frame_bucket: TokenBucket::new(f64::from(self.config.client_rate_burst), now),
@@ -766,7 +979,7 @@ impl RelayHub {
             route_id,
             handover,
             pending_handover: requires_activation,
-            rx,
+            rx: ClientOutboundReceiver { rx },
             shutdown_rx,
             promoted_rx,
         })
@@ -902,6 +1115,8 @@ impl RelayHub {
                     host.session_routes.remove(&client.session_slot);
                 }
                 host.record_recent_session(client.session_slot.clone(), Instant::now(), max_recent);
+                host.recent_detached_routes
+                    .insert(client.session_slot.clone(), route_id);
             }
             self.total_clients.fetch_sub(1, Ordering::AcqRel);
             self.metrics.sub_active_clients(1);
@@ -1030,44 +1245,75 @@ impl RelayHub {
             let Some(client) = host.clients.get(&envelope.route_id) else {
                 return Ok(false);
             };
-            match client.tx.try_send(envelope.payload) {
-                Ok(()) => {
-                    self.metrics.record_forwarded(payload_len);
-                    return Ok(true);
-                }
-                Err(_) => {
-                    let removed = host.clients.remove(&envelope.route_id);
-                    if let Some(ref c) = removed {
-                        if c.is_pending_handover {
-                            if host.pending_handovers.get(&c.session_slot).copied()
-                                == Some(envelope.route_id)
-                            {
-                                host.pending_handovers.remove(&c.session_slot);
-                            }
-                        } else if host.session_routes.get(&c.session_slot).copied()
-                            == Some(envelope.route_id)
-                        {
-                            host.session_routes.remove(&c.session_slot);
-                        }
-                        self.total_clients.fetch_sub(1, Ordering::AcqRel);
-                        self.metrics.sub_active_clients(1);
-
-                        if let Ok(bytes) = serde_json::to_vec(&ClientDetachedPayload {
-                            session_slot: c.session_slot.clone(),
-                            client_conn_id: c.client_conn_id.clone(),
-                            reason: "slow_consumer".to_string(),
-                        }) {
-                            let env = RelayEnvelope::control(
-                                EnvelopeKind::ClientDetached,
-                                envelope.route_id,
-                                Bytes::from(bytes),
-                            );
-                            let _ = host.send_control_or_shutdown(env);
-                        }
+            let client_bytes_ok = client
+                .queued_bytes
+                .load(Ordering::Acquire)
+                .saturating_add(payload_len)
+                <= self.config.max_queue_bytes;
+            let host_bytes_ok = host
+                .total_client_queued_bytes
+                .load(Ordering::Acquire)
+                .saturating_add(payload_len)
+                <= self.config.max_host_total_queued_bytes;
+            let send_ok = if client_bytes_ok && host_bytes_ok {
+                client.queued_bytes.fetch_add(payload_len, Ordering::AcqRel);
+                host.total_client_queued_bytes
+                    .fetch_add(payload_len, Ordering::AcqRel);
+                let queued = QueuedClientBytes {
+                    bytes: envelope.payload,
+                    len: payload_len,
+                    client_queued_bytes: Arc::clone(&client.queued_bytes),
+                    host_queued_bytes: Arc::clone(&host.total_client_queued_bytes),
+                };
+                match client.tx.try_send(queued) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        drop(err);
+                        false
                     }
-                    removed
+                }
+            } else {
+                false
+            };
+            if send_ok {
+                self.metrics.record_forwarded(payload_len);
+                return Ok(true);
+            }
+            let max_recent = self.config.max_clients_per_host.saturating_mul(4).max(16);
+            let removed = host.clients.remove(&envelope.route_id);
+            if let Some(ref c) = removed {
+                if c.is_pending_handover {
+                    if host.pending_handovers.get(&c.session_slot).copied()
+                        == Some(envelope.route_id)
+                    {
+                        host.pending_handovers.remove(&c.session_slot);
+                    }
+                } else {
+                    if host.session_routes.get(&c.session_slot).copied() == Some(envelope.route_id)
+                    {
+                        host.session_routes.remove(&c.session_slot);
+                    }
+                    host.record_recent_session(c.session_slot.clone(), now, max_recent);
+                    host.recent_detached_routes
+                        .insert(c.session_slot.clone(), envelope.route_id);
+                }
+                self.total_clients.fetch_sub(1, Ordering::AcqRel);
+                self.metrics.sub_active_clients(1);
+
+                if let Ok(bytes) = serde_json::to_vec(&ClientDetachedPayload {
+                    session_slot: c.session_slot.clone(),
+                    client_conn_id: c.client_conn_id.clone(),
+                    reason: "slow_consumer".to_string(),
+                }) {
+                    let env = RelayEnvelope::control(
+                        EnvelopeKind::ClientDetached,
+                        envelope.route_id,
+                        Bytes::from(bytes),
+                    );
+                    let _ = host.send_control_or_shutdown(env);
                 }
             }
+            removed
         };
 
         if let Some(mut client) = slow_client {
@@ -1095,10 +1341,12 @@ mod tests {
             shutdown_tx: None,
             outbound_frame_bucket: TokenBucket::new(100.0, t0),
             outbound_byte_bucket: TokenBucket::new(1024.0, t0),
+            total_client_queued_bytes: Arc::new(AtomicUsize::new(0)),
             clients: HashMap::new(),
             session_routes: HashMap::new(),
             pending_handovers: HashMap::new(),
             recent_sessions: HashMap::new(),
+            recent_detached_routes: HashMap::new(),
             recent_order: VecDeque::new(),
             next_recent_generation: 1,
         };
@@ -1702,5 +1950,212 @@ mod tests {
             assert_eq!(client.rx.try_recv().unwrap().len(), 16 * 1024);
         }
         assert_eq!(metrics.snapshot().rejected_rate_limit, 0);
+    }
+
+    #[test]
+    fn bulk_flood_cannot_backpressure_disconnect_interactive_client() {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        let hub = RelayHub::new(cfg, Arc::new(RelayMetrics::new()));
+        let host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+        let bulk = hub
+            .attach_client("host-1", "s-bulk".to_string(), "c-bulk".to_string())
+            .unwrap();
+        let inter = hub
+            .attach_client("host-1", "s-inter".to_string(), "c-inter".to_string())
+            .unwrap();
+
+        let chunk = Bytes::from(vec![0x7Au8; 16 * 1024]);
+        let mut bulk_rejected = false;
+        for _ in 0..256 {
+            match hub.forward_client_to_host(
+                "host-1",
+                host.generation,
+                bulk.route_id,
+                chunk.clone(),
+            ) {
+                Ok(()) => {}
+                Err(ForwardError::Backpressure) => {
+                    bulk_rejected = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected bulk error: {other:?}"),
+            }
+        }
+        assert!(bulk_rejected);
+
+        for _ in 0..16 {
+            hub.forward_client_to_host(
+                "host-1",
+                host.generation,
+                inter.route_id,
+                Bytes::from_static(b"ping"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn host_to_client_enforces_per_client_and_per_host_byte_caps() {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        let max_payload = cfg.max_payload_bytes();
+        let max_queue_bytes = cfg.max_queue_bytes;
+        let max_host_bytes = cfg.max_host_total_queued_bytes;
+        cfg.host_rate_burst = 100_000;
+        cfg.host_rate_per_sec = 100_000;
+        cfg.host_byte_burst = 10 * 1024 * 1024 * 1024;
+        cfg.host_bytes_per_sec = 10 * 1024 * 1024 * 1024;
+
+        let hub = RelayHub::new(cfg, Arc::new(RelayMetrics::new()));
+        let host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+
+        let mut clients = Vec::new();
+        let mut accepted_per_client = Vec::new();
+        for idx in 0..32 {
+            clients.push(
+                hub.attach_client("host-1", format!("s-{idx}"), format!("c-{idx}"))
+                    .unwrap(),
+            );
+            accepted_per_client.push(0usize);
+        }
+
+        let big_frame = Bytes::from(vec![0x33u8; max_payload]);
+        let mut total_accepted_bytes = 0usize;
+        for _ in 0..64 {
+            for (idx, client) in clients.iter().enumerate() {
+                if let Ok(true) = hub.forward_host_to_client(
+                    "host-1",
+                    host.generation,
+                    RelayEnvelope::data(client.route_id, big_frame.clone()),
+                ) {
+                    accepted_per_client[idx] += max_payload;
+                    total_accepted_bytes += max_payload;
+                }
+            }
+        }
+
+        assert!(total_accepted_bytes > 0);
+        assert!(total_accepted_bytes <= max_host_bytes);
+        for per_client in accepted_per_client {
+            assert!(per_client <= max_queue_bytes);
+        }
+
+        drop(clients);
+        let shard = hub.shard_for("host-1").lock().unwrap();
+        let host_slot = shard.hosts.get("host-1").unwrap();
+        assert_eq!(
+            host_slot.total_client_queued_bytes.load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn control_pair_and_reattach_preserve_detached_before_attached_with_queued_bulk() {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        let hub = RelayHub::new(cfg, Arc::new(RelayMetrics::new()));
+        let mut host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+
+        let c1 = hub
+            .attach_client("host-1", "s1".to_string(), "c1".to_string())
+            .unwrap();
+        let c2 = hub
+            .attach_client("host-1", "s1".to_string(), "c2-pending".to_string())
+            .unwrap();
+        let _ = host.outbound.next().await.unwrap();
+        let _ = host.outbound.next().await.unwrap();
+
+        let bulk_chunk = Bytes::from(vec![0x44u8; 16 * 1024]);
+        for _ in 0..4 {
+            hub.forward_client_to_host("host-1", host.generation, c2.route_id, bulk_chunk.clone())
+                .unwrap();
+        }
+        let c3 = hub
+            .attach_client("host-1", "s1".to_string(), "c3-supersede".to_string())
+            .unwrap();
+
+        let mut saw_c2_data = 0usize;
+        let mut saw_c2_detach = false;
+        let mut saw_c3_attach = false;
+        for _ in 0..6 {
+            let env = host.outbound.next().await.unwrap();
+            if env.route_id == c2.route_id && env.kind == EnvelopeKind::Data {
+                assert!(!saw_c2_detach && !saw_c3_attach);
+                saw_c2_data += 1;
+            } else if env.route_id == c2.route_id && env.kind == EnvelopeKind::ClientDetached {
+                assert_eq!(saw_c2_data, 4);
+                assert!(!saw_c3_attach);
+                saw_c2_detach = true;
+            } else if env.route_id == c3.route_id && env.kind == EnvelopeKind::ClientAttached {
+                assert!(saw_c2_detach);
+                saw_c3_attach = true;
+            }
+        }
+        assert!(saw_c2_detach && saw_c3_attach);
+
+        hub.detach_client("host-1", host.generation, c3.route_id, "closed");
+        let _ = host.outbound.next().await.unwrap();
+
+        for _ in 0..4 {
+            hub.forward_client_to_host("host-1", host.generation, c1.route_id, bulk_chunk.clone())
+                .unwrap();
+        }
+        hub.detach_client("host-1", host.generation, c1.route_id, "closed");
+        let c4 = hub
+            .attach_client("host-1", "s1".to_string(), "c4-reattach".to_string())
+            .unwrap();
+
+        let mut saw_c1_data = 0usize;
+        let mut saw_c1_detach = false;
+        let mut saw_c4_attach = false;
+        for _ in 0..6 {
+            let env = host.outbound.next().await.unwrap();
+            if env.route_id == c1.route_id && env.kind == EnvelopeKind::Data {
+                assert!(!saw_c1_detach && !saw_c4_attach);
+                saw_c1_data += 1;
+            } else if env.route_id == c1.route_id && env.kind == EnvelopeKind::ClientDetached {
+                assert_eq!(saw_c1_data, 4);
+                assert!(!saw_c4_attach);
+                saw_c1_detach = true;
+            } else if env.route_id == c4.route_id && env.kind == EnvelopeKind::ClientAttached {
+                assert!(saw_c1_detach);
+                saw_c4_attach = true;
+            }
+        }
+        assert!(saw_c1_detach && saw_c4_attach);
     }
 }

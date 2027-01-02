@@ -1,12 +1,13 @@
 use std::fmt;
 
 use af_protocol::{
-    REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_INNER_HEADER_LEN,
-    REMOTE_NOISE_MAX_MESSAGE_BYTES, REMOTE_PROTOCOL_VERSION, REMOTE_REKEY_AFTER_BYTES,
-    REMOTE_REKEY_AFTER_MESSAGES, REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES,
-    REMOTE_SESSION_ID_LEN, REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RemoteAuthOkPayload,
-    RemoteAuthPayload, RemoteDirection, RemoteFrameKind, RemoteInnerFrame, RemoteInnerHeader,
-    RemoteResumeOkPayload, RemoteResumePayload, RemoteRole,
+    REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_HANDSHAKE_HASH_LEN,
+    REMOTE_INNER_CHUNK_MAX_BYTES, REMOTE_INNER_HEADER_LEN, REMOTE_NOISE_MAX_MESSAGE_BYTES,
+    REMOTE_PROTOCOL_VERSION, REMOTE_REKEY_AFTER_BYTES, REMOTE_REKEY_AFTER_MESSAGES,
+    REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES, REMOTE_SESSION_ID_LEN,
+    REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RemoteAuthOkPayload, RemoteAuthPayload,
+    RemoteDirection, RemoteFrameKind, RemoteInnerFrame, RemoteInnerHeader, RemoteResumeOkPayload,
+    RemoteResumePayload, RemoteRole,
 };
 use snow::TransportState;
 use subtle::ConstantTimeEq;
@@ -23,6 +24,7 @@ use crate::resume::{
 
 pub const TRANSPORT_AAD_DOMAIN: &[u8] = b"nara-remote-rec-v1\0";
 pub const TRANSPORT_AAD_LEN: usize = TRANSPORT_AAD_DOMAIN.len() + REMOTE_SESSION_ID_LEN + 8 + 1;
+const SCRATCH_FIXED_CAPACITY: usize = REMOTE_INNER_HEADER_LEN + REMOTE_INNER_CHUNK_MAX_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RekeyPolicy {
@@ -742,6 +744,21 @@ impl SecureTransport {
         self.handshake_proof = proof;
     }
 
+    fn ensure_scratch_capacity(scratch: &mut Zeroizing<Vec<u8>>, min_capacity: usize) {
+        if scratch.capacity() < min_capacity {
+            let old_cap = scratch.capacity();
+            if old_cap > 0 {
+                scratch.resize(old_cap, 0);
+                scratch.zeroize();
+            }
+            let target_cap = min_capacity.max(SCRATCH_FIXED_CAPACITY);
+            let additional = target_cap.saturating_sub(scratch.capacity());
+            if additional > 0 {
+                scratch.reserve_exact(additional);
+            }
+        }
+    }
+
     fn zeroize_secrets(&mut self) {
         self.closed = true;
         self.session_id.zeroize();
@@ -942,8 +959,8 @@ impl SecureTransport {
             out.clear();
             return Err(SecureError::SessionClosed);
         };
+        Self::ensure_scratch_capacity(&mut self.send_scratch, plain_len);
         self.send_scratch.clear();
-        self.send_scratch.reserve(plain_len);
         self.send_scratch.extend_from_slice(&header_bytes);
         self.send_scratch.extend_from_slice(payload);
         if out.len() < cipher_len {
@@ -951,8 +968,9 @@ impl SecureTransport {
         } else {
             out.truncate(cipher_len);
         }
-        let written = match state.write_message_with_additional_data(&aad, &self.send_scratch, out)
-        {
+        let write_res = state.write_message_with_additional_data(&aad, &self.send_scratch, out);
+        self.send_scratch.zeroize();
+        let written = match write_res {
             Ok(len) => len,
             Err(_) => {
                 out.clear();
@@ -1048,10 +1066,12 @@ impl SecureTransport {
         }
         .encode();
         let plain_cap = ciphertext.len() - REMOTE_AEAD_TAG_LEN;
-        if self.recv_scratch.len() < plain_cap {
-            self.recv_scratch.resize(plain_cap, 0);
-        } else {
+        Self::ensure_scratch_capacity(&mut self.recv_scratch, plain_cap);
+        if plain_cap < self.recv_scratch.len() {
+            self.recv_scratch[plain_cap..].zeroize();
             self.recv_scratch.truncate(plain_cap);
+        } else {
+            self.recv_scratch.resize(plain_cap, 0);
         }
         let plain_len = {
             let Some(state) = self.inner.as_mut() else {
@@ -1124,6 +1144,7 @@ impl SecureTransport {
         let (header, payload) = self.decrypt_frame_slice(ciphertext)?;
         out_payload.reserve(payload.len());
         out_payload.extend_from_slice(payload);
+        self.recv_scratch.zeroize();
         Ok(header)
     }
 

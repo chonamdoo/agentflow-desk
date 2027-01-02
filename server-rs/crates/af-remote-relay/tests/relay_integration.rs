@@ -1273,20 +1273,16 @@ async fn default_config_forwards_4mib_response_burst_without_disconnecting_host(
     assert_eq!(attached.kind, EnvelopeKind::ClientAttached);
     let route_id = attached.route_id;
 
-    let total_frames: usize = 256;
+    let body_frames: usize = 256;
+    let total_frames: usize = body_frames + 2;
     let chunk_size: usize = 16 * 1024;
-    let reader = tokio::spawn(async move {
-        let mut received = 0usize;
-        while received < total_frames {
-            let payload = recv_binary(&mut client).await;
-            assert_eq!(payload.len(), chunk_size);
-            assert_eq!(payload[0], (received & 0xff) as u8);
-            received += 1;
-        }
-        client
-    });
 
-    for idx in 0..total_frames {
+    let response_header = RelayEnvelope::data(route_id, Bytes::from_static(b"http-response-head"))
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(response_header)).await.unwrap();
+
+    for idx in 0..body_frames {
         let mut data = vec![0x5Au8; chunk_size];
         data[0] = (idx & 0xff) as u8;
         let encoded = RelayEnvelope::data(route_id, Bytes::from(data))
@@ -1295,14 +1291,35 @@ async fn default_config_forwards_4mib_response_burst_without_disconnecting_host(
         host.send(Message::Binary(encoded)).await.unwrap();
     }
 
-    let mut client = reader.await.unwrap();
+    let response_end = RelayEnvelope::data(route_id, Bytes::from_static(b"http-response-end"))
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(response_end)).await.unwrap();
+
+    assert_eq!(
+        recv_binary(&mut client).await,
+        Bytes::from_static(b"http-response-head")
+    );
+    for idx in 0..body_frames {
+        let payload = recv_binary(&mut client).await;
+        assert_eq!(payload.len(), chunk_size);
+        assert_eq!(payload[0], (idx & 0xff) as u8);
+    }
+    assert_eq!(
+        recv_binary(&mut client).await,
+        Bytes::from_static(b"http-response-end")
+    );
+
     let sentinel = Bytes::from_static(b"after-4mib-burst");
     let encoded_sentinel = RelayEnvelope::data(route_id, sentinel.clone())
         .encode(max_payload)
         .unwrap();
     host.send(Message::Binary(encoded_sentinel)).await.unwrap();
     assert_eq!(recv_binary(&mut client).await, sentinel);
-    assert_eq!(server.metrics().snapshot().rejected_rate_limit, 0);
+    let snap = server.metrics().snapshot();
+    assert_eq!(snap.rejected_rate_limit, 0);
+    assert_eq!(snap.backpressure_disconnects, 0);
+    assert!(snap.forwarded_frames >= (total_frames + 1) as u64);
 
     let _ = client.close(None).await;
     let _ = host.close(None).await;

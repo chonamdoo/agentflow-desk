@@ -1660,7 +1660,13 @@ fn zero_alloc_encrypt_and_decrypt_into_reuses_buffers_and_clears_on_error() {
     let initial_plain_cap = plain_buf.capacity();
 
     for idx in 0u8..32 {
-        let payload = vec![idx.wrapping_mul(17); REMOTE_INNER_CHUNK_MAX_BYTES];
+        let payload = if idx == 0 {
+            vec![0x11u8; 64]
+        } else if idx == 31 {
+            vec![0x22u8; 48]
+        } else {
+            vec![idx.wrapping_mul(17); REMOTE_INNER_CHUNK_MAX_BYTES]
+        };
         client
             .encrypt_frame_into(
                 RemoteFrameKind::HttpData,
