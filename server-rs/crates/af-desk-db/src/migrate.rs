@@ -879,6 +879,7 @@ fn finish_connection(
     let _ = crate::write::prune_orphaned_home_bound_turns_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
+    af_desk_db_bots::bot_workflows::backfill_workflow_definition_versions_on_conn(conn)?;
     crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;
     crate::write::migrate_legacy_filesystem_mcp_risk_tier_on_conn(conn)?;
     match crate::personal_assist::ensure_personal_assist_schema(conn) {

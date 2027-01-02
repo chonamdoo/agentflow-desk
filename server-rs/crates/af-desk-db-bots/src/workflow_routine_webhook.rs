@@ -606,7 +606,7 @@ pub fn load_workflow_run_json_on_conn(conn: &Connection, run_id: &str) -> Result
     conn.query_row(
         "SELECT workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,\
          status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,\
-         taint,authority_ceiling,policy_epoch,created_at,updated_at \
+         taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number \
          FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
         [run_id],
         row_to_workflow_run_json,
@@ -1137,6 +1137,16 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     .get("outputKey")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
+                let handoff_input_sha = crate::bot_workflows::compute_handoff_input_sha256(&json!({
+                    "claimId": claim.claim_id,
+                    "handoffId": claim.handoff_id,
+                    "stepIndex": claim.step_index,
+                    "generation": claim.generation,
+                    "kind": claim.kind.as_str(),
+                    "step": step,
+                    "state": rs.state,
+                    "result": envelope,
+                }));
                 rs.state
                     .insert("lastHandoffOutput".to_string(), envelope.clone());
                 if let Some(ok) = output_key {
@@ -1169,6 +1179,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                         rs.cur,
                         claim.kind.as_str(),
                         "rejected",
+                        &handoff_input_sha,
                         &step_out,
                         (1, claim.claimed_at, completed_at),
                     )?;
@@ -1211,6 +1222,7 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                     rs.cur,
                     claim.kind.as_str(),
                     "succeeded",
+                    &handoff_input_sha,
                     &step_out,
                     (1, claim.claimed_at, completed_at),
                 )?;
@@ -1367,17 +1379,26 @@ impl BotWorkflowModelHandoffStore for BotsDb<'_> {
                         params![claim.workflow_run_id, claim.step_index],
                         |r| r.get(0),
                     )?;
+                    let fail_input_sha =
+                        crate::bot_workflows::compute_handoff_input_sha256(&json!({
+                            "claimId": claim.claim_id,
+                            "handoffId": claim.handoff_id,
+                            "stepIndex": claim.step_index,
+                            "generation": claim.generation,
+                            "kind": claim.kind.as_str(),
+                        }));
                     tx.execute(
                         "INSERT INTO workflow_step_executions \
                          (workflow_run_id,step_index,attempt,kind,status,input_sha256,\
                           output_sha256,output_json,llm_calls,started_at,ended_at) \
-                         VALUES (?1,?2,?3,?4,?5,?6,?6,?7,0,?8,?9)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10)",
                         params![
                             claim.workflow_run_id,
                             claim.step_index,
                             attempt,
                             claim.kind.as_str(),
                             step_status,
+                            fail_input_sha,
                             out_sha,
                             out_str,
                             claim.claimed_at,

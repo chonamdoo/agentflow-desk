@@ -1753,11 +1753,13 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
                         });
                         let wf_state_str = serde_json::to_string(&wf_state)?;
                         let wf_sha = af_desk_db_core::sha256_lower_hex(wf_state_str.as_bytes());
+                        let wf_run_number =
+                            crate::bot_workflows::next_workflow_run_number_on_conn(tx, wf_id)?;
                         tx.execute(
                             "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_version, \
                              definition_sha256, bot_id, status, step_count, completed_steps, current_step_index, \
-                             state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at) \
-                             VALUES (?1, ?2, 1, ?3, ?4, 'PENDING', 1, 0, 0, 1, ?5, ?3, ?6, ?7, ?8, ?9, ?9)",
+                             state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number) \
+                             VALUES (?1, ?2, 1, ?3, ?4, 'PENDING', 1, 0, 0, 1, ?5, ?3, ?6, ?7, ?8, ?9, ?9, ?10)",
                             params![
                                 gen_wf_run_id,
                                 wf_id,
@@ -1767,7 +1769,8 @@ pub(crate) fn resolve_routine_run_boot_on_tx(
                                 taint,
                                 authority_ceiling,
                                 policy_epoch,
-                                now_ms
+                                now_ms,
+                                wf_run_number
                             ],
                         )?;
                         created_wf_run_id = Some(gen_wf_run_id);

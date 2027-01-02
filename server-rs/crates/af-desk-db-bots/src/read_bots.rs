@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use af_redact::strip_untrusted_control_and_bidi_chars;
+use af_redact::{
+    SecretVerdict, inspect_text_for_persistence, redact_text_secrets_untruncated_json,
+    redacted_marker, strip_untrusted_control_and_bidi_chars,
+};
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -105,6 +108,7 @@ fn row_to_bot_page_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 pub fn row_to_workflow_run_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let run_number: i64 = r.get(17)?;
     Ok(json!({
         "workflowRunId": r.get::<_, String>(0)?,
         "workflowId": r.get::<_, String>(1)?,
@@ -122,7 +126,8 @@ pub fn row_to_workflow_run_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value
         "authorityCeiling": r.get::<_, i64>(13)?,
         "policyEpoch": r.get::<_, i64>(14)?,
         "createdAt": r.get::<_, i64>(15)?,
-        "updatedAt": r.get::<_, i64>(16)?
+        "updatedAt": r.get::<_, i64>(16)?,
+        "runNumber": if run_number > 0 { json!(run_number) } else { Value::Null }
     }))
 }
 
@@ -1811,6 +1816,146 @@ pub fn attach_workflow_delegation_progress_on_conn(
     Ok(())
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn redact_workflow_summary(raw: &str, max_bytes: usize) -> String {
+    let cleaned = raw.replace('\0', "");
+    let first_pass = redact_text_secrets_untruncated_json(&cleaned);
+    let safe = if inspect_text_for_persistence(&first_pass) == SecretVerdict::Clean {
+        first_pass
+    } else {
+        let mut lines = Vec::new();
+        for line in first_pass.lines() {
+            if inspect_text_for_persistence(line) == SecretVerdict::Clean {
+                lines.push(line.to_string());
+            } else {
+                lines.push(redacted_marker(line));
+            }
+        }
+        let joined = lines.join("\n");
+        if inspect_text_for_persistence(&joined) == SecretVerdict::Clean {
+            joined
+        } else {
+            redacted_marker(&cleaned)
+        }
+    };
+    truncate_utf8_bytes(&safe, max_bytes)
+}
+
+fn step_branch_count(kind: &str, def_step: Option<&Value>) -> i64 {
+    if kind == "decide_rule" {
+        return 2;
+    }
+    if kind == "parallel" {
+        return def_step
+            .and_then(|s| s.get("branches"))
+            .and_then(Value::as_array)
+            .map_or(0, |a| a.len() as i64);
+    }
+    0
+}
+
+fn is_approval_step_kind(kind: &str) -> bool {
+    matches!(kind, "ask_owner" | "review" | "delegate_af")
+}
+
+fn attempt_display_state(
+    status: &str,
+    kind: &str,
+    run_status: &str,
+    latest_handoff_state: Option<&str>,
+) -> &'static str {
+    match status {
+        "succeeded" => "succeeded",
+        "failed" => "failed",
+        "rejected" => {
+            if run_status == "CANCELLED" {
+                "cancelled"
+            } else {
+                "failed"
+            }
+        }
+        "skipped" => "skipped",
+        "waiting_handoff" => {
+            if is_approval_step_kind(kind) {
+                match latest_handoff_state {
+                    Some("consumed") => "running",
+                    Some("superseded" | "expired") => {
+                        if run_status == "CANCELLED" {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        }
+                    }
+                    _ => "awaiting_approval",
+                }
+            } else if run_status == "CANCELLED" {
+                "cancelled"
+            } else if matches!(run_status, "FAILED" | "NEEDS_YOU") {
+                "failed"
+            } else {
+                "running"
+            }
+        }
+        _ => "running",
+    }
+}
+
+fn summarize_step_input(
+    kind: &str,
+    input_sha256: &str,
+    def_step: Option<&Value>,
+    handoff_goal_raw: Option<&str>,
+) -> String {
+    if let Some(goal_raw) = handoff_goal_raw {
+        return redact_workflow_summary(goal_raw, 512);
+    }
+    let sha_prefix: String = input_sha256.chars().take(12).collect();
+    let mut parts = vec![format!("kind={kind}")];
+    if let Some(step) = def_step {
+        if let Some(keys) = step.get("inputStateKeys").and_then(Value::as_array) {
+            let names: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
+            if !names.is_empty() {
+                parts.push(format!("inputKeys={}", names.join(",")));
+            }
+        }
+        for field in ["sourceStateKey", "contentFromStateKey"] {
+            if let Some(val) = step
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("{field}={val}"));
+            }
+        }
+        if let Some(key) = step
+            .pointer("/predicate/stateKey")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("stateKey={key}"));
+        }
+        if let Some(op) = step
+            .pointer("/predicate/op")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("op={op}"));
+        }
+    }
+    parts.push(format!("sha={sha_prefix}"));
+    redact_workflow_summary(&parts.join(" "), 512)
+}
+
 impl BotsDb<'_> {
     pub fn list_workflow_runs(&self, bot_id: Option<&str>) -> Result<Vec<Value>, DbError> {
         self.list_workflow_runs_in_projects(bot_id, None)
@@ -1826,7 +1971,7 @@ impl BotsDb<'_> {
             let mut stmt = conn.prepare(&format!(
                 "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
                  status, step_count, completed_steps, current_step_index, state_seq, state_json, \
-                 state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                 state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number \
                  FROM workflow_runs \
                  WHERE (?1 IS NULL OR bot_id = ?1) AND {} \
                  ORDER BY updated_at DESC, workflow_run_id ASC LIMIT 100",
@@ -1846,7 +1991,7 @@ impl BotsDb<'_> {
                 .query_row(
                     "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
                      status, step_count, completed_steps, current_step_index, state_seq, state_json, \
-                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number \
                      FROM workflow_runs WHERE workflow_run_id = ?1 LIMIT 1",
                     [run_id],
                     row_to_workflow_run_json,
@@ -1858,10 +2003,67 @@ impl BotsDb<'_> {
                 })?;
             attach_workflow_delegation_progress_on_conn(conn, std::slice::from_mut(&mut run))?;
 
-            let def_steps = run["workflowId"]
+            let run_status = run["status"].as_str().unwrap_or("");
+            let current_step_index = run["currentStepIndex"].as_i64().unwrap_or(-1);
+            let snapshot_row = run["workflowId"]
                 .as_str()
-                .and_then(|wid| crate::bot_workflows::get_definition_steps_on_conn(conn, wid).ok().flatten())
+                .zip(run["definitionSha256"].as_str())
+                .and_then(|(wid, sha)| {
+                    crate::bot_workflows::get_definition_version_on_conn(conn, wid, sha)
+                        .ok()
+                        .flatten()
+                });
+            let def_steps: Vec<Value> = snapshot_row
+                .as_ref()
+                .and_then(|(_, _, def_val)| def_val.get("steps").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
+
+            let mut handoff_stmt = conn.prepare(
+                "SELECT handoff_id, workflow_run_id, step_index, generation, kind, goal_json, \
+                 deadline_at, state, escalation_card_id, result_json, created_at, updated_at \
+                 FROM workflow_handoffs WHERE workflow_run_id = ?1 \
+                 ORDER BY step_index ASC, generation ASC",
+            )?;
+            let mut latest_handoff_state_by_step: BTreeMap<i64, String> = BTreeMap::new();
+            let mut latest_handoff_goal_by_step: BTreeMap<i64, String> = BTreeMap::new();
+            let handoffs = handoff_stmt
+                .query_map([run_id], |r| {
+                    let step_index: i64 = r.get(2)?;
+                    let goal_raw: String = r.get(5)?;
+                    let state: String = r.get(7)?;
+                    let res_raw: Option<String> = r.get(9)?;
+                    let goal_parsed = parse_json_str(&goal_raw, json!({}));
+                    let res_parsed = parse_json_or(res_raw.clone(), Value::Null);
+                    Ok((
+                        step_index,
+                        state.clone(),
+                        goal_raw.clone(),
+                        json!({
+                            "handoffId": r.get::<_, String>(0)?,
+                            "workflowRunId": r.get::<_, String>(1)?,
+                            "stepIndex": step_index,
+                            "generation": r.get::<_, i64>(3)?,
+                            "kind": r.get::<_, String>(4)?,
+                            "goal": goal_parsed,
+                            "goalJson": goal_raw,
+                            "deadlineAt": r.get::<_, i64>(6)?,
+                            "state": state,
+                            "escalationCardId": r.get::<_, Option<String>>(8)?,
+                            "result": res_parsed,
+                            "resultJson": res_raw,
+                            "createdAt": r.get::<_, i64>(10)?,
+                            "updatedAt": r.get::<_, i64>(11)?
+                        }),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(step_index, state, goal_raw, obj)| {
+                    latest_handoff_state_by_step.insert(step_index, state);
+                    latest_handoff_goal_by_step.insert(step_index, goal_raw);
+                    obj
+                })
+                .collect::<Vec<_>>();
 
             let mut step_stmt = conn.prepare(
                 "SELECT workflow_run_id, step_index, attempt, kind, status, input_sha256, \
@@ -1869,15 +2071,22 @@ impl BotsDb<'_> {
                  FROM workflow_step_executions WHERE workflow_run_id = ?1 \
                  ORDER BY step_index ASC, attempt ASC",
             )?;
+            let mut latest_attempt_display_by_step: BTreeMap<i64, String> = BTreeMap::new();
             let steps = step_stmt
                 .query_map([run_id], |r| {
                     let step_index: i64 = r.get(1)?;
+                    let kind: String = r.get(3)?;
+                    let status: String = r.get(4)?;
+                    let input_sha256: String = r.get(5)?;
                     let out_raw: String = r.get(7)?;
                     let out_parsed = parse_json_str(&out_raw, json!({}));
-                    let def_step = usize::try_from(step_index).ok().and_then(|idx| def_steps.get(idx));
+                    let def_step = usize::try_from(step_index)
+                        .ok()
+                        .and_then(|idx| def_steps.get(idx));
                     let step_name = out_parsed
                         .get("stepName")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .or_else(|| def_step.and_then(|s| s.get("stepName")).and_then(Value::as_str))
                         .unwrap_or("")
                         .to_string();
@@ -1886,58 +2095,127 @@ impl BotsDb<'_> {
                         .and_then(Value::as_str)
                         .or_else(|| def_step.and_then(|s| s.get("outputKey")).and_then(Value::as_str))
                         .map(ToString::to_string);
-                    Ok(json!({
-                        "workflowRunId": r.get::<_, String>(0)?,
-                        "stepIndex": step_index,
-                        "attempt": r.get::<_, i64>(2)?,
-                        "stepName": step_name,
-                        "kind": r.get::<_, String>(3)?,
-                        "status": r.get::<_, String>(4)?,
-                        "outputKey": output_key,
-                        "inputSha256": r.get::<_, String>(5)?,
-                        "outputSha256": r.get::<_, String>(6)?,
-                        "output": out_parsed,
-                        "outputJson": out_raw,
-                        "llmCalls": r.get::<_, i64>(8)?,
-                        "startedAt": r.get::<_, i64>(9)?,
-                        "endedAt": r.get::<_, i64>(10)?
-                    }))
+                    let display_state = attempt_display_state(
+                        &status,
+                        &kind,
+                        run_status,
+                        latest_handoff_state_by_step.get(&step_index).map(String::as_str),
+                    );
+                    let input_summary = summarize_step_input(
+                        &kind,
+                        &input_sha256,
+                        def_step,
+                        latest_handoff_goal_by_step.get(&step_index).map(String::as_str),
+                    );
+                    let output_summary = redact_workflow_summary(&out_raw, 512);
+                    let reason_code = out_parsed
+                        .get("errorCode")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .or_else(|| (status == "skipped").then(|| "skipped".to_string()));
+                    let branch_count = step_branch_count(&kind, def_step);
+                    Ok((
+                        step_index,
+                        display_state.to_string(),
+                        json!({
+                            "workflowRunId": r.get::<_, String>(0)?,
+                            "stepIndex": step_index,
+                            "nodeId": format!("step-{step_index}"),
+                            "attempt": r.get::<_, i64>(2)?,
+                            "stepName": step_name,
+                            "kind": kind,
+                            "status": status,
+                            "displayState": display_state,
+                            "outputKey": output_key,
+                            "inputSha256": input_sha256,
+                            "outputSha256": r.get::<_, String>(6)?,
+                            "inputSummary": input_summary,
+                            "outputSummary": output_summary,
+                            "reasonCode": reason_code,
+                            "branchCount": branch_count,
+                            "output": out_parsed,
+                            "outputJson": out_raw,
+                            "llmCalls": r.get::<_, i64>(8)?,
+                            "startedAt": r.get::<_, i64>(9)?,
+                            "endedAt": r.get::<_, i64>(10)?
+                        }),
+                    ))
                 })?
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(step_index, display_state, obj)| {
+                    latest_attempt_display_by_step.insert(step_index, display_state);
+                    obj
+                })
+                .collect::<Vec<_>>();
 
-            let mut handoff_stmt = conn.prepare(
-                "SELECT handoff_id, workflow_run_id, step_index, generation, kind, goal_json, \
-                 deadline_at, state, escalation_card_id, result_json, created_at, updated_at \
-                 FROM workflow_handoffs WHERE workflow_run_id = ?1 \
-                 ORDER BY step_index ASC, generation ASC",
-            )?;
-            let handoffs = handoff_stmt
-                .query_map([run_id], |r| {
-                    let goal_raw: String = r.get(5)?;
-                    let res_raw: Option<String> = r.get(9)?;
-                    let goal_parsed = parse_json_str(&goal_raw, json!({}));
-                    let res_parsed = parse_json_or(res_raw.clone(), Value::Null);
-                    Ok(json!({
-                        "handoffId": r.get::<_, String>(0)?,
-                        "workflowRunId": r.get::<_, String>(1)?,
-                        "stepIndex": r.get::<_, i64>(2)?,
-                        "generation": r.get::<_, i64>(3)?,
-                        "kind": r.get::<_, String>(4)?,
-                        "goal": goal_parsed,
-                        "goalJson": goal_raw,
-                        "deadlineAt": r.get::<_, i64>(6)?,
-                        "state": r.get::<_, String>(7)?,
-                        "escalationCardId": r.get::<_, Option<String>>(8)?,
-                        "result": res_parsed,
-                        "resultJson": res_raw,
-                        "createdAt": r.get::<_, i64>(10)?,
-                        "updatedAt": r.get::<_, i64>(11)?
-                    }))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let snapshot = snapshot_row.as_ref().map(|(snap_ver, behavior_sha, _)| {
+                let nodes: Vec<Value> = def_steps
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, step)| {
+                        let step_idx = idx as i64;
+                        let kind = step.get("kind").and_then(Value::as_str).unwrap_or("");
+                        let step_name = step.get("stepName").and_then(Value::as_str).unwrap_or("");
+                        let output_key = step
+                            .get("outputKey")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let display_state = latest_attempt_display_by_step
+                            .get(&step_idx)
+                            .map(String::as_str)
+                            .unwrap_or_else(|| {
+                                if matches!(run_status, "RUNNING" | "PENDING")
+                                    && current_step_index == step_idx
+                                {
+                                    "running"
+                                } else if run_status == "WAITING_HANDOFF"
+                                    && current_step_index == step_idx
+                                {
+                                    if is_approval_step_kind(kind) {
+                                        "awaiting_approval"
+                                    } else {
+                                        "running"
+                                    }
+                                } else if run_status == "CANCELLED"
+                                    && current_step_index == step_idx
+                                {
+                                    "cancelled"
+                                } else {
+                                    "not_run"
+                                }
+                            });
+                        let mut node = json!({
+                            "nodeId": format!("step-{idx}"),
+                            "stepIndex": step_idx,
+                            "stepName": step_name,
+                            "kind": kind,
+                            "outputKey": output_key,
+                            "branchCount": step_branch_count(kind, Some(step)),
+                            "displayState": display_state
+                        });
+                        if kind == "decide_rule" {
+                            if let Some(t) = step.get("thenNextIndex") {
+                                node["thenNextIndex"] = t.clone();
+                            }
+                            if let Some(e) = step.get("elseNextIndex") {
+                                node["elseNextIndex"] = e.clone();
+                            }
+                        }
+                        node
+                    })
+                    .collect();
+                json!({
+                    "version": snap_ver,
+                    "definitionSha256": run["definitionSha256"],
+                    "behaviorSha256": behavior_sha,
+                    "nodes": nodes
+                })
+            });
 
             Ok(json!({
                 "workflowRun": run,
+                "snapshot": snapshot,
                 "steps": steps,
                 "handoffs": handoffs
             }))

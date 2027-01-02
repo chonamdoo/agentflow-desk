@@ -15,8 +15,8 @@ use crate::read_bots::{
     attach_workflow_delegation_progress_on_conn, get_bot_on_conn, row_to_workflow_run_json,
 };
 use crate::write_bots::{
-    CreateBotApprovalBoundInput, approve_bot_approval_only_on_tx, create_bot_approval_bound_on_tx,
-    estop_epoch_on_conn,
+    CreateBotApprovalBoundInput, approve_bot_approval_only_on_tx, canonical_json_string,
+    create_bot_approval_bound_on_tx, estop_epoch_on_conn,
 };
 use crate::{BotsDb, InvalidatePersonalDefinitionFn};
 use af_desk_db_core::{DbError, ProtectedLoginDirs};
@@ -309,6 +309,192 @@ fn validate_steps(steps: &[Value]) -> Result<Vec<Value>, DbError> {
     Ok(steps.to_vec())
 }
 
+pub fn compute_behavior_sha256(def_val: &Value) -> String {
+    let steps = def_val.get("steps").cloned().unwrap_or_else(|| json!([]));
+    let mut skill_ids: Vec<String> = def_val
+        .get("skillIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    skill_ids.sort();
+    let trigger_type = def_val
+        .get("trigger")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
+    let payload = json!({
+        "steps": steps,
+        "skillIds": skill_ids,
+        "triggerType": trigger_type,
+    });
+    sha256_lower_hex(canonical_json_string(&payload).as_bytes())
+}
+
+pub fn select_step_input_state(step: &Value, state: &Map<String, Value>) -> Map<String, Value> {
+    let mut selected = Map::new();
+    if let Some(keys) = step.get("inputStateKeys").and_then(Value::as_array) {
+        for key in keys.iter().filter_map(Value::as_str) {
+            if let Some(val) = state.get(key) {
+                selected.insert(key.to_string(), val.clone());
+            }
+        }
+        return selected;
+    }
+    for field in ["sourceStateKey", "contentFromStateKey"] {
+        if let Some(key) = step
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(val) = state.get(key) {
+                selected.insert(key.to_string(), val.clone());
+            }
+            return selected;
+        }
+    }
+    if let Some(key) = step
+        .pointer("/predicate/stateKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(val) = state.get(key) {
+            selected.insert(key.to_string(), val.clone());
+        }
+        return selected;
+    }
+    state.clone()
+}
+
+pub fn compute_step_input_sha256(
+    step_index: usize,
+    kind: &str,
+    step: &Value,
+    state: &Map<String, Value>,
+) -> String {
+    let payload = json!({
+        "stepIndex": step_index,
+        "kind": kind,
+        "step": step,
+        "state": select_step_input_state(step, state),
+    });
+    sha256_lower_hex(canonical_json_string(&payload).as_bytes())
+}
+
+pub fn compute_handoff_input_sha256(payload: &Value) -> String {
+    sha256_lower_hex(canonical_json_string(payload).as_bytes())
+}
+
+pub fn next_workflow_run_number_on_conn(tx: &Connection, wf_id: &str) -> Result<i64, DbError> {
+    let next: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(run_number), 0) + 1 FROM workflow_runs WHERE workflow_id = ?1",
+        [wf_id],
+        |r| r.get(0),
+    )?;
+    Ok(next)
+}
+
+pub fn record_workflow_definition_version_on_conn(
+    tx: &Connection,
+    wf_id: &str,
+    bot_id: &str,
+    version: i64,
+    def_sha256: &str,
+    def_val: &Value,
+    def_json: &str,
+    created_at: i64,
+) -> Result<String, DbError> {
+    let behavior_sha256 = compute_behavior_sha256(def_val);
+    tx.execute(
+        "INSERT OR IGNORE INTO workflow_definition_versions \
+         (workflow_id, definition_sha256, version, bot_id, definition_json, behavior_sha256, receipt_id, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        params![
+            wf_id,
+            def_sha256,
+            version,
+            bot_id,
+            def_json,
+            behavior_sha256,
+            created_at
+        ],
+    )?;
+    Ok(behavior_sha256)
+}
+
+pub fn backfill_workflow_definition_versions_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_definition_versions')",
+            [],
+            |r| r.get(0),
+        )?;
+    if !has_table {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT d.workflow_id, d.definition_sha256, d.version, d.bot_id, d.definition_json, d.updated_at \
+         FROM workflow_definitions AS d \
+         LEFT JOIN workflow_definition_versions AS v \
+           ON v.workflow_id = d.workflow_id AND v.definition_sha256 = d.definition_sha256 \
+         WHERE v.workflow_id IS NULL",
+    )?;
+    let missing = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut inserted = 0usize;
+    for (wf_id, def_sha, version, bot_id, def_json, created_at) in missing {
+        if let Ok(def_val) = serde_json::from_str::<Value>(&def_json) {
+            let _ = record_workflow_definition_version_on_conn(
+                conn,
+                &wf_id,
+                &bot_id,
+                version,
+                &def_sha,
+                &def_val,
+                &def_json,
+                created_at.max(0),
+            )?;
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
+}
+
+pub(crate) fn get_definition_version_on_conn(
+    conn: &Connection,
+    wf_id: &str,
+    def_sha256: &str,
+) -> Result<Option<(i64, String, Value)>, DbError> {
+    let row: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT version, behavior_sha256, definition_json \
+             FROM workflow_definition_versions \
+             WHERE workflow_id = ?1 AND definition_sha256 = ?2 LIMIT 1",
+            params![wf_id, def_sha256],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((version, behavior_sha256, def_json)) = row else {
+        return Ok(None);
+    };
+    let parsed: Value = serde_json::from_str(&def_json)?;
+    Ok(Some((version, behavior_sha256, parsed)))
+}
+
 fn def_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let p = |i, fb: Value| {
         r.get::<_, String>(i)
@@ -316,11 +502,14 @@ fn def_row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(fb)
     };
+    let def_val = p(9, json!({}));
+    let behavior_sha256 = compute_behavior_sha256(&def_val);
     Ok(json!({
         "workflowId": r.get::<_, String>(0)?, "botId": r.get::<_, String>(1)?, "version": r.get::<_, i64>(2)?,
-        "definitionSha256": r.get::<_, String>(3)?, "name": r.get::<_, String>(4)?, "description": r.get::<_, String>(5)?,
+        "definitionSha256": r.get::<_, String>(3)?, "behaviorSha256": behavior_sha256,
+        "name": r.get::<_, String>(4)?, "description": r.get::<_, String>(5)?,
         "enabled": r.get::<_, i64>(6)? != 0, "trigger": p(7, json!({ "type": "manual" })), "skillIds": p(8, json!([])),
-        "definition": p(9, json!({})), "createdAt": r.get::<_, i64>(10)?, "updatedAt": r.get::<_, i64>(11)?
+        "definition": def_val, "createdAt": r.get::<_, i64>(10)?, "updatedAt": r.get::<_, i64>(11)?
     }))
 }
 
@@ -362,23 +551,6 @@ fn load_validated_def_on_conn(
         .ok_or_else(|| bd("steps array required"))?;
     let validated = validate_steps(steps)?;
     Ok((def, validated))
-}
-
-pub(crate) fn get_definition_steps_on_conn(
-    c: &Connection,
-    wf_id: &str,
-) -> Result<Option<Vec<Value>>, DbError> {
-    let raw: Option<String> = c
-        .query_row(
-            "SELECT definition_json FROM workflow_definitions WHERE workflow_id=?1 LIMIT 1",
-            [wf_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(raw
-        .map(|s| serde_json::from_str::<Value>(&s))
-        .transpose()?
-        .and_then(|v| v["steps"].as_array().cloned()))
 }
 
 pub(crate) fn load_pinned_workflow_steps_on_conn(
@@ -698,6 +870,7 @@ fn record_workflow_step_raw_on_conn(
     step_index: i64,
     kind: &str,
     status: &str,
+    input_sha256: &str,
     out: &Value,
     now: i64,
 ) -> Result<(), DbError> {
@@ -712,7 +885,7 @@ fn record_workflow_step_raw_on_conn(
         "INSERT INTO workflow_step_executions \
          (workflow_run_id,step_index,attempt,kind,status,input_sha256,output_sha256,output_json,llm_calls,started_at,ended_at) \
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?9)",
-        params![workflow_run_id, step_index, att, kind, status, oh, oh, os, now],
+        params![workflow_run_id, step_index, att, kind, status, input_sha256, oh, os, now],
     )?;
     Ok(())
 }
@@ -803,12 +976,20 @@ pub(crate) fn fail_workflow_delegation_on_conn(
         return Ok(WorkflowDelegationAdvance::Ignored);
     }
     touch_workflow_af_delegation_updated_at_on_conn(tx, delegation_id, now)?;
+    let fail_input_sha = compute_handoff_input_sha256(&json!({
+        "workflowRunId": link.workflow_run_id,
+        "stepIndex": link.step_index,
+        "generation": link.generation,
+        "kind": "delegate_af",
+        "delegationId": delegation_id,
+    }));
     record_workflow_step_raw_on_conn(
         tx,
         &link.workflow_run_id,
         link.step_index,
         "delegate_af",
         "failed",
+        &fail_input_sha,
         &json!({
             "delegationId": delegation_id,
             "errorCode": reason,
@@ -1126,6 +1307,15 @@ pub(crate) fn complete_workflow_delegation_step_on_conn(
         "compositeArtifactSha256": seal.composite_artifact_sha256,
         "artifactSha256": seal.artifact_sha256,
     });
+    let verified_input_sha = compute_handoff_input_sha256(&json!({
+        "workflowRunId": link.workflow_run_id,
+        "stepIndex": link.step_index,
+        "generation": link.generation,
+        "kind": "delegate_af",
+        "delegationId": record.delegation_id,
+        "step": step,
+        "state": rs.state,
+    }));
     if let Some(ok) = okey {
         rs.state.insert(ok.to_string(), verified_out.clone());
     }
@@ -1169,6 +1359,7 @@ pub(crate) fn complete_workflow_delegation_step_on_conn(
         rs.cur,
         "delegate_af",
         "succeeded",
+        &verified_input_sha,
         &verified_out,
         (0, now, now),
     )?;
@@ -1742,7 +1933,7 @@ pub struct RunState {
 
 impl RunState {
     pub fn load(c: &Connection, rid: &str) -> Result<(Value, Self), DbError> {
-        let q = "SELECT workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1";
+        let q = "SELECT workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1";
         let Some(run) = c.query_row(q, [rid], row_to_workflow_run_json).optional()? else {
             return Err(nf("workflow_run_not_found", format!("Run {rid} not found")));
         };
@@ -1836,6 +2027,7 @@ impl RunState {
         idx: usize,
         k: &str,
         st: &str,
+        input_sha256: &str,
         out: &Value,
         tm: (i64, i64, i64),
     ) -> Result<(), DbError> {
@@ -1848,7 +2040,10 @@ impl RunState {
         );
         let att: i64 = c.query_row("SELECT COALESCE(MAX(attempt),0)+1 FROM workflow_step_executions WHERE workflow_run_id=?1 AND step_index=?2", params![r, i], |x| x.get(0))?;
         let iq = "INSERT INTO workflow_step_executions (workflow_run_id,step_index,attempt,kind,status,input_sha256,output_sha256,output_json,llm_calls,started_at,ended_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)";
-        c.execute(iq, params![r, i, att, k, st, oh, oh, os, llm, s, e])?;
+        c.execute(
+            iq,
+            params![r, i, att, k, st, input_sha256, oh, os, llm, s, e],
+        )?;
         Ok(())
     }
 
@@ -1905,8 +2100,17 @@ impl RunState {
         let gs = serde_json::to_string(&goal)?;
         let iq = "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'dispatched',NULL,NULL,?9,?9)";
         c.execute(iq, params![hid, r, ci, gn, k, sh, gs, dl, now])?;
+        let handoff_input_sha = compute_handoff_input_sha256(&goal);
         let out = json!({ "stepName": sn, "outputKey": ok, "handoffId": hid, "generation": gn });
-        self.rec(c, self.cur, k, "waiting_handoff", &out, (0, now, now))?;
+        self.rec(
+            c,
+            self.cur,
+            k,
+            "waiting_handoff",
+            &handoff_input_sha,
+            &out,
+            (0, now, now),
+        )?;
         Ok(json!({ "handoffId": hid, "generation": gn, "kind": k }))
     }
 }
@@ -1949,6 +2153,7 @@ pub fn execute_steps(
             rs.save(c, "WAITING_HANDOFF", rs.comp, rs.cur, now)?;
             return Ok((RunState::load(c, rid)?.0, Some(pending), None));
         }
+        let step_input_sha = compute_step_input_sha256(rs.cur, kind, step, &rs.state);
         let (mut next_i, mut skip) = (rs.cur + 1, 0usize);
         let mut predicate_error = None;
         let res: Result<Value, (String, &'static str)> = match kind {
@@ -2030,7 +2235,15 @@ pub fn execute_steps(
                     out["stateKey"] = json!(jstr(&step["predicate"], "stateKey"));
                     out["op"] = json!(jstr(&step["predicate"], "op"));
                 }
-                rs.rec(c, rs.cur, kind, "failed", &out, (0, now, now))?;
+                rs.rec(
+                    c,
+                    rs.cur,
+                    kind,
+                    "failed",
+                    &step_input_sha,
+                    &out,
+                    (0, now, now),
+                )?;
                 rs.save(c, err_st, rs.comp, rs.cur, now)?;
                 return Ok((RunState::load(c, rid)?.0, None, Some(code)));
             }
@@ -2043,11 +2256,14 @@ pub fn execute_steps(
         }
         if kind == "decide_rule" {
             for (si, sk) in steps.iter().enumerate().take(next_i).skip(rs.cur + 1) {
+                let skip_kind = jstr(sk, "kind");
+                let skip_input_sha = compute_step_input_sha256(si, skip_kind, sk, &rs.state);
                 rs.rec(
                     c,
                     si,
-                    jstr(sk, "kind"),
+                    skip_kind,
                     "skipped",
+                    &skip_input_sha,
                     &json!({ "stepName": jstr(sk, "stepName"), "skipped": true }),
                     (0, now, now),
                 )?;
@@ -2061,7 +2277,15 @@ pub fn execute_steps(
         } else {
             "RUNNING"
         };
-        rs.rec(c, rs.cur, kind, "succeeded", &out_v, (0, now, now))?;
+        rs.rec(
+            c,
+            rs.cur,
+            kind,
+            "succeeded",
+            &step_input_sha,
+            &out_v,
+            (0, now, now),
+        )?;
         rs.save(c, rst, nc, next_i, now)?;
         if matches!(rst, "SUCCEEDED" | "FAILED") {
             return Ok((
@@ -2236,6 +2460,7 @@ fn upsert_def_tx(
             q,
             params![wf_id, bid, ver, sh, nm, dsc, en, ts, ks, ds, now],
         )?;
+        record_workflow_definition_version_on_conn(tx, &wf_id, &bid, ver, &sh, &def_v, &ds, now)?;
         if !create && (prev_ver != Some(ver) || prev_sha.as_deref() != Some(sh.as_str())) {
             invalidate_pending_handoffs_on_def_change(tx, &bid, &wf_id, now)?;
         }
@@ -2430,8 +2655,11 @@ impl BotsDb<'_> {
             if has_row(tx, "workflow_runs", "workflow_run_id", &rid)? { return Err(cf("workflow_run_exists", format!("Run {rid} exists"))); }
             let is = serde_json::to_string(&Value::Object(init))?;
             let (ver, sha, ish, sc) = (def["version"].as_i64().unwrap_or(1), jstr(&def, "definitionSha256"), sha256_lower_hex(is.as_bytes()), steps.len() as i64);
-            let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12)";
-            tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now])?;
+            let def_json_fallback = serde_json::to_string(&def["definition"])?;
+            let _ = record_workflow_definition_version_on_conn(tx, wf_id, &bid, ver, sha, &def["definition"], &def_json_fallback, now)?;
+            let run_number = next_workflow_run_number_on_conn(tx, wf_id)?;
+            let q = "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES (?1,?2,?3,?4,?5,'PENDING',?6,0,0,0,?7,?8,?9,?10,?11,?12,?12,?13)";
+            tx.execute(q, params![rid, wf_id, ver, sha, bid, sc, is, ish, taint, ceil, ep, now, run_number])?;
             let (rj, pending, fail_code) = execute_steps(tx, files.as_ref(), &rid, &steps, now, allow_delegate_af_handoff)?;
             let llm: i64 = tx.query_row("SELECT COALESCE(SUM(llm_calls),0) FROM workflow_step_executions WHERE workflow_run_id=?1", [&rid], |r| r.get(0))?;
             let ev = json!({ "workflowRunId": rid, "botId": bid, "workflowId": wf_id, "status": rj["status"] });
@@ -2625,6 +2853,16 @@ impl BotsDb<'_> {
                     format!("Handoff {handoff_id} already consumed"),
                 ));
             }
+            let handoff_input_sha = compute_handoff_input_sha256(&json!({
+                "workflowRunId": run_id,
+                "handoffId": handoff_id,
+                "stepIndex": rs.cur,
+                "generation": gen_n,
+                "kind": kind,
+                "goal": goal_json,
+                "state": rs.state,
+                "result": capped,
+            }));
             rs.state.insert("lastHandoffOutput".into(), capped.clone());
             let step_idx = rs.cur;
             if !decision.advances() {
@@ -2644,7 +2882,7 @@ impl BotsDb<'_> {
                     rs.state.insert(ok.clone(), capped.clone());
                 }
                 let out = json!({ "stepName": sname, "outputKey": okey, "approved": false, "result": capped });
-                rs.rec(tx, step_idx, &kind, decision.step_status(), &out, (0, h_cr, now))?;
+                rs.rec(tx, step_idx, &kind, decision.step_status(), &handoff_input_sha, &out, (0, h_cr, now))?;
                 rs.save(tx, "CANCELLED", rs.comp, rs.cur, now)?;
             } else {
                 tx.execute(
@@ -2655,7 +2893,7 @@ impl BotsDb<'_> {
                 let okey = steps.get(rs.cur).and_then(|s| s["outputKey"].as_str()).map(str::to_string);
                 if let Some(ok) = &okey { rs.state.insert(ok.clone(), capped.clone()); }
                 let out = json!({ "stepName": sname, "outputKey": okey, "result": capped });
-                rs.rec(tx, rs.cur, &kind, decision.step_status(), &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
+                rs.rec(tx, rs.cur, &kind, decision.step_status(), &handoff_input_sha, &out, (i64::from(matches!(kind.as_str(), "ai" | "review")), h_cr, now))?;
                 let (ni, nc) = (rs.cur + 1, (rs.comp + 1).min(steps.len()));
                 let done = ni >= steps.len() && nc == steps.len();
                 rs.save(tx, if done { "SUCCEEDED" } else { "RUNNING" }, nc, ni, now)?;
@@ -2997,7 +3235,7 @@ impl BotsDb<'_> {
                 let mut wf_run = tx.query_row(
                     "SELECT workflow_run_id, workflow_id, definition_version, definition_sha256, bot_id, \
                      status, step_count, completed_steps, current_step_index, state_seq, state_json, \
-                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at \
+                     state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number \
                      FROM workflow_runs WHERE workflow_run_id=?1 LIMIT 1",
                     [wf_run_id],
                     row_to_workflow_run_json,

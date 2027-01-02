@@ -109,11 +109,24 @@ impl DeskDb {
                 state.save(tx, "RUNNING", 0, 0, now)?;
                 state.seq + 1
             } else {
+                let def_val = &def["definition"];
+                let def_json = serde_json::to_string(def_val)?;
+                let _ = record_workflow_definition_version_on_conn(
+                    tx,
+                    &wf,
+                    &who.bot,
+                    ver,
+                    sha,
+                    def_val,
+                    &def_json,
+                    now,
+                )?;
+                let run_number = next_workflow_run_number_on_conn(tx, &wf)?;
                 tx.execute(
                     "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,
-                    step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at)
-                    VALUES (?1,?2,?3,?4,?5,'RUNNING',2,0,0,0,'{}',?6,1,1,?7,?8,?8)",
-                    params![rid, wf, ver, sha, who.bot, sha256_lower_hex(b"{}"), ep, now],
+                    step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number)
+                    VALUES (?1,?2,?3,?4,?5,'RUNNING',2,0,0,0,'{}',?6,1,1,?7,?8,?8,?9)",
+                    params![rid, wf, ver, sha, who.bot, sha256_lower_hex(b"{}"), ep, now, run_number],
                 )?;
                 tx.execute(
                     "INSERT INTO personal_workflow_attempts(run_id,boot,connection_id,permission_version,stop_epoch)
@@ -156,7 +169,15 @@ impl DeskDb {
             };
             read_permit(tx, id, who, "mail.list", None)?;
             for (i, (kind, count)) in [("connector_read", read), ("tabular_query", filtered)].into_iter().enumerate() {
-                state.rec(tx, i, kind, "succeeded", &json!({"count":count,"untrusted":true}), (0, now, now))?;
+                let step_input_sha = compute_handoff_input_sha256(&json!({
+                    "workflowRunId": a.run(),
+                    "workflowId": a.workflow(),
+                    "connectionId": id,
+                    "stepIndex": i,
+                    "kind": kind,
+                    "state": state.state,
+                }));
+                state.rec(tx, i, kind, "succeeded", &step_input_sha, &json!({"count":count,"untrusted":true}), (0, now, now))?;
             }
             state.save(tx, "SUCCEEDED", 2, 2, now)?;
             append_event_on_conn(tx,None,"workflow.run.completed",&json!({"workflowRunId":a.run(),"workflowId":a.workflow(),"botId":state.bot_id,"status":"SUCCEEDED"}))?;
