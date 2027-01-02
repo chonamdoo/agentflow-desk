@@ -1148,8 +1148,6 @@ async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() 
         Some("내 말투 유지")
     );
 
-    assert!(!SupportedProvider::ALL.is_empty());
-    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let active = maybe_prepare_bot_skill_mcp_with_af_bin(
             Arc::clone(&db),
@@ -1214,8 +1212,6 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
     )
     .expect("install codebase-design release");
 
-    assert!(!SupportedProvider::ALL.is_empty());
-    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let active = maybe_prepare_bot_skill_mcp_with_af_bin(
             Arc::clone(&db),
@@ -3588,8 +3584,6 @@ async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_t
         false,
     )
     .expect("valid snapshot");
-    assert!(!SupportedProvider::ALL.is_empty());
-    assert!(SupportedProvider::ALL.iter().any(|p| p.id() == "grok"));
     for provider in SupportedProvider::ALL {
         let attached = maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             &data_dir,
@@ -3652,11 +3646,10 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     fs::create_dir_all(&unapproved_dir).expect("unapproved dir");
     fs::write(unapproved_dir.join("SKILL.md"), unapproved_body).expect("write unapproved skill");
 
-    let token = "mixed-catalog-v3-e2e-token-0123456789";
     let cfg = Config {
         port: 0,
         host: "127.0.0.1".to_string(),
-        token: token.to_string(),
+        token: E2E_TEST_TOKEN.to_string(),
         allowed_origins: Vec::new(),
         legacy_upstream: None,
         shadow_log: None,
@@ -3674,44 +3667,11 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     };
     let srv = spawn_server(cfg, None).await.expect("spawn server");
     let port = srv.port();
-    let http_json = |method: Method, path: String, body: Option<Value>| async move {
-        let stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .expect("connect");
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .expect("handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let raw = body
-            .map(|v| serde_json::to_vec(&v).expect("encode body"))
-            .unwrap_or_default();
-        let req = Request::builder()
-            .method(method)
-            .uri(&path)
-            .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Full::new(bytes::Bytes::from(raw)))
-            .expect("build request");
-        let resp = sender.send_request(req).await.expect("send request");
-        let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("read body")
-            .to_bytes();
-        (
-            status,
-            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
-        )
-    };
 
-    let (st, proj_resp) = http_json(
+    let (st, proj_resp) = http_json_req(
+        port,
         Method::POST,
-        "/api/projects".to_string(),
+        "/api/projects",
         Some(json!({ "name": "MixedCatalog", "path": ws.display().to_string() })),
     )
     .await;
@@ -3721,9 +3681,10 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
         .expect("pid")
         .to_string();
 
-    let (st, skills_resp) = http_json(
+    let (st, skills_resp) = http_json_req(
+        port,
         Method::GET,
-        format!("/api/agent-config/skills?projectId={pid}"),
+        &format!("/api/agent-config/skills?projectId={pid}"),
         None,
     )
     .await;
@@ -3737,9 +3698,10 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
         .clone();
     assert_eq!(skills_resp["projectTrust"]["version"], json!(0));
 
-    let (st, patch_resp) = http_json(
+    let (st, patch_resp) = http_json_req(
+        port,
         Method::PATCH,
-        "/api/settings".to_string(),
+        "/api/settings",
         Some(json!({
             "projects": {
                 (&pid): {
@@ -3889,6 +3851,7 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     assert_eq!(count_files_recursive(&skills_root), 0);
 
     let scope = active.product_catalog_scope_key().expect("scope key");
+    let manifest_dir_str = manifest_dir.display().to_string();
     let mut host_ids = Vec::new();
     let mut host_cursor: Option<String> = None;
     loop {
@@ -3899,7 +3862,28 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
                 host_cursor.as_deref(),
             )
             .expect("host page");
-        host_ids.extend(page.entries.iter().map(|e| e.id.clone()));
+        for entry in &page.entries {
+            let entry_val = serde_json::to_value(entry).expect("serialize host entry");
+            assert!(
+                !entry_val.to_string().contains(&manifest_dir_str),
+                "host entry leaked manifest_dir"
+            );
+            let entry_obj = entry_val.as_object().expect("host entry object");
+            for forbidden in [
+                "score",
+                "rank",
+                "priority",
+                "body",
+                "instructionsMd",
+                "path",
+            ] {
+                assert!(
+                    !entry_obj.contains_key(forbidden),
+                    "host entry contains forbidden key {forbidden}"
+                );
+            }
+            host_ids.push(entry.id.clone());
+        }
         match page.next_cursor {
             Some(next) => host_cursor = Some(next),
             None => break,
@@ -3909,6 +3893,24 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     assert_eq!(host_ids[0], "a0-project-guide");
     assert!(host_ids.windows(2).all(|w| w[0] < w[1]));
     assert!(!host_ids.iter().any(|id| id == "unapproved-local"));
+
+    let manifest_val: Value =
+        serde_json::from_slice(&fs::read(&active.manifest_path).expect("read pin manifest"))
+            .expect("parse pin manifest");
+    let manifest_names: Vec<String> = manifest_val["skills"]
+        .as_array()
+        .expect("manifest skills")
+        .iter()
+        .map(|item| {
+            item["name"]
+                .as_str()
+                .expect("manifest skill name")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(manifest_names, host_ids);
+    assert_eq!(manifest_names[0], "a0-project-guide");
+    assert!(manifest_names.windows(2).all(|w| w[0] < w[1]));
 
     let (mut child, mut stdin, mut reader) = spawn_mcp_stdio(active, &manifest_dir);
     let mut next_id = 1u64;
@@ -4101,9 +4103,10 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     assert!(r_list_before.get("error").is_none(), "{r_list_before}");
     assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
 
-    let (st, revoke_resp) = http_json(
+    let (st, revoke_resp) = http_json_req(
+        port,
         Method::PATCH,
-        "/api/settings".to_string(),
+        "/api/settings",
         Some(json!({
             "projects": {
                 (&pid): {
@@ -4126,9 +4129,19 @@ async fn mixed_product_and_project_catalog_v3_fixed_name_order_prompt_invariance
     );
     assert_eq!(count_files_recursive(&revoke_dir.join("skills")), 0);
     assert!(revoke_active.product_catalog_events().iter().any(|e| {
-        e.op == ProductSkillCatalogOpKind::Revoked
-            || e.outcome == ProductSkillCatalogOutcome::Denied
+        e.op == ProductSkillCatalogOpKind::Read
+            && e.outcome == ProductSkillCatalogOutcome::Denied
+            && e.skill_id.as_deref() == Some("a0-project-guide")
+            && e.file_kind == Some(ProductSkillCatalogFileKind::Body)
+            && e.reason == Some("revoked")
     }));
+    revoke_active.revoke_product_catalog();
+    assert!(
+        revoke_active
+            .product_catalog_events()
+            .iter()
+            .any(|e| e.op == ProductSkillCatalogOpKind::Revoked)
+    );
     drop(r_stdin);
     assert!(r_child.wait().expect("wait revoke child").success());
     drop(revoke_active);

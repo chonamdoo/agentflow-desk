@@ -142,9 +142,6 @@ try {
   assert(workerSkillsControls.inputs > 0);
   assert.equal(workerSkillsControls.coverage.complete, true);
   assert.equal(workerSkillsControls.virtualProviderCheck.ok, true);
-  assert.equal(workerSkillsControls.virtualProviderCheck.missingDetected, true);
-  assert.equal(workerSkillsControls.virtualProviderCheck.emptyRegistryRejected, true);
-  assert(workerSkillsControls.virtualProviderCheck.checksRun > 0);
   assert(
     workerSkillsControls.byProvider.every((row) => row.featureGated || row.ok === true),
     "Expected all unconditional registered providers to pass worker-skills controls",

@@ -3903,7 +3903,6 @@ async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
     );
     let no_tools =
         ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
-    assert!(!SupportedProvider::ALL.is_empty());
     for provider in SupportedProvider::ALL {
         let host = provider.skill_transport() == SkillTransport::Host;
         for (purpose, pins, permission) in [

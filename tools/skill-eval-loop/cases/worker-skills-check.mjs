@@ -1715,15 +1715,19 @@ export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
     const failedProviders = byProvider
       .filter((row) => !row.featureGated && row.ok !== true)
       .map((row) => `${row.provider}:${row.status}`);
-    assert(
-      summary.caseCount > 0 &&
-        coverage.complete &&
-        failedProviders.length === 0 &&
-        virtualProviderCheck.ok &&
-        virtualProviderCheck.missingDetected &&
-        virtualProviderCheck.emptyRegistryRejected,
-      `worker_skills_controls_failed:${failedProviders.join(",") || "incomplete_coverage"}`,
-    );
+    const failureReason =
+      summary.caseCount <= 0
+        ? "empty_cases"
+        : failedProviders.length > 0
+          ? failedProviders.join(",")
+          : !coverage.complete
+            ? "incomplete_coverage"
+            : !virtualProviderCheck.ok ||
+                !virtualProviderCheck.missingDetected ||
+                !virtualProviderCheck.emptyRegistryRejected
+              ? "virtual_provider_check_failed"
+              : "";
+    assert(failureReason === "", `worker_skills_controls_failed:${failureReason}`);
   }
 
   return report;
