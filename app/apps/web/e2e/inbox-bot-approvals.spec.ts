@@ -1603,9 +1603,65 @@ for (;;) {
         ?.securityWarning,
     ).toBe(rawXssWarning);
 
+    const sessionInfo = (await api("GET", `/sessions/${encodeURIComponent(sid)}`)) as {
+      session: { rootThreadId: string };
+    };
+    const rootThreadId = sessionInfo.session.rootThreadId;
     const nowIso = new Date().toISOString();
     const futureIso = new Date(Date.now() + 600_000).toISOString();
     writeDb(server, (db) => {
+      db.prepare(
+        `INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+         VALUES (?, ?, ?, 'completed', ?, ?)`,
+      ).run(sid, "turn-5070-opts", rootThreadId, nowIso, nowIso);
+      const insertItem = db.prepare(
+        `INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertItem.run(
+        sid,
+        "approval-5070-plain-opts",
+        rootThreadId,
+        "turn-5070-opts",
+        90,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-5070-plain-opts",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-5070-plain-opts",
+          action: "command",
+          title: "PlainAllowSessionCheck",
+          command: "echo allow-session-control",
+          options: ["allow_once", "allow_session", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+      insertItem.run(
+        sid,
+        "approval-5070-warn-opts",
+        rootThreadId,
+        "turn-5070-opts",
+        91,
+        "approval_request",
+        "in_progress",
+        JSON.stringify({
+          id: "approval-5070-warn-opts",
+          kind: "approval_request",
+          status: "in_progress",
+          requestId: "req-5070-warn-opts",
+          action: "command",
+          title: "WarnBlockAllowSessionCheck",
+          command: "echo allow-session-blocked",
+          securityWarning: "세션 상시 허용 차단 보안 경고",
+          options: ["allow_once", "allow_session", "deny"],
+        }),
+        nowIso,
+        nowIso,
+      );
+
       const insertApproval = db.prepare(
         `INSERT INTO session_tool_approvals (
            approval_id, session_id, turn_id, provider, request_id, tool_name,
@@ -1658,6 +1714,21 @@ for (;;) {
         futureIso,
         "경고 \u202E숨은문자",
       );
+      insertApproval.run(
+        "apr-5070-fallback",
+        "missing-session-5070",
+        "turn-5070-fallback",
+        "codex",
+        "req-5070-fallback",
+        "Bash",
+        JSON.stringify({}),
+        "high",
+        "e".repeat(64),
+        "pending",
+        nowIso,
+        futureIso,
+        "폴백 경고 \u202E숨은문자",
+      );
     });
 
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -1676,6 +1747,21 @@ for (;;) {
     ).toHaveCount(0);
     await expect(page.locator('img[src="x"]')).toHaveCount(0);
     expect(await page.evaluate(() => (window as { __xss?: unknown }).__xss)).toBeUndefined();
+
+    const plainOptsCard = page.getByTestId("approval-card-req-5070-plain-opts");
+    await expect(plainOptsCard).toBeVisible();
+    await expect(
+      plainOptsCard.getByRole("button", { name: /이 세션에서 항상 허용|Always allow/i }),
+    ).toHaveCount(1);
+
+    const warnOptsCard = page.getByTestId("approval-card-req-5070-warn-opts");
+    await expect(warnOptsCard).toBeVisible();
+    await expect(warnOptsCard.getByTestId("approval-security-warning-text")).toHaveText(
+      "세션 상시 허용 차단 보안 경고",
+    );
+    await expect(
+      warnOptsCard.getByRole("button", { name: /이 세션에서 항상 허용|Always allow/i }),
+    ).toHaveCount(0);
 
     const plainCard = page.getByTestId("approval-card-req-5070-plain");
     await expect(plainCard).toBeVisible();
@@ -1771,13 +1857,14 @@ for (;;) {
     );
 
     await inboxLiveEntry.click();
+    const inboxInspector = page.getByTestId("inbox-inspector");
     const inboxDetail = page.getByTestId("approval-review-detail");
     await expect(inboxDetail).toBeVisible();
     await expect(inboxDetail.getByTestId("approval-security-warning-text")).toHaveText(
       rawXssWarning,
     );
-    const inboxDetailText = (await inboxDetail.textContent()) ?? "";
-    expect(inboxDetailText.split(rawXssWarning).length - 1).toBe(1);
+    const inboxInspectorText = (await inboxInspector.textContent()) ?? "";
+    expect(inboxInspectorText.split(rawXssWarning).length - 1).toBe(1);
 
     const decisionPromise = page.waitForResponse(
       (res) =>
@@ -1796,6 +1883,23 @@ for (;;) {
     };
     expect(decisionJson.approval.status).toBe("denied");
     expect(decisionJson.approval.securityWarning).toBe(rawXssWarning);
+
+    const inboxFallbackEntry = page.locator("#inbox-item-tool-approval\\:apr-5070-fallback");
+    await expect(inboxFallbackEntry).toBeVisible();
+    await inboxFallbackEntry.click();
+    const fallbackDetail = inboxInspector.getByTestId("approval-review-ambiguous-fallback");
+    await expect(fallbackDetail).toBeVisible();
+    await expect(
+      fallbackDetail.getByTestId("approval-review-fallback-security-warning-text"),
+    ).toContainText("폴백 경고 <U+202E>숨은문자");
+    await expect(
+      fallbackDetail.getByTestId("approval-review-fallback-invisible-chars-warning"),
+    ).toContainText(/1개|1 invisible/);
+    await expect(inboxInspector.getByTestId("inbox-inspector-invisible-chars-warning")).toHaveCount(
+      0,
+    );
+    const fallbackInspectorText = (await inboxInspector.textContent()) ?? "";
+    expect(fallbackInspectorText.split("폴백 경고 <U+202E>숨은문자").length - 1).toBe(1);
 
     const toastSession = (await api("POST", "/sessions", {
       projectId: project.project.id,
@@ -1888,6 +1992,37 @@ for (;;) {
     await openBtn.click();
     await expect(page).toHaveURL(new RegExp(`/sessions/${encodeURIComponent(toastSid)}`));
     await expect(attentionToast).toBeHidden();
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await applyR2Theme(api, page, "light");
+    const toastCard = page
+      .locator('[data-testid^="approval-card-"]')
+      .filter({ hasText: "WarnLongBash" })
+      .first();
+    await expect(toastCard).toBeVisible();
+    await expect(toastCard.getByTestId("approval-security-warning-text")).toHaveText(
+      longKoreanWarning,
+    );
+    await toastCard.getByTestId("approval-allow-once-btn").click();
+    const toastConfirmDialog = page.getByTestId("approval-confirm-dialog");
+    await expect(toastConfirmDialog).toBeVisible();
+    await expect(
+      toastConfirmDialog.getByTestId("approval-confirm-security-warning-text"),
+    ).toHaveText(longKoreanWarning);
+    const allowOncePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res.url().includes(`/api/sessions/${encodeURIComponent(toastSid)}/tool-approvals/`) &&
+        res.url().endsWith("/decision"),
+    );
+    await toastConfirmDialog.getByTestId("approval-confirm-once-btn").click();
+    const allowOnceRes = await allowOncePromise;
+    expect(allowOnceRes.status()).toBe(200);
+    const allowOnceJson = (await allowOnceRes.json()) as {
+      approval: { status: string; securityWarning?: string };
+    };
+    expect(allowOnceJson.approval.status).toBe("approved");
+    expect(allowOnceJson.approval.securityWarning).toBe(longKoreanWarning);
   } finally {
     await server.stop();
   }

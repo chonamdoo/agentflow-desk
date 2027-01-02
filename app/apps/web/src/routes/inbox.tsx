@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
 import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
+import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
 import {
   ApprovalReviewDetail,
   resolveSafeApprovalTarget,
@@ -61,6 +62,7 @@ import { countInvisibleControlChars, formatVisibleApprovalText } from "@/lib/inv
 import { useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import {
   fetchSessionToolApprovals,
+  normalizeSecurityWarning,
   sessionToolApprovalsKey,
   submitSessionToolApprovalDecision,
   toApprovalRequestItem,
@@ -382,18 +384,30 @@ function InboxInspector({
           <AuthoritySummary heading={t("inbox.verifiedSummary")} items={kvItems} />
 
           {(() => {
+            const showsApprovalDetail = item.kind === "approval" && item.status === "open";
+            const inspectorSecurityWarning = normalizeSecurityWarning(item.securityWarning);
             const duplicateWarningBody =
               typeof item.body === "string" &&
-              typeof item.securityWarning === "string" &&
-              item.body.trim() === item.securityWarning.trim();
+              inspectorSecurityWarning !== undefined &&
+              item.body.trim() === inspectorSecurityWarning.trim();
             const inspectorBody =
               !duplicateWarningBody && typeof item.body === "string" && item.body.trim().length > 0
                 ? item.body
                 : null;
+            const inspectorInvisibleCount = countInvisibleControlChars(
+              showsApprovalDetail ? [inspectorBody] : [inspectorBody, inspectorSecurityWarning],
+            );
             return (
               <>
+                {!showsApprovalDetail && (
+                  <SecurityWarningBanner
+                    warning={inspectorSecurityWarning}
+                    compact
+                    testId="inbox-inspector-security-warning"
+                  />
+                )}
                 <InvisibleCharsWarning
-                  count={countInvisibleControlChars([inspectorBody])}
+                  count={inspectorInvisibleCount}
                   testId="inbox-inspector-invisible-chars-warning"
                 />
 
