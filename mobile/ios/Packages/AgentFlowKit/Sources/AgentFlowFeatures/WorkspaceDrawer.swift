@@ -73,6 +73,7 @@ struct WorkspaceDrawer: ViewModifier {
     private enum ProjectAction: Identifiable {
         case work
         case newSession
+        case addProject
 
         var id: Self { self }
     }
@@ -83,6 +84,7 @@ struct WorkspaceDrawer: ViewModifier {
     @Environment(\.isHostReachableOnline) private var envIsHostReachableOnline
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
+    @State private var pendingAddProjectAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
     @State private var pinErrorMessage: String?
 
@@ -156,7 +158,11 @@ struct WorkspaceDrawer: ViewModifier {
                     onCreateGroup: {
                         quickAccessPresented = false
                         if let onCreateGroup { onCreateGroup() } else { onOpenBots() }
-                    }
+                    },
+                    onAddProject: connection.state.canEditWorkspace && projects != nil ? {
+                        pendingAddProjectAfterQuickAccess = true
+                        quickAccessPresented = false
+                    } : nil
                 )
             }
             .sheet(
@@ -182,7 +188,14 @@ struct WorkspaceDrawer: ViewModifier {
                 }
             ) { action in
                 if let projects {
-                    ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
+                    ProjectChooser(
+                        store: projects,
+                        connection: connection,
+                        selected: nil,
+                        home: false,
+                        allowsAll: false,
+                        initialAdding: action == .addProject
+                    ) { project in
                         if let project { open(action, for: project) }
                     }
                     .onDisappear {
@@ -302,6 +315,7 @@ struct WorkspaceDrawer: ViewModifier {
         }
         sheetCoordinator?.dismissSheet(id: "drawer-project-work")
         sheetCoordinator?.dismissSheet(id: "drawer-project-newSession")
+        sheetCoordinator?.dismissSheet(id: "drawer-project-addProject")
         sheetCoordinator?.dismissSheet(id: "drawer-recent")
         if !preserveSearch {
             sheetCoordinator?.dismissSheet(id: "drawer-search")
@@ -310,6 +324,7 @@ struct WorkspaceDrawer: ViewModifier {
         quickAccessPresented = false
         pendingQuickAccessAction = nil
         pendingOpenUpdatesAfterQuickAccess = false
+        pendingAddProjectAfterQuickAccess = false
         choosingFor = nil
         showingRecent = false
     }
@@ -318,6 +333,7 @@ struct WorkspaceDrawer: ViewModifier {
         switch action {
         case .work: onOpenWork(project.id)
         case .newSession: onNewSession(project)
+        case .addProject: onTarget(project)
         }
     }
 
@@ -325,6 +341,14 @@ struct WorkspaceDrawer: ViewModifier {
         if pendingOpenUpdatesAfterQuickAccess {
             pendingOpenUpdatesAfterQuickAccess = false
             onOpenAppUpdates()
+            return
+        }
+        if pendingAddProjectAfterQuickAccess {
+            pendingAddProjectAfterQuickAccess = false
+            guard connection.state.canEditWorkspace, projects != nil else { return }
+            if sheetCoordinator?.presentSheet(id: "drawer-project-addProject") ?? true {
+                choosingFor = .addProject
+            }
             return
         }
         guard let action = pendingQuickAccessAction else { return }

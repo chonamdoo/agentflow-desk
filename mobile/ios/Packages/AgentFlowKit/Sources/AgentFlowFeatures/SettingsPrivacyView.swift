@@ -307,7 +307,6 @@ struct SettingsPrivacyView: View {
                             Text(row.detail)
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg3)
-                                .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             if row.canOpenAppSettings {
                                 Button("설정 열기") {

@@ -1380,36 +1380,28 @@ public struct RoomDetailView: View {
         if canQuote || canReply {
             Section("이어서 하기") {
                 if canQuote {
-                    Button {
+                    Button("이 답변으로 이어 묻기") {
                         insertRoomSelectedQuote(phraseOrFull, in: room)
-                    } label: {
-                        Label("이 답변으로 이어 묻기", systemImage: "text.quote")
                     }
                     .disabled(phraseOrFull.isEmpty)
                 }
                 if canReply, let replyBotId = message.senderBotId {
-                    Button {
+                    Button("\(senderName)에게 답장") {
                         store.send(.selectReplyTarget(.bot(botId: replyBotId, displayName: senderName)))
                         composerFocused = true
-                    } label: {
-                        Label("\(senderName)에게 답장", systemImage: "arrow.uturn.backward")
                     }
                 }
             }
         }
         Section("복사하기") {
-            Button {
+            Button("선택 영역 복사") {
                 if let activeSelection, !activeSelection.isEmpty {
                     copyRoomText(activeSelection)
                 }
-            } label: {
-                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
             .disabled(activeSelection?.isEmpty != false)
-            Button {
+            Button("답변 복사") {
                 copyRoomText(message.content)
-            } label: {
-                Label("답변 복사", systemImage: "doc.on.doc")
             }
             .disabled(trimmedAnswer.isEmpty)
         }

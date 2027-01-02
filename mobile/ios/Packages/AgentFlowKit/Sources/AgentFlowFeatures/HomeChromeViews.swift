@@ -917,6 +917,7 @@ struct HomeQuickAccessSheet: View {
     var onOpenBot: ((BotSummary) -> Void)?
     var onCreateBot: (() -> Void)?
     var onCreateGroup: (() -> Void)?
+    var onAddProject: (() -> Void)?
     @State private var query = ""
     @State private var toolsExpanded = false
     @State private var conversationFilter: ProjectConversationFilter = .all
@@ -1052,12 +1053,11 @@ struct HomeQuickAccessSheet: View {
                     if workspaceAvailable {
                         VStack(alignment: .leading, spacing: 0) {
                             Button { onSelect(.compose) } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    Image(systemName: "square.and.pencil")
-                                        .frame(width: AgentFlowComponentSize.iconLg)
-                                        .foregroundStyle(palette.fg3)
+                                HStack(spacing: AgentFlowSpace.u2) {
                                     Text("새 대화")
                                         .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Spacer(minLength: 0)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
@@ -1065,12 +1065,11 @@ struct HomeQuickAccessSheet: View {
                             }
                             .accessibilityIdentifier("home-drawer-compose")
                             Button { onSelect(.approvals) } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    Image(systemName: "checkmark.shield")
-                                        .frame(width: AgentFlowComponentSize.iconLg)
-                                        .foregroundStyle(palette.fg3)
+                                HStack(spacing: AgentFlowSpace.u2) {
                                     Text("확인")
                                         .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Spacer(minLength: 0)
                                     if pendingCount > 0 {
                                         Text("\(pendingCount)")
@@ -1125,17 +1124,6 @@ struct HomeQuickAccessSheet: View {
                                 onOpenSession?(session, nil)
                             } label: {
                                 HStack(spacing: AgentFlowSpace.u2) {
-                                    if session.isPinned {
-                                        Image(systemName: "pin.fill")
-                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                            .frame(width: AgentFlowComponentSize.iconLg)
-                                            .foregroundStyle(palette.fg2)
-                                            .accessibilityLabel("고정됨")
-                                    } else {
-                                        Image(systemName: "bubble.left")
-                                            .frame(width: AgentFlowComponentSize.iconLg)
-                                            .foregroundStyle(palette.fg3)
-                                    }
                                     Text(ProjectSessionProjection.displayTitle(for: session))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
@@ -1155,14 +1143,58 @@ struct HomeQuickAccessSheet: View {
                             }
                         }
                     }
+                    if workspaceAvailable && groups.visibleProjects.isEmpty && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && conversationFilter == .all {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Button {
+                                onSelect(.projects)
+                            } label: {
+                                Text("프로젝트")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg3)
+                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("home-drawer-projects-header")
+                            if canEditWorkspace, let onAddProject {
+                                Button(action: onAddProject) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                                        .foregroundStyle(palette.fg3)
+                                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("프로젝트 추가")
+                                .accessibilityIdentifier("home-drawer-add-project-btn")
+                            }
+                        }
+                        .padding(.top, AgentFlowSpace.u1)
+                    }
                     if !groups.visibleProjects.isEmpty {
-                        SectionHeading(text: "프로젝트 · \(groups.visibleProjects.count)개")
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            SectionHeading(text: "프로젝트 · \(groups.visibleProjects.count)개")
+                            Spacer(minLength: 0)
+                            if canEditWorkspace, let onAddProject {
+                                Button(action: onAddProject) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                                        .foregroundStyle(palette.fg3)
+                                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("프로젝트 추가")
+                                .accessibilityIdentifier("home-drawer-add-project-btn")
+                            }
+                        }
                         ForEach(groups.visibleProjects) { project in
                             let projectSessions = groups.sessionsByProjectId[project.id] ?? []
                             VStack(alignment: .leading, spacing: 0) {
                                 if let onTarget {
                                     Button { onTarget(project) } label: {
-                                        Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                        Text(project.name)
                                             .lineLimit(1)
                                             .truncationMode(.tail)
                                             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
@@ -1170,7 +1202,7 @@ struct HomeQuickAccessSheet: View {
                                     }
                                     .accessibilityIdentifier("home-drawer-project-\(project.id)")
                                 } else {
-                                    Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                    Text(project.name)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                         .foregroundStyle(palette.fg2)
@@ -1181,18 +1213,6 @@ struct HomeQuickAccessSheet: View {
                                         onOpenSession?(entry.session, project)
                                     } label: {
                                         HStack(spacing: AgentFlowSpace.u2) {
-                                            if entry.session.isPinned {
-                                                Image(systemName: "pin.fill")
-                                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                                    .frame(width: AgentFlowComponentSize.iconLg)
-                                                    .foregroundStyle(palette.fg2)
-                                                    .accessibilityLabel("고정됨")
-                                            } else {
-                                                Image(systemName: "bubble.left")
-                                                    .font(.system(size: AgentFlowComponentSize.iconSm))
-                                                    .frame(width: AgentFlowComponentSize.iconLg)
-                                                    .foregroundStyle(palette.fg3)
-                                            }
                                             Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                                 .font(AgentFlowFont.ui)
                                                 .foregroundStyle(palette.fg2)
@@ -1200,7 +1220,7 @@ struct HomeQuickAccessSheet: View {
                                                 .truncationMode(.tail)
                                             Spacer(minLength: 0)
                                         }
-                                        .padding(.leading, AgentFlowSpace.u4)
+                                        .padding(.leading, AgentFlowSpace.u3)
                                         .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
                                         .contentShape(Rectangle())
                                     }
@@ -1223,10 +1243,7 @@ struct HomeQuickAccessSheet: View {
                         Button {
                             toolsExpanded.toggle()
                         } label: {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                Image(systemName: "square.grid.2x2")
-                                    .frame(width: AgentFlowComponentSize.iconLg)
-                                    .foregroundStyle(palette.fg3)
+                            HStack(spacing: AgentFlowSpace.u2) {
                                 Text("작업 도구")
                                     .foregroundStyle(palette.fg3)
                                     .lineLimit(1)
@@ -1244,10 +1261,7 @@ struct HomeQuickAccessSheet: View {
                                 }
                                 if let onOpenAppUpdates, showsUpdates {
                                     Button(action: onOpenAppUpdates) {
-                                        HStack(spacing: AgentFlowSpace.u3) {
-                                            Image(systemName: "arrow.down.to.line")
-                                                .frame(width: AgentFlowComponentSize.iconLg)
-                                                .foregroundStyle(palette.fg3)
+                                        HStack(spacing: AgentFlowSpace.u2) {
                                             Text("앱 업데이트")
                                                 .foregroundStyle(palette.fg3)
                                                 .lineLimit(1)
@@ -1271,10 +1285,7 @@ struct HomeQuickAccessSheet: View {
                             onReport: { onSelect(.usage) }
                         )
                         Button { onSelect(.search) } label: {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                Image(systemName: "magnifyingglass")
-                                    .frame(width: AgentFlowComponentSize.iconLg)
-                                    .foregroundStyle(palette.fg3)
+                            HStack(spacing: AgentFlowSpace.u2) {
                                 Text("검색")
                                     .foregroundStyle(palette.fg3)
                                     .lineLimit(1)
@@ -1316,10 +1327,7 @@ struct HomeQuickAccessSheet: View {
             .accessibilityIdentifier("home-drawer-scroll")
             Divider()
             Button { onSelect(.settings) } label: {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    Image(systemName: "gearshape")
-                        .frame(width: AgentFlowComponentSize.iconLg)
-                        .foregroundStyle(palette.fg3)
+                HStack(spacing: AgentFlowSpace.u2) {
                     Text("설정")
                         .foregroundStyle(palette.fg3)
                         .lineLimit(1)
@@ -1430,7 +1438,7 @@ struct HomeQuickAccessSheet: View {
                     Image(systemName: "plus")
                         .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
                         .foregroundStyle(palette.fg3)
-                        .frame(width: 32, height: 32)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1443,12 +1451,11 @@ struct HomeQuickAccessSheet: View {
 
     private func entry(_ item: HomeQuickAccessItem, palette: AgentFlowPalette, muted: Bool = false) -> some View {
         Button { onSelect(item.id) } label: {
-            HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: item.systemImage)
-                    .frame(width: AgentFlowComponentSize.iconLg)
-                    .foregroundStyle(muted ? palette.fg3 : palette.fg2)
+            HStack(spacing: AgentFlowSpace.u2) {
                 Text(item.title)
                     .foregroundStyle(muted ? palette.fg3 : palette.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 0)
                 if let badge = item.badgeText {
                     Text(badge)
@@ -1458,7 +1465,7 @@ struct HomeQuickAccessSheet: View {
                     Text(activeHostLabel).lineLimit(1).foregroundStyle(palette.fg2)
                 }
             }
-            .frame(minHeight: AgentFlowComponentSize.controlLg)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
             .contentShape(Rectangle())
         }
         .accessibilityIdentifier("home-drawer-\(item.id.rawValue)")

@@ -79,6 +79,7 @@ public struct RootView: View {
     private enum SidebarProjectAction: Identifiable {
         case work
         case newSession
+        case addProject
 
         var id: Self { self }
     }
@@ -115,7 +116,14 @@ public struct RootView: View {
                         choosingFor = nil
                     }
                 ) { action in
-                    ProjectChooser(store: stores.projects, connection: stores.connection, selected: nil, home: false, allowsAll: false) { project in
+                    ProjectChooser(
+                        store: stores.projects,
+                        connection: stores.connection,
+                        selected: nil,
+                        home: false,
+                        allowsAll: false,
+                        initialAdding: action == .addProject
+                    ) { project in
                         if let project {
                             switch action {
                             case .work:
@@ -127,6 +135,10 @@ public struct RootView: View {
                                     router.push(.projectDiff(projectId: project.id))
                                 }
                             case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                            case .addProject:
+                                router.projectDetailId = project.id
+                                stores.projects.send(.selectProject(project.id))
+                                router.selectedTab = .projects
                             }
                         }
                     }
@@ -663,6 +675,10 @@ public struct RootView: View {
             },
             onOpenQa: { router.push(.qaList) },
             onOpenDrawer: { projectDrawerPresented = true },
+            onStartWithoutProject: {
+                stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                router.selectedTab = .home
+            },
             onPair: { router.isPairingPresented = true }
         )
     }
@@ -1506,7 +1522,13 @@ public struct RootView: View {
             onCreateGroup: {
                 layoutState.setLeftDrawerOpen(false)
                 openCreateRoom()
-            }
+            },
+            onAddProject: stores.connection.state.canEditWorkspace ? {
+                layoutState.setLeftDrawerOpen(false)
+                if router.sheetCoordinator.presentSheet(id: "sidebar-project-addProject") {
+                    sidebarChoosingFor = .addProject
+                }
+            } : nil
         )
     }
 
@@ -1552,6 +1574,10 @@ public struct RootView: View {
                         router.push(.projectDiff(projectId: project.id))
                     }
                 case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                case .addProject:
+                    router.projectDetailId = project.id
+                    stores.projects.send(.selectProject(project.id))
+                    router.selectedTab = .projects
                 }
             } else if router.sheetCoordinator.presentSheet(id: "sidebar-project-\(intent)") {
                 sidebarChoosingFor = intent

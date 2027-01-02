@@ -987,6 +987,73 @@ final class ProjectsBotsRoomsRealServerTests: XCTestCase {
             )
             XCTAssertFalse(AccountManagementPolicy.canAddAccount(localCliSlice, multiAccountLoginAvailable: true))
 
+            let liveSessionDetail = try await repo.fetchSessionDetail(sessionId: sessionId1)
+            XCTAssertEqual(liveSessionDetail.session.id, sessionId1)
+            XCTAssertTrue(liveSessionDetail.activityCards.isEmpty)
+
+            let rawActivityCard = SessionActivityCard(
+                id: "b3-raw-1",
+                kind: .command,
+                title: "echo api_key=docs-example-value",
+                detail: #"password="correct horse battery""#
+            )
+            XCTAssertFalse(rawActivityCard.hasRedaction)
+            XCTAssertEqual(rawActivityCard.title, "echo api_key=docs-example-value")
+            XCTAssertEqual(rawActivityCard.detail, #"password="correct horse battery""#)
+
+            let redactedActivityCard = SessionActivityCard(
+                id: "b3-redacted-1",
+                kind: .fileChange,
+                title: "Sources/App.swift",
+                detail: "token=[REDACTED sha256:0123456789ab]"
+            )
+            XCTAssertTrue(redactedActivityCard.hasRedaction)
+            XCTAssertEqual(redactedActivityCard.detail, "token=[REDACTED sha256:0123456789ab]")
+
+            let privacyRows = PrivacySettingsModel.buildPermissionRows(
+                notifications: .granted,
+                microphone: .denied,
+                camera: .prompt,
+                canOpenAppSettings: true
+            )
+            XCTAssertEqual(privacyRows.count, 7)
+            XCTAssertTrue(privacyRows.first(where: { $0.id == "notifications" })?.canOpenAppSettings == true)
+            XCTAssertFalse(privacyRows.first(where: { $0.id == "host_accessibility" })?.canOpenAppSettings == true)
+            let privacyPreview = PrivacySettingsModel.buildRedactedDiagnosticsPreview(
+                connected: true,
+                scopeRawValue: phone.profile.scope.rawValue,
+                permissions: privacyRows
+            )
+            XCTAssertTrue(privacyPreview.contains("\"redacted\" : true"))
+            XCTAssertTrue(privacyPreview.contains("\"autoSent\" : false"))
+            XCTAssertTrue(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: true, previewOpen: false))
+            XCTAssertFalse(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: false, previewOpen: false))
+
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: false, isReadonly: false),
+                "프로젝트마다 대화와 작업이 따로 모여요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: true, isOffline: false, isReadonly: false),
+                "연결을 다시 확인하면 첫 프로젝트를 추가할 수 있어요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: true, isReadonly: false),
+                "컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요."
+            )
+            XCTAssertEqual(
+                FirstProjectEmptyGuideCopy.subtitle(requiresRepair: false, isOffline: false, isReadonly: true),
+                "보기만 권한에서는 프로젝트를 추가할 수 없어요."
+            )
+            XCTAssertTrue(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: false))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: false, isLoading: false))
+            XCTAssertFalse(FirstProjectEmptyGuideCopy.canShowActions(canEditWorkspace: true, isLoading: true))
+
+            XCTAssertTrue(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: false, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .readonly, estopActive: false, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: true, requiresRepair: false))
+            XCTAssertFalse(BotLiveRunView.canMutateBotControl(scope: .standard, estopActive: false, requiresRepair: true))
+
             _ = try await repo.engageEstop(reason: "ios-3564-test")
             let estop = try await repo.fetchEstopState()
             XCTAssertTrue(estop.active)

@@ -2606,6 +2606,12 @@ public struct BotLiveRunView: View {
                                 reason: "보기 전용으로 연결된 기기에서는 이 봇을 멈추거나 삭제할 수 없어요.",
                                 tone: .neutral
                             )
+                        } else if requiresRepair {
+                            NaraNote(
+                                message: NaraCopy.connectionExpired,
+                                reason: "연결 인증을 다시 확인한 뒤 이 봇을 제어할 수 있어요.",
+                                tone: .failed
+                            )
                         }
                         Text("이 봇의 새 요청만 제어합니다. 이미 시작한 실행과 다른 봇·일정은 그대로 유지됩니다.")
                             .font(AgentFlowFont.xxxs)
@@ -2657,11 +2663,25 @@ public struct BotLiveRunView: View {
         }
     }
 
+    package nonisolated static func canMutateBotControl(
+        scope: MobileScope?,
+        estopActive: Bool,
+        requiresRepair: Bool
+    ) -> Bool {
+        MobileBotActionGate.canToggleBotState(scope: scope, estopActive: estopActive) && !requiresRepair
+    }
+
     @ViewBuilder
     private func botStateControlSection(_ botSummary: BotSummary, palette: AgentFlowPalette) -> some View {
         let isPaused = botSummary.state == .paused
-        let canToggle = MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive)
-        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive) && onDeleteBot != nil
+        let canToggle = Self.canMutateBotControl(
+            scope: sessionScope,
+            estopActive: estopActive,
+            requiresRepair: requiresRepair
+        )
+        let canDelete = MobileBotActionGate.canDeleteBot(scope: sessionScope, estopActive: estopActive)
+            && !requiresRepair
+            && onDeleteBot != nil
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             if let botToggleError {
                 RefusalNoticeBanner(title: "봇 상태를 바꾸지 못했습니다", detail: botToggleError)

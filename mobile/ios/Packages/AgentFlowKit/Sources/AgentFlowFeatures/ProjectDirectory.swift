@@ -788,11 +788,6 @@ struct NaraPinnedConversationsSection: View {
                                 onOpen(entry.session, entry.project)
                             } label: {
                                 HStack(spacing: AgentFlowSpace.u2) {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        .frame(width: AgentFlowComponentSize.iconLg)
-                                        .foregroundStyle(palette.fg2)
-                                        .accessibilityLabel("고정됨")
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                         Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                             .font(AgentFlowFont.ui.weight(.medium))

@@ -7,6 +7,88 @@ import UIKit
 import AppKit
 #endif
 
+package enum FirstProjectEmptyGuideCopy {
+    package static let title = "첫 프로젝트를 추가하세요"
+    package static let addProjectLabel = "프로젝트 추가"
+    package static let startWithoutProjectLabel = "프로젝트 없이 시작"
+
+    package static func subtitle(
+        requiresRepair: Bool,
+        isOffline: Bool,
+        isReadonly: Bool
+    ) -> String {
+        if requiresRepair {
+            return "연결을 다시 확인하면 첫 프로젝트를 추가할 수 있어요."
+        }
+        if isOffline {
+            return "컴퓨터가 연결되면 첫 프로젝트를 추가할 수 있어요."
+        }
+        if isReadonly {
+            return "보기만 권한에서는 프로젝트를 추가할 수 없어요."
+        }
+        return "프로젝트마다 대화와 작업이 따로 모여요."
+    }
+
+    package static func canShowActions(canEditWorkspace: Bool, isLoading: Bool) -> Bool {
+        canEditWorkspace && !isLoading
+    }
+}
+
+struct FirstProjectEmptyGuide: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let connectionState: ConnectionState
+    let isLoading: Bool
+    let onAddProject: () -> Void
+    let onStartWithoutProject: (() -> Void)?
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isOffline = connectionState.health?.ok == false
+        let isReadonly = connectionState.activeProfile?.scope != .standard
+        let subtitle = FirstProjectEmptyGuideCopy.subtitle(
+            requiresRepair: connectionState.requiresRepair,
+            isOffline: isOffline,
+            isReadonly: isReadonly
+        )
+        let showActions = FirstProjectEmptyGuideCopy.canShowActions(
+            canEditWorkspace: connectionState.canEditWorkspace,
+            isLoading: isLoading
+        )
+        VStack(spacing: AgentFlowSpace.u3) {
+            Text(FirstProjectEmptyGuideCopy.title)
+                .font(AgentFlowFont.title.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(subtitle)
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg3)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("projects-empty-message")
+            if showActions {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    Button(FirstProjectEmptyGuideCopy.addProjectLabel, action: onAddProject)
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .accessibilityIdentifier("first-project-add-btn")
+                    if let onStartWithoutProject {
+                        Button(FirstProjectEmptyGuideCopy.startWithoutProjectLabel, action: onStartWithoutProject)
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .accessibilityIdentifier("first-project-new-chat-btn")
+                    }
+                }
+                .padding(.top, AgentFlowSpace.u1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("first-project-empty-guide")
+    }
+}
+
 public struct EvidenceListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.projectWorkspaceContext) private var envWorkspaceContext
@@ -27,6 +109,7 @@ public struct EvidenceListView: View {
     private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onOpenDrawer: (() -> Void)?
+    private let onStartWithoutProject: (() -> Void)?
     private let onPair: () -> Void
     @Binding private var selectedProjectId: String?
     private let work: Bool
@@ -64,6 +147,7 @@ public struct EvidenceListView: View {
         onNewSession: ((ProjectSummary) -> Void)? = nil,
         onOpenQa: (() -> Void)? = nil,
         onOpenDrawer: (() -> Void)? = nil,
+        onStartWithoutProject: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
         self.board = board
@@ -85,6 +169,7 @@ public struct EvidenceListView: View {
         self.onNewSession = onNewSession
         self.onOpenQa = onOpenQa
         self.onOpenDrawer = onOpenDrawer
+        self.onStartWithoutProject = onStartWithoutProject
         self.onPair = onPair
     }
 
@@ -112,7 +197,21 @@ public struct EvidenceListView: View {
                 pane(selection: activeSelection, projects: projectItems, runs: allRuns, palette: palette)
                     .id(activeSelection)
             } else if effectiveProjectListWidth != nil {
-                Color.clear
+                if !work
+                    && connection.state.activeProfile != nil
+                    && projects?.state.errorMessage == nil
+                    && projectItems.isEmpty
+                    && allRuns.isEmpty {
+                    FirstProjectEmptyGuide(
+                        connectionState: connection.state,
+                        isLoading: projects?.state.isLoading == true,
+                        onAddProject: openAddProjectSheet,
+                        onStartWithoutProject: onStartWithoutProject
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Color.clear
+                }
             }
         }
         .screenBackground(palette)
@@ -188,6 +287,15 @@ public struct EvidenceListView: View {
         }
         .onChange(of: selectedProjectId) { _, _ in
             archiveNotice = nil
+        }
+    }
+
+    private func openAddProjectSheet() {
+        searchFocused = false
+        guard connection.state.canEditWorkspace else { return }
+        if NaraSheetSlotHelper.acquire(id: "evidence-project-chooser", coordinator: sheetCoordinator) {
+            chooserStartsAdding = true
+            choosing = true
         }
     }
 
@@ -389,12 +497,23 @@ public struct EvidenceListView: View {
                         if projects?.state.errorMessage == nil
                             && (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil)
                             && visibleRuns.isEmpty {
-                            Text("+로 프로젝트를 추가하세요.")
-                                .font(AgentFlowFont.ui)
-                                .foregroundStyle(palette.fg3)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, AgentFlowSpace.u2)
-                                .accessibilityIdentifier("projects-empty-message")
+                            if activeSelection == nil && !work {
+                                if effectiveProjectListWidth == nil {
+                                    FirstProjectEmptyGuide(
+                                        connectionState: connection.state,
+                                        isLoading: projects?.state.isLoading == true,
+                                        onAddProject: openAddProjectSheet,
+                                        onStartWithoutProject: onStartWithoutProject
+                                    )
+                                }
+                            } else {
+                                Text("+로 프로젝트를 추가하세요.")
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, AgentFlowSpace.u2)
+                                    .accessibilityIdentifier("projects-empty-message")
+                            }
                         }
 
                         if activeSelection == nil, projects != nil {
