@@ -20,6 +20,57 @@ import {
   sessionSchedulesKey,
 } from "./session-schedules-api";
 
+function formatAutonomyLabel(autonomy: string | null | undefined, isKo: boolean): string {
+  const value = autonomy?.trim();
+  if (!value) return isKo ? "권한 미확인" : "Unknown autonomy";
+  switch (value) {
+    case "full":
+      return isKo ? "전체 자동 실행 (full)" : "Full autonomy (full)";
+    case "supervised":
+      return isKo ? "승인 후 실행 (supervised)" : "Supervised (supervised)";
+    case "read_only":
+    case "readonly":
+      return isKo ? "읽기 전용 (read_only)" : "Read-only (read_only)";
+    default:
+      return value;
+  }
+}
+
+function formatRunRejectionReason(reason: string | null | undefined, isKo: boolean): string {
+  switch (reason) {
+    case "turn_running":
+      return isKo
+        ? "이 대화에서 다른 작업이 실행 중이라 지금은 시작할 수 없어요."
+        : "Another turn is already running in this conversation.";
+    case "limit_resume_waiting":
+      return isKo
+        ? "한도 해제 후 이어가기 대기 중이라 지금은 시작할 수 없어요."
+        : "This conversation is waiting for a usage-limit resume.";
+    case "automations_paused":
+    case "global_paused":
+      return isKo
+        ? "전체 자동화가 꺼져 있어 지금은 실행할 수 없어요."
+        : "Global automations are turned off.";
+    case "session_archived":
+    case "project_archived":
+      return isKo
+        ? "보관된 대화라 실행할 수 없어요."
+        : "Archived conversations cannot run schedules.";
+    case "unavailable":
+      return isKo
+        ? "지금은 실행 환경을 사용할 수 없어 보류됐어요."
+        : "Execution environment is currently unavailable.";
+    default:
+      return reason?.trim()
+        ? isKo
+          ? `실행이 보류됐어요 (${reason.trim()})`
+          : `Run held (${reason.trim()})`
+        : isKo
+          ? "지금은 예약 작업을 실행할 수 없어요."
+          : "Couldn't run the schedule right now.";
+  }
+}
+
 function formatRunInstant(ms: number, locale: "ko" | "en"): string {
   try {
     return new Intl.DateTimeFormat(locale === "ko" ? "ko-KR" : "en-US", {
@@ -142,9 +193,15 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
   const runNow = useMutation({
     mutationFn: (item: SessionScheduleItem) =>
       runSessionScheduleNow(sessionId, item.id, item.revision),
-    onSuccess: () => {
+    onSuccess: (run) => {
       invalidate();
-      toast.success(isKo ? "예약 작업을 지금 실행했어요" : "Triggered schedule run");
+      if (run.decision === "started") {
+        toast.success(isKo ? "예약 작업을 지금 실행했어요" : "Triggered schedule run");
+      } else {
+        toast.warning(isKo ? "예약 실행이 보류됐어요" : "Schedule run held", {
+          description: formatRunRejectionReason(run.reason, isKo),
+        });
+      }
     },
     onError: (err) => {
       invalidate();
@@ -240,7 +297,11 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             type="text"
             value={scheduleText}
             onChange={(e) => setScheduleText(e.target.value)}
-            placeholder={isKo ? "반복 주기 (예: 매주 월요일 오전 9시, 한 시간마다)" : "Cadence (e.g. every Monday at 9:00)"}
+            placeholder={
+              isKo
+                ? "반복 주기 (예: 매주 월요일 오전 9시, 한 시간마다)"
+                : "Cadence (e.g. every Monday at 9:00)"
+            }
             data-testid="session-schedule-cadence-input"
             required
             className="h-8 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--bg)] px-2.5 text-xs text-[var(--fg)] outline-none"
@@ -249,7 +310,9 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
             rows={2}
             value={promptMd}
             onChange={(e) => setPromptMd(e.target.value)}
-            placeholder={isKo ? "매 회차 이 대화에서 실행할 요청" : "Prompt to run in this conversation"}
+            placeholder={
+              isKo ? "매 회차 이 대화에서 실행할 요청" : "Prompt to run in this conversation"
+            }
             data-testid="session-schedule-prompt-input"
             required
             className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--bg)] p-2 text-xs text-[var(--fg)] outline-none"
@@ -287,14 +350,18 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
         </div>
       ) : !data ? (
         <p className="py-4 text-center text-[length:var(--t-2xs)] text-[var(--fg3)]">
-          {isKo ? "이 서버에서는 대화 예약을 지원하지 않아요." : "Session schedules are unavailable on this server."}
+          {isKo
+            ? "이 서버에서는 대화 예약을 지원하지 않아요."
+            : "Session schedules are unavailable on this server."}
         </p>
       ) : (
         <>
           {data.drafts.length > 0 && (
             <section className="flex flex-col gap-2" data-testid="session-schedule-drafts">
               <h4 className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
-                {isKo ? `확인 대기 초안 (${data.drafts.length})` : `Drafts awaiting confirmation (${data.drafts.length})`}
+                {isKo
+                  ? `확인 대기 초안 (${data.drafts.length})`
+                  : `Drafts awaiting confirmation (${data.drafts.length})`}
               </h4>
               {data.drafts.map((draft) => (
                 <div
@@ -314,9 +381,30 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                           : "Needs input"}
                     </span>
                   </div>
-                  <p className="line-clamp-2 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                  <p className="whitespace-pre-wrap break-words text-[length:var(--t-2xs)] text-[var(--fg3)]">
                     {draft.promptMd}
                   </p>
+                  <div
+                    data-testid={`session-schedule-draft-autonomy-${draft.id}`}
+                    className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-[var(--s1)] px-2.5 py-1 text-[length:var(--t-2xs)] text-[var(--fg2)]"
+                  >
+                    <span className="font-medium text-[var(--fg3)]">
+                      {isKo ? "실행 권한" : "Autonomy"}
+                    </span>
+                    <span className="font-medium text-[var(--fg)]">
+                      {formatAutonomyLabel(draft.autonomy, isKo)}
+                    </span>
+                  </div>
+                  {draft.state === "needs_input" && draft.questions.length > 0 && (
+                    <div
+                      data-testid={`session-schedule-draft-questions-${draft.id}`}
+                      className="space-y-1 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-[var(--needs)]"
+                    >
+                      {draft.questions.map((question) => (
+                        <div key={`${question.field}-${question.reason}`}>{question.reason}</div>
+                      ))}
+                    </div>
+                  )}
                   {draft.nextRunsMs.length > 0 && (
                     <div className="space-y-0.5 rounded-[var(--r-sm)] bg-[var(--s1)] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-[var(--fg2)] tabular-nums">
                       <div className="font-medium text-[var(--fg3)]">
@@ -337,18 +425,20 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                     >
                       {isKo ? "초안 취소" : "Cancel"}
                     </Button>
-                    {draft.state === "ready" && draft.nextRunsMs.length > 0 && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="action"
-                        disabled={busy || !canManage}
-                        data-testid={`session-schedule-confirm-${draft.id}`}
-                        onClick={() => confirmDraft.mutate(draft)}
-                      >
-                        {isKo ? "확인하고 켜기" : "Confirm and enable"}
-                      </Button>
-                    )}
+                    {draft.state === "ready" &&
+                      draft.nextRunsMs.length === 3 &&
+                      Boolean(draft.autonomy?.trim()) && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="action"
+                          disabled={busy || !canManage}
+                          data-testid={`session-schedule-confirm-${draft.id}`}
+                          onClick={() => confirmDraft.mutate(draft)}
+                        >
+                          {isKo ? "확인하고 켜기" : "Confirm and enable"}
+                        </Button>
+                      )}
                   </div>
                 </div>
               ))}

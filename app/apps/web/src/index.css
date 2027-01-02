@@ -4377,7 +4377,9 @@
       display: none;
     }
 
-    .message-tools button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon {
+    .message-tools
+      button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon {
       display: none;
     }
 
@@ -4420,7 +4422,9 @@
       display: none;
     }
 
-    .message-responsive > button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon,
+    .message-responsive
+      > button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon,
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"][data-has-account-badge]

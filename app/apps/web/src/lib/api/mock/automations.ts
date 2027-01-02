@@ -273,32 +273,36 @@ export function mockAutomationsApi(world: MockWorld): AutomationsApi {
     async starterSet(projectId, enable) {
       const project = world.snapshot.projects.find((p) => p.id === projectId);
       const isGithub = project?.kind === "github";
-      const automations = TEMPLATES.filter(
-        (t) => t.starter && (!t.requiresGithub || isGithub),
-      ).map((t) => {
-        const existing = world.snapshot.automations.find(
-          (a) => a.templateId === t.id && projectOf(a) === projectId,
-        );
-        if (existing) {
-          if (enable && !existing.enabled) {
-            const updated = {
-              ...existing,
-              enabled: true,
-              updatedAt: new Date().toISOString(),
-            };
-            world.emitDomain({
-              type: "automation.saved",
-              sessionId: null,
-              payload: { automation: updated },
-            });
-            return updated;
+      const automations = TEMPLATES.filter((t) => t.starter && (!t.requiresGithub || isGithub)).map(
+        (t) => {
+          const existing = world.snapshot.automations.find(
+            (a) => a.templateId === t.id && projectOf(a) === projectId,
+          );
+          if (existing) {
+            if (enable && !existing.enabled) {
+              const updated = {
+                ...existing,
+                enabled: true,
+                updatedAt: new Date().toISOString(),
+              };
+              world.emitDomain({
+                type: "automation.saved",
+                sessionId: null,
+                payload: { automation: updated },
+              });
+              return updated;
+            }
+            return existing;
           }
-          return existing;
-        }
-        const a = fromTemplate(t.id, projectId, enable);
-        world.emitDomain({ type: "automation.saved", sessionId: null, payload: { automation: a } });
-        return a;
-      });
+          const a = fromTemplate(t.id, projectId, enable);
+          world.emitDomain({
+            type: "automation.saved",
+            sessionId: null,
+            payload: { automation: a },
+          });
+          return a;
+        },
+      );
       return { automations };
     },
     projectSettings: (projectId) =>

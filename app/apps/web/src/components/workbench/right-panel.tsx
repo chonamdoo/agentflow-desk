@@ -1,5 +1,6 @@
 import type { DiffScope, ItemOf } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import {
   Bot,
   CalendarClock,
@@ -80,6 +81,23 @@ import { WorkItemsPanel } from "./work-items-panel";
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
 const RIGHT_PANEL_SCROLL_CACHE_LIMIT = 64;
 const rightPanelScrollPositions = new Map<string, number>();
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, "")
+    .replace(/^\[|\]$/g, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host.startsWith("127.") ||
+    host.startsWith("::ffff:127.")
+  );
+}
 
 function saveRightPanelScroll(key: string, scrollTop: number) {
   if (rightPanelScrollPositions.has(key)) rightPanelScrollPositions.delete(key);
@@ -207,6 +225,7 @@ export function SessionRightStack({
 }) {
   const { t, lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
+  const navigate = useNavigate();
   const client = useClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
@@ -325,10 +344,11 @@ export function SessionRightStack({
     }
     return [...running, ...finished.reverse()];
   }, [transcript, session?.rootThreadId]);
-  const runningSubagentsCount = useMemo(
-    () => subagentItems.filter((item) => item.status === "in_progress").length,
+  const runningSubagents = useMemo(
+    () => subagentItems.filter((item) => item.status === "in_progress"),
     [subagentItems],
   );
+  const runningSubagentsCount = runningSubagents.length;
   const scheduleDrafts = schedulesQuery.data?.drafts ?? [];
   const sessionSchedules = schedulesQuery.data?.schedules ?? [];
   const activeSchedulesCount = useMemo(
@@ -453,34 +473,23 @@ export function SessionRightStack({
         testId: "overview-row-schedules",
         label: locale === "ko" ? "스레드 자동화" : "Thread schedules",
         statusLabel: statusText,
-        statusTone: scheduleDrafts.length > 0 ? "warn" : activeSchedulesCount > 0 ? "go" : "default",
+        statusTone:
+          scheduleDrafts.length > 0 ? "warn" : activeSchedulesCount > 0 ? "go" : "default",
         onSelect: () => openRightTab("schedules", sessionId),
       });
     }
-    if (subagentItems.length > 0) {
+    if (runningSubagents.length > 0) {
       out.push({
         id: "agents",
         title: locale === "ko" ? "실행 중인 에이전트" : "Active agents",
         initialCount: 3,
-        items: subagentItems.map((sub) => ({
+        items: runningSubagents.map((sub) => ({
           id: sub.id,
           testId: `overview-agent-${sub.id}`,
           label: sub.prompt || sub.agentType || (locale === "ko" ? "서브에이전트" : "Subagent"),
           meta: sub.agentType || undefined,
-          statusLabel:
-            sub.status === "in_progress"
-              ? locale === "ko"
-                ? "진행 중"
-                : "Running"
-              : sub.status === "failed"
-                ? locale === "ko"
-                  ? "실패"
-                  : "Failed"
-                : locale === "ko"
-                  ? "완료"
-                  : "Done",
-          statusTone:
-            sub.status === "in_progress" ? "go" : sub.status === "failed" ? "warn" : "done",
+          statusLabel: locale === "ko" ? "진행 중" : "Running",
+          statusTone: "go",
           onSelect: () => openChildThread(sessionId, sub.childThreadId),
         })),
       });
@@ -574,8 +583,13 @@ export function SessionRightStack({
         testId: "overview-row-continue-device",
         label: locale === "ko" ? "다른 기기에서 이어보기" : "Continue on another device",
         onSelect: () => {
-          const shareUrl = `${window.location.origin}/sessions/${encodeURIComponent(sessionId)}`;
-          if (navigator.clipboard?.writeText) {
+          const copyUrl = (baseOrigin: string) => {
+            const normalized = baseOrigin.replace(/\/+$/, "");
+            const shareUrl = `${normalized}/sessions/${encodeURIComponent(sessionId)}`;
+            if (!navigator.clipboard?.writeText) {
+              openRightTab("details", sessionId);
+              return;
+            }
             void navigator.clipboard
               .writeText(shareUrl)
               .then(() =>
@@ -586,9 +600,34 @@ export function SessionRightStack({
                 ),
               )
               .catch(() => openRightTab("details", sessionId));
-          } else {
-            openRightTab("details", sessionId);
+          };
+          if (!isLoopbackHostname(window.location.hostname)) {
+            copyUrl(window.location.origin);
+            return;
           }
+          void client.network.tailscale
+            .status()
+            .then((ts) => {
+              const base = ts.enabled ? ts.baseUrl?.trim() : "";
+              if (base) {
+                copyUrl(base);
+                return;
+              }
+              toast.info(
+                locale === "ko"
+                  ? "다른 기기에서 열려면 연결 설정에서 원격 연결(Tailscale)을 먼저 켜 주세요"
+                  : "Enable remote access (Tailscale) in Connections settings to open on another device",
+              );
+              void navigate({ to: "/settings/connections" });
+            })
+            .catch(() => {
+              toast.info(
+                locale === "ko"
+                  ? "다른 기기에서 열려면 연결 설정에서 원격 연결(Tailscale)을 먼저 켜 주세요"
+                  : "Enable remote access (Tailscale) in Connections settings to open on another device",
+              );
+              void navigate({ to: "/settings/connections" });
+            });
         },
       });
     }
@@ -627,7 +666,7 @@ export function SessionRightStack({
     sessionSchedules.length,
     scheduleDrafts.length,
     activeSchedulesCount,
-    subagentItems,
+    runningSubagents,
     openChildThread,
     sessionId,
     artifactsCount,
@@ -642,6 +681,8 @@ export function SessionRightStack({
     liveSurfaces.openDefault,
     activeBackgroundRunsCount,
     session,
+    client.network.tailscale,
+    navigate,
     git.data?.files,
     openRightTab,
     locale,

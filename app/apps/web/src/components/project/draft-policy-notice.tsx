@@ -74,7 +74,9 @@ export function DraftPolicyDetails({
   const queryClient = useQueryClient();
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const recoveryApi = details.originUnknown ? client.sessionPolicy?.installOriginRecovery : undefined;
+  const recoveryApi = details.originUnknown
+    ? client.sessionPolicy?.installOriginRecovery
+    : undefined;
   const queryKey = ["install-origin-recovery", scopeKey] as const;
   const inspectQuery = useQuery({
     queryKey,

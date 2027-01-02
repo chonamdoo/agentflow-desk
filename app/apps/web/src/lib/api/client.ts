@@ -474,7 +474,10 @@ export interface CodeDenClient extends AfCompositionsApi {
     sessionId: string,
   ): Promise<import("@codeden/contracts").WorkTasksView | null>;
   unarchiveSession(sessionId: string): Promise<Session>;
-  deleteSession(sessionId: string): Promise<DeleteSessionResponse>;
+  deleteSession(
+    sessionId: string,
+    opts?: { cascadeSchedules?: boolean; expectedSchedulesRevision?: string },
+  ): Promise<DeleteSessionResponse>;
   getSessionWorktreeRemoval(sessionId: string): Promise<WorktreeRemovalTarget>;
   removeSessionWorktree(
     sessionId: string,

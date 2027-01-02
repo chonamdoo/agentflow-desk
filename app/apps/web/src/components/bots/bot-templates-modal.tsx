@@ -628,8 +628,8 @@ export function BotTemplatesModal({
                       </div>
 
                       {(() => {
-                        const scheduledTriggers = activeTemplate.defaultTriggers.filter(
-                          (tr) => Boolean(tr.routineId),
+                        const scheduledTriggers = activeTemplate.defaultTriggers.filter((tr) =>
+                          Boolean(tr.routineId),
                         );
                         const hasScheduledRoutine = scheduledTriggers.length > 0;
                         return (

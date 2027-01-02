@@ -145,7 +145,9 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
     await expect(page.getByText(/기본 묶음 \d+개를 꺼진 상태로 추가했어요/)).toBeVisible();
 
     const afterFirst = (await api("GET", `/automations?projectId=${project.id}`)) as {
-      automations: Array<{ automation: { id: string; templateId: string | null; enabled: boolean } }>;
+      automations: Array<{
+        automation: { id: string; templateId: string | null; enabled: boolean };
+      }>;
     };
     const templateIds = afterFirst.automations.map((entry) => entry.automation.templateId);
     expect(templateIds).toContain("security-audit");
@@ -163,7 +165,9 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
 
     await addStarterBtn.click();
     const afterReadd = (await api("GET", `/automations?projectId=${project.id}`)) as {
-      automations: Array<{ automation: { id: string; templateId: string | null; enabled: boolean } }>;
+      automations: Array<{
+        automation: { id: string; templateId: string | null; enabled: boolean };
+      }>;
     };
     const auditAfter = afterReadd.automations.find(
       (entry) => entry.automation.templateId === "security-audit",
@@ -181,7 +185,9 @@ test("starter set adds new automations off, preserves enabled ones, and bot temp
     await expect(page.getByTestId("bot-templates-modal")).toBeVisible();
 
     await page.getByTestId("template-list-item-codebase_gardener").click();
-    await expect(page.getByTestId("template-scheduled-trigger-badge")).toContainText("매주 월요일 오전 9시");
+    await expect(page.getByTestId("template-scheduled-trigger-badge")).toContainText(
+      "매주 월요일 오전 9시",
+    );
     await page.setViewportSize({ width: 1280, height: 820 });
     await page.screenshot({ path: testInfo.outputPath("bot-templates-1280-dark.png") });
 

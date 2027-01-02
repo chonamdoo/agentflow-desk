@@ -148,14 +148,11 @@ export async function listSessionSchedules(
   origin: string = serverOrigin,
   signal?: AbortSignal,
 ): Promise<SessionScheduleListResponse | null> {
-  const res = await fetch(
-    `${origin}/api/sessions/${encodeURIComponent(sessionId)}/schedules`,
-    {
-      credentials: "include",
-      signal,
-      cache: "no-store",
-    },
-  );
+  const res = await fetch(`${origin}/api/sessions/${encodeURIComponent(sessionId)}/schedules`, {
+    credentials: "include",
+    signal,
+    cache: "no-store",
+  });
   if (res.status === 401 && !signal?.aborted) {
     useConnectionStore.getState().setAuth("unauthorized");
     throw await readScheduleError(res);
@@ -200,13 +197,21 @@ export async function confirmSessionScheduleDraft(
   draft: SessionScheduleDraft,
   origin: string = serverOrigin,
 ): Promise<SessionScheduleItem> {
+  const autonomy = draft.autonomy?.trim();
+  if (!autonomy || draft.nextRunsMs.length !== 3) {
+    throw new SessionSchedulesApiError(
+      400,
+      "schedule_confirmation_required",
+      "실행 권한과 다음 3회 예정 시각을 모두 확인해야 켤 수 있어요.",
+    );
+  }
   const raw = await sendScheduleMutation(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/schedule-drafts/${encodeURIComponent(draft.id)}/confirm`,
     {
       expectedRevision: draft.revision,
-      confirmedNextRunsMs: draft.nextRunsMs,
-      confirmedAutonomy: draft.autonomy ?? "supervised",
+      confirmedNextRunsMs: draft.nextRunsMs.slice(0, 3),
+      confirmedAutonomy: autonomy,
     },
     origin,
   );
@@ -260,13 +265,19 @@ export async function runSessionScheduleNow(
   scheduleId: string,
   expectedRevision: string,
   origin: string = serverOrigin,
-): Promise<void> {
-  await sendScheduleMutation(
+): Promise<SessionScheduleRun> {
+  const raw = await sendScheduleMutation(
     "POST",
     `/sessions/${encodeURIComponent(sessionId)}/schedules/${encodeURIComponent(scheduleId)}/run`,
     { expectedRevision },
     origin,
   );
+  return z
+    .object({
+      idempotentReplay: z.boolean().optional(),
+      run: SessionScheduleRunSchema,
+    })
+    .parse(raw).run;
 }
 
 export async function deleteSessionSchedule(

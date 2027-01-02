@@ -158,6 +158,7 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
   const isKo = lang === "ko";
   const starter = useMutation({
     mutationFn: () => {
+      const existingKnown = data !== undefined;
       const existingIds = new Set(
         (data?.automations ?? [])
           .filter((item) => item.automation.target.type === "project")
@@ -165,10 +166,14 @@ export function TemplatesGallery({ projectId }: { projectId: string }) {
       );
       return client.automations
         .starterSet(projectId, false)
-        .then((res) => ({ automations: res.automations, existingIds }));
+        .then((res) => ({ automations: res.automations, existingIds, existingKnown }));
     },
-    onSuccess: ({ automations, existingIds }) => {
+    onSuccess: ({ automations, existingIds, existingKnown }) => {
       refresh();
+      if (!existingKnown) {
+        toast.success(isKo ? "기본 묶음을 적용했어요" : "Starter set applied");
+        return;
+      }
       const addedCount = automations.filter((item) => !existingIds.has(item.id)).length;
       const keptOnCount = automations.filter(
         (item) => existingIds.has(item.id) && item.enabled,

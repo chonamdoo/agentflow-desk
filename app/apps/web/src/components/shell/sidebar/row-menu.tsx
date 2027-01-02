@@ -3,7 +3,6 @@ import {
   type ComponentType,
   type KeyboardEvent,
   type MouseEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactElement,
   type ReactNode,
   useMemo,
@@ -49,31 +48,16 @@ export interface RowMenuState {
   setOpen: (open: boolean) => void;
   onKeyDown: (event: KeyboardEvent) => void;
   onContextMenu: (event: MouseEvent) => void;
-  onPointerDown: (event: ReactPointerEvent) => void;
-  onPointerMove: (event: ReactPointerEvent) => void;
-  onPointerEnd: () => void;
   keepFocus: { current: boolean };
   openerRef: { current: HTMLElement | null };
 }
-
-const LONG_PRESS_MS = 500;
-const LONG_PRESS_MOVE_PX = 10;
 
 export function useRowMenu(): RowMenuState {
   const [open, setOpen] = useState(false);
   const keyboardAt = useRef(0);
   const keepFocus = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
-  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressOrigin = useRef<{ x: number; y: number } | null>(null);
   return useMemo(() => {
-    const clearLongPress = () => {
-      if (longPressTimer.current !== null) {
-        clearTimeout(longPressTimer.current);
-        longPressTimer.current = null;
-      }
-      longPressOrigin.current = null;
-    };
     return {
       open,
       setOpen,
@@ -92,7 +76,6 @@ export function useRowMenu(): RowMenuState {
         setOpen(true);
       },
       onContextMenu(event: MouseEvent) {
-        clearLongPress();
         if (Date.now() - keyboardAt.current < 1000) {
           event.preventDefault();
           return;
@@ -105,29 +88,6 @@ export function useRowMenu(): RowMenuState {
           event.currentTarget.contains(active)
             ? active
             : null;
-      },
-      onPointerDown(event: ReactPointerEvent) {
-        if (event.pointerType !== "touch") return;
-        clearLongPress();
-        const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-        longPressOrigin.current = { x: event.clientX, y: event.clientY };
-        longPressTimer.current = setTimeout(() => {
-          longPressTimer.current = null;
-          longPressOrigin.current = null;
-          openerRef.current = target;
-          setOpen(true);
-        }, LONG_PRESS_MS);
-      },
-      onPointerMove(event: ReactPointerEvent) {
-        if (!longPressOrigin.current) return;
-        const dx = event.clientX - longPressOrigin.current.x;
-        const dy = event.clientY - longPressOrigin.current.y;
-        if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
-          clearLongPress();
-        }
-      },
-      onPointerEnd() {
-        clearLongPress();
       },
     };
   }, [open]);
@@ -259,15 +219,7 @@ export function RowMenu({
 }) {
   return (
     <ContextMenu>
-      <ContextMenuTrigger
-        asChild
-        onKeyDown={menu.onKeyDown}
-        onContextMenu={menu.onContextMenu}
-        onPointerDown={menu.onPointerDown}
-        onPointerMove={menu.onPointerMove}
-        onPointerUp={menu.onPointerEnd}
-        onPointerCancel={menu.onPointerEnd}
-      >
+      <ContextMenuTrigger asChild onKeyDown={menu.onKeyDown} onContextMenu={menu.onContextMenu}>
         {children}
       </ContextMenuTrigger>
       <ContextMenuContent className="w-54" onCloseAutoFocus={closeAutoFocus(menu)}>

@@ -369,27 +369,22 @@ function SessionTaskMenuRow({
                 : "gap-[var(--s0_5u)]",
             )}
           >
-            {actions.canPin && (
+            {actions.canPin && !actions.pinned && (
               <button
                 type="button"
                 data-testid={`sidebar-project-task-pin-${task.sessionId}`}
-                aria-label={`${task.title} ${actions.pinned ? t("nav.unpinConversation") : t("nav.pinConversation")}`}
-                aria-pressed={actions.pinned}
-                title={actions.pinned ? t("nav.unpinConversation") : t("nav.pinConversation")}
+                aria-label={`${task.title} ${t("nav.pinConversation")}`}
+                aria-pressed={false}
+                title={t("nav.pinConversation")}
                 disabled={actions.pinPending}
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
                   actions.togglePin();
                 }}
-                className={cn(
-                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-40 pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100",
-                  actions.pinned
-                    ? "text-[var(--fg2)] opacity-90 hover:opacity-100 pointer-coarse:hidden touch:hidden"
-                    : "opacity-0 group-focus-within/task:opacity-100 group-hover/task:opacity-100",
-                )}
+                className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] group-focus-within/task:opacity-100 group-hover/task:opacity-100 disabled:opacity-40 pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100"
               >
-                <Pin className={cn("size-3", actions.pinned && "fill-current")} />
+                <Pin className="size-3" />
               </button>
             )}
             <div

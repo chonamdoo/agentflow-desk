@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
@@ -277,7 +277,7 @@ test("blocked draft keeps the reason and actions reachable and preserves input t
   }
 });
 
-test("owner install-origin recovery confirms expectedGeneration once and preserves draft without auto-sending", async ({
+test("auxiliary mocked edge-case: owner install-origin recovery 403, stale 409, and ready flow preserves draft", async ({
   page,
 }, testInfo) => {
   const server = await startE2eServer({ useAfStub: true });
@@ -411,7 +411,11 @@ test("owner install-origin recovery confirms expectedGeneration once and preserv
     await draft
       .locator('input[type="file"]')
       .first()
-      .setInputFiles({ name: "recovery.txt", mimeType: "text/plain", buffer: Buffer.from("draft") });
+      .setInputFiles({
+        name: "recovery.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("draft"),
+      });
     await expect(draft.getByText("recovery.txt", { exact: true }).first()).toBeVisible();
 
     await details.click();
@@ -465,6 +469,147 @@ test("owner install-origin recovery confirms expectedGeneration once and preserv
       { confirm: true, expectedGeneration: 4 },
     ]);
     expect(starts).toEqual([]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("real-server owner install-origin recovery unblocks live af-desk-server without route mocks", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (base, env) => {
+      mkdirSync(join(base, "home"), { recursive: true });
+      writeFileSync(join(base, "home", "agentflow.db"), "");
+      return env;
+    },
+  });
+  const auth = { authorization: `Bearer ${server.token}` };
+  try {
+    const inspectBefore = await page.request.get(
+      `${server.url}/api/settings/install-origin/recovery`,
+      { headers: auth },
+    );
+    expect(inspectBefore.ok()).toBe(true);
+    const beforeJson = (await inspectBefore.json()) as {
+      markerState?: string;
+      canConfirm?: boolean;
+      settingsGeneration?: number;
+    };
+    expect(beforeJson.markerState).toBe("missing");
+    expect(beforeJson.canConfirm).toBe(true);
+
+    const evalBefore = await page.request.post(`${server.url}/api/policy/evaluate`, {
+      headers: auth,
+      data: { provider: "codex", surface: "session" },
+    });
+    expect(evalBefore.ok()).toBe(true);
+    const evalBeforeJson = (await evalBefore.json()) as { allowed?: boolean; code?: string };
+    expect(evalBeforeJson.allowed).toBe(false);
+    expect(evalBeforeJson.code).toBe("install_origin_unknown");
+
+    await page.goto(server.launchUrl);
+    await page.request.post(`${server.url}/api/setup/complete`, { headers: auth, data: {} });
+    const projRes = await page.request.post(`${server.url}/api/projects`, {
+      headers: auth,
+      data: { source: { type: "local", path: server.repo } },
+    });
+    expect(projRes.ok()).toBe(true);
+    const { project } = (await projRes.json()) as { project: { id: string } };
+
+    await page.goto(`${server.url}/projects/${project.id}/new`);
+    const draft = page.getByTestId("new-session");
+    const input = draft.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expect(input).toBeVisible();
+    await input.fill("실서버 복구 후 유지할 초안");
+    const notice = draft.getByTestId("draft-policy");
+    await expect(notice).toBeVisible();
+
+    await notice.getByRole("button", { name: "복구 방법" }).click();
+    const checkbox = page.getByTestId("install-origin-confirm-checkbox");
+    const confirmBtn = page.getByTestId("install-origin-confirm-btn");
+    await expect(confirmBtn).toBeDisabled();
+    await checkbox.check();
+    await expect(confirmBtn).toBeEnabled();
+    await confirmBtn.click();
+
+    await expect(page.getByRole("dialog", { name: "복구 방법" })).toBeHidden();
+    await expect(notice).toBeHidden();
+    await expectComposerValue(input, "실서버 복구 후 유지할 초안");
+
+    const evalAfter = await fetch(`${server.url}/api/policy/evaluate`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ provider: "codex", surface: "session" }),
+    });
+    expect(evalAfter.ok).toBe(true);
+    const evalAfterJson = (await evalAfter.json()) as { allowed?: boolean };
+    expect(evalAfterJson.allowed).toBe(true);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("real-server thread schedules draft confirm, WS session_schedules live update, and manual run", async ({
+  page,
+}) => {
+  const server = await startE2eServer({ useAfStub: true });
+  const auth = { authorization: `Bearer ${server.token}` };
+  try {
+    await page.goto(server.launchUrl);
+    await page.request.post(`${server.url}/api/setup/complete`, { headers: auth, data: {} });
+    const projRes = await page.request.post(`${server.url}/api/projects`, {
+      headers: auth,
+      data: { source: { type: "local", path: server.repo } },
+    });
+    expect(projRes.ok()).toBe(true);
+    const { project } = (await projRes.json()) as { project: { id: string } };
+    const sessRes = await page.request.post(`${server.url}/api/sessions`, {
+      headers: auth,
+      data: {
+        projectId: project.id,
+        role: "agent",
+        provider: "codex",
+        cwd: server.repo,
+        text: "스레드 자동화 실서버 점검",
+      },
+    });
+    expect(sessRes.ok()).toBe(true);
+    const { session } = (await sessRes.json()) as { session: { id: string } };
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/sessions/${session.id}`);
+    const schedTab = page.getByRole("tab", { name: /스레드 자동화|Thread schedules/ });
+    await expect(schedTab).toBeVisible();
+    await schedTab.click();
+
+    await expect(page.getByTestId("session-schedules-panel")).toBeVisible();
+    await page.getByTestId("session-schedule-new-btn").click();
+    const fullPrompt = "매주 월요일 오전 9시 저장소 상태와 열린 작업 요약을 정리해 주세요.";
+    await page.getByTestId("session-schedule-title-input").fill("주간 점검");
+    await page.getByTestId("session-schedule-cadence-input").fill("매주 월요일 오전 9시");
+    await page.getByTestId("session-schedule-prompt-input").fill(fullPrompt);
+    await page.getByTestId("session-schedule-create-draft-btn").click();
+
+    const draftsSection = page.getByTestId("session-schedule-drafts");
+    await expect(draftsSection).toBeVisible();
+    await expect(draftsSection).toContainText(fullPrompt);
+    await expect(
+      draftsSection.locator("[data-testid^='session-schedule-draft-autonomy-']").first(),
+    ).toBeVisible();
+    const confirmBtn = draftsSection.locator("[data-testid^='session-schedule-confirm-']").first();
+    await expect(confirmBtn).toBeVisible();
+    await confirmBtn.click();
+
+    const listSection = page.getByTestId("session-schedules-list");
+    await expect(listSection).toBeVisible();
+    await expect(listSection).toContainText("주간 점검");
+    await listSection
+      .getByRole("button", { name: /지금 실행|Run now/ })
+      .first()
+      .click();
+    await expect(listSection).toContainText("주간 점검");
   } finally {
     await server.stop();
   }
