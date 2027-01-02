@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,14 +15,15 @@ type DraftPolicy = ReturnType<typeof useDraftPolicy>;
 export interface PolicyDetails {
   message: string;
   label: string;
-  button: HTMLButtonElement;
 }
 
 export function DraftPolicyDetails({
   details,
+  focusTarget,
   onClose,
 }: {
   details: PolicyDetails;
+  focusTarget: () => HTMLElement | null;
   onClose: () => void;
 }) {
   return (
@@ -33,9 +35,10 @@ export function DraftPolicyDetails({
     >
       <DialogContent
         onCloseAutoFocus={(event) => {
-          if (details.button.isConnected) {
+          const target = focusTarget();
+          if (target?.isConnected) {
             event.preventDefault();
-            details.button.focus();
+            target.focus();
           }
         }}
       >
@@ -54,9 +57,11 @@ export function DraftPolicyNotice({
   policy,
   sending,
   onSelect,
+  detailsRef,
   onDetails,
 }: {
   policy: DraftPolicy;
+  detailsRef: Ref<HTMLButtonElement>;
   onDetails: (details: PolicyDetails) => void;
   sending: boolean;
   onSelect: (candidate: DraftPolicy["candidates"][number]) => void;
@@ -88,7 +93,8 @@ export function DraftPolicyNotice({
             size="sm"
             variant="ghost"
             aria-haspopup="dialog"
-            onClick={(event) => onDetails({ message, label, button: event.currentTarget })}
+            ref={detailsRef}
+            onClick={() => onDetails({ message, label })}
           >
             {label}
           </Button>

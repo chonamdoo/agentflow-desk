@@ -107,7 +107,7 @@ fi
     expect(starts).toEqual([]);
     await suggestion.click();
     const chosen = draft.getByTestId("new-session-picked-model");
-    await expect(chosen).toHaveText(allowed);
+    await expect(chosen).toHaveText(`${allowed} · ${profile}`);
     await expect(chosen).toBeVisible();
     await expect(model).toContainText(allowed);
     await expect(notice).toBeHidden();

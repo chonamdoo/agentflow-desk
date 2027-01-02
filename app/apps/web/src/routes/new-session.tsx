@@ -343,6 +343,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     projectId: string;
     model: string;
     provider: string;
+    account: string;
+    epoch: number;
   } | null>(null);
   const [panel, setPanel] = useState<{ projectId: string; name: "settings" | "tools" } | null>(
     null,
@@ -372,7 +374,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   );
   const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
-  const mountedRef = useRef(false);
+  const draftRoot = useRef<HTMLDivElement>(null);
+  const detailsButton = useRef<HTMLButtonElement>(null);
   const activeProjectIdRef = useRef(projectId);
   const pageEpochRef = useRef(1);
   const permissionGenerationRef = useRef(1);
@@ -384,6 +387,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     activeProjectIdRef.current = projectId;
     pageEpochRef.current += 1;
     permissionGenerationRef.current += 1;
+  }
+
+  if (details && (details.projectId !== projectId || details.epoch !== draftEpoch)) {
+    setDetails(null);
+  }
+  if (picked && (picked.projectId !== projectId || picked.epoch !== draftEpoch)) {
+    setPicked(null);
   }
 
   const draftResolvedModel = resolveModel(resolved.provider, resolved.model);
@@ -415,6 +425,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     picked?.projectId === projectId &&
     picked.provider === resolved.provider?.id &&
     picked.model === resolved.model &&
+    picked.account === (resolved.accountId ?? "default") &&
     openPanel !== "settings" &&
     !policy.message;
 
@@ -443,19 +454,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   blockKindRef.current = blockKind;
   composingProjectIdRef.current = composingProjectId;
 
-  const mountRef = useCallback((node: HTMLDivElement | null) => {
-    mountedRef.current = node !== null;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   const activeComposing = composingProjectId === projectId;
   const capturedEpoch = pageEpochRef.current;
   const capturedGeneration = permissionGenerationRef.current;
 
   const handleSend = (input: UserInputInit) => {
-    if (!mountedRef.current) return;
+    if (!draftRoot.current) return;
     if (activeProjectIdRef.current !== projectId) return;
     if (pageEpochRef.current !== capturedEpoch) return;
     if (permissionGenerationRef.current !== capturedGeneration) return;
@@ -481,7 +485,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
 
   return (
     <div
-      ref={mountRef}
+      ref={draftRoot}
       inert={checkingDrafts}
       data-nara-stack-host={showRightHost ? "true" : undefined}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -565,7 +569,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 data-testid="new-session-picked-model"
                 className="max-w-full wrap-anywhere text-xs text-[var(--fg2)]"
               >
-                {picked.model}
+                {picked.model} · {picked.account}
               </span>
             )}
             <WorktreeConflictNotice
@@ -890,10 +894,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 )}
                 <DraftPolicyNotice
                   policy={policy}
+                  detailsRef={detailsButton}
                   onDetails={(content) => setDetails({ ...content, projectId, epoch: draftEpoch })}
                   sending={start.sending}
                   onSelect={({ provider, model, account }) => {
-                    setPicked({ projectId, provider, model });
+                    setPicked({ projectId, provider, model, account, epoch: draftEpoch });
                     clearHeadroomSelection();
                     start.clearStartNotice();
                     setChoice(projectId, {
@@ -979,7 +984,15 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         />
       </div>
       {details && details.projectId === projectId && details.epoch === draftEpoch && (
-        <DraftPolicyDetails details={details} onClose={() => setDetails(null)} />
+        <DraftPolicyDetails
+          details={details}
+          focusTarget={() =>
+            detailsButton.current ??
+            draftRoot.current?.querySelector<HTMLElement>("[data-composer-editor]") ??
+            null
+          }
+          onClose={() => setDetails(null)}
+        />
       )}
       {showRightHost && (
         <NaraRightStack>
