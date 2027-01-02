@@ -148,11 +148,11 @@ pub struct LayoutNode {
 | L03 | `text-clipped` | `Text`의 bounds와 shaped 줄 크기(`WrappedLine::size`) 가운데 큰 쪽이 조상 클립의 교집합을 0.5px 넘게 벗어난다. 가운데·오른쪽 정렬로 옮겨진 글자 시작점은 아직 계산하지 않는다(ADR-0026 §2.4) | 그 축의 스크롤 컨테이너 안, 말줄임이 켜진 글자 | `regression-scenarios.md` UI-3("프로젝트 제" 잘림) |
 | L04 | `sibling-overlap` | 같은 부모의 `InFlow` 형제 둘이 가로·세로 모두 0.5px 넘게 겹친다 | `Absolute`, `Overlay` | 사용자 보고(겹침) |
 | L05 | `child-overflow` | `InFlow` 자식이 스크롤이 아닌 부모의 bounds를 0.5px 넘게 벗어난다 | 없음 | `ADR-0001:65`(배경이 마지막 카드보다 짧음) |
-| L06 | `overlay-fit` | `Overlay` 노드가 창을 벗어나거나, 붙은 대상과 떨어진다(틈 > `space::S2U`) | 없음 | `tests/ui_layout_audit.rs`의 모델 피커 검사 |
+| L06 | `overlay-fit` | `Overlay` 노드가 창을 벗어나거나, 붙은 대상과 떨어진다(틈 > `space::S2U`) | 없음 | `tests/ui_layout_audit.rs`(삭제됨)의 모델 피커 검사 |
 | L07 | `symmetric-padding` | 위·아래 패딩 값이 같은 컨테이너에서 실측 `|위 여백 − 아래 여백| > 1.5px` | 스크롤 중인 뷰포트 | `ADR-0001:65`, `ADR-0008` §3 |
 | L08 | `token-value` | 노드의 패딩·간격·모서리·글자 크기·줄 높이 값이 §4.6의 토큰 표에 없다(오차 0.01) | 0 | §4.6 |
 | L09 | `shared-inset` | 같은 컨테이너의 `InFlow` 자식들에서, 컨테이너 안쪽 테두리 선부터 각 자식의 첫 내용(가장 왼쪽·가장 위 `Text`나 `interactive` 노드)까지 거리가 서로 다르다(Δ > 0.5px) | 가운데·오른쪽 정렬 자식, 들여쓰기 토큰(`indent::*`)만큼 차이 나는 자식 | §4.1의 사례 |
-| L10 | `scroll-reach` | 스크롤 컨테이너를 끝까지 내렸을 때 마지막 자식의 아래가 뷰포트 아래 − 아래 패딩보다 밑에 있다. 또는 내용이 뷰포트보다 큰데 스크롤이 없다 | 없음 | `tests/chat_scroll_reachability.rs`, `ADR-0001:66` |
+| L10 | `scroll-reach` | 스크롤 컨테이너를 끝까지 내렸을 때 마지막 자식의 아래가 뷰포트 아래 − 아래 패딩보다 밑에 있다. 또는 내용이 뷰포트보다 큰데 스크롤이 없다 | 없음 | `tests/chat_scroll_reachability.rs`(삭제됨), `ADR-0001:66` |
 | L11 | `row-baseline` | `items_center` 행에서 글자 크기가 같은 `Text` 형제의 세로 중심 차이 > 1.0px | 여러 줄 글자 | 사용자 보고(글자 위치) |
 | L12 | `hit-target` | `interactive` 노드의 너비나 높이가 20px 미만 | 글자 안 링크 | 데스크톱 포인터 기준. 관측 모드로 시작 |
 | L13 | `empty-box` | 배경이나 테두리가 있는 노드의 너비나 높이가 0.5px 미만 | `Absolute` 구분선 | 0으로 눌린 영역 |
@@ -175,7 +175,7 @@ L11은 세로 중심으로 정의했다. S0에서 관측 패치가 글자 노드
 | 동작 시험 | 스크롤 도달, 전송 복구 흐름 | L10으로 옮길 수 있는 것은 옮기고, 상태 전이가 섞인 것은 남긴다 |
 
 - 옮기는 동안은 둘 다 돈다. 삭제는 "같은 결함을 갤러리가 잡는다"를 본 PR에서만 한다(시험 약화 금지).
-- 끝 상태: `LayoutProbe` 타입과 제품 코드의 `layout_probe` 필드 19개 파일, 측정용 `on_children_prepainted`를 지운다. `tests/support/send_recovery_layout.rs` 같은 기능별 프로브 시험은 L09와 갤러리 항목으로 대체한다.
+- 끝 상태: `LayoutProbe` 타입과 제품 코드의 `layout_probe` 필드 19개 파일, 측정용 `on_children_prepainted`를 지운다. `tests/support/send_recovery_layout.rs`(삭제됨) 같은 기능별 프로브 시험은 L09와 갤러리 항목으로 대체한다.
 
 ## 4. 디자인 값 단일 출처
 

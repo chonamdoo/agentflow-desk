@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, MobileScope, NetworkAddressKind, NetworkListeningMode, TailscaleStatus,
+    DeskClient, DeskConfig, MobileScope, NetworkAddressKind, NetworkListeningMode,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, Render, Styled,
@@ -17,8 +18,8 @@ use gpui::{
 };
 
 use crate::mobile_pairing_view::{
-    MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView, PairingIssuance,
-    parse_rfc3339_unix_secs,
+    IssuanceSource, MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
+    PairingIssuance, parse_rfc3339_unix_secs,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -51,7 +52,7 @@ fn finish_if_all_done(
         let failures = all_failures.borrow();
         if failures.is_empty() {
             println!(
-                "mobile_pairing_layout: all 42 CoreText/Taffy checks and real Tailscale-enable click path passed"
+                "mobile_pairing_layout: real-server simulator & Tailscale pairing journey and stale req_gen QR guard passed"
             );
             std::process::exit(0);
         } else {
@@ -166,6 +167,8 @@ fn run_real_server_simulator_and_tailscale_journey(
         ));
     }
 
+    let toggle_calls: Arc<Mutex<Vec<(bool, MobileScope, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let toggle_calls_hook = Arc::clone(&toggle_calls);
     let sim_calls: Arc<Mutex<Vec<(MobileScope, bool, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let sim_calls_hook = Arc::clone(&sim_calls);
     let sim_measured: Rc<RefCell<Option<MobilePairingMeasuredBounds>>> =
@@ -175,11 +178,17 @@ fn run_real_server_simulator_and_tailscale_journey(
     let sim_view = cx.new(|cx| {
         let mut v = MobilePairingView::new(cx, noop_callbacks());
         v.now_override_secs = Some(fixed_live_now_secs());
+        v.tailscale_request_gen = 1;
         v.layout_observer = Some(Rc::new(move |snap| {
             *sim_measured_hook.borrow_mut() = Some(snap);
         }));
         v.set_scoped_callbacks(
-            Arc::new(|_, _, _| {}),
+            Arc::new(move |enabled, scope, req_gen| {
+                toggle_calls_hook
+                    .lock()
+                    .expect("lock")
+                    .push((enabled, scope, req_gen));
+            }),
             Arc::new(move |scope, allow_loopback, req_gen| {
                 sim_calls_hook
                     .lock()
@@ -251,7 +260,50 @@ fn run_real_server_simulator_and_tailscale_journey(
         ));
     }
 
-    let (ts_on, net_on) = rt.block_on(async {
+    let toggle_click = sim_snap
+        .tailscale_toggle_click
+        .expect("tailscale-toggle-btn click handler must be wired when !ts_enabled");
+    sim_view.update(cx, |v, cx| toggle_click(v, cx));
+
+    let toggle_req = toggle_calls.lock().expect("toggle_calls").last().copied();
+    let Some((enabled_arg, scope_arg, req_gen)) = toggle_req else {
+        return Some("tailscale-toggle-btn click did not invoke toggle callback".to_string());
+    };
+    if !enabled_arg || scope_arg != MobileScope::MobileStandard || req_gen < 2 {
+        return Some(format!(
+            "unexpected tailscale-toggle-btn args: enabled={enabled_arg} scope={scope_arg:?} req_gen={req_gen}"
+        ));
+    }
+
+    let stale_gen = req_gen.saturating_sub(1);
+    sim_view.update(cx, |v, cx| {
+        v.apply_tailscale_pair_with_gen(
+            stale_gen,
+            Ok(TailscalePairResponse {
+                pair_id: "pair-stale".to_string(),
+                code: "afp_stale".to_string(),
+                pair_uri: Some(
+                    "agentflow://pair?host=https%3A%2F%2Fstale.tailnet.ts.net&code=afp_stale&env=env-stale&version=0.1.0&scope=mobile%3Astandard&expiresAt=1796083199000"
+                        .to_string(),
+                ),
+                scope: MobileScope::MobileStandard,
+                host: "stale.tailnet.ts.net".to_string(),
+                expires_at: FIXED_EXPIRES_AT.to_string(),
+                ok: Some(true),
+                enabled: Some(true),
+                ..TailscalePairResponse::default()
+            }),
+            cx,
+        );
+    });
+    if matches!(
+        &sim_view.read(cx).active_issuance,
+        Some(PairingIssuance::Scannable(active)) if active.source == IssuanceSource::Tailscale
+    ) {
+        return Some("stale req_gen Tailscale QR was not rejected".to_string());
+    }
+
+    let (ts_on, net_on, ts_pair) = rt.block_on(async {
         let ts = client
             .enable_tailscale(None)
             .await
@@ -260,7 +312,14 @@ fn run_real_server_simulator_and_tailscale_journey(
             .get_network_status()
             .await
             .expect("get_network_status after enable");
-        (ts, net)
+        let pair = client
+            .pair_tailscale(&TailscalePairRequest {
+                label: None,
+                scope: scope_arg,
+            })
+            .await
+            .expect("pair_tailscale after enable");
+        (ts, net, pair)
     });
     if !ts_on.enabled
         || net_on.listening != NetworkListeningMode::Network
@@ -271,11 +330,26 @@ fn run_real_server_simulator_and_tailscale_journey(
             "expected Network listening + 2 addresses after tailscale enable, got ts={ts_on:?} net={net_on:?}"
         ));
     }
+    let Some(expected_pair_uri) = ts_pair.pair_uri.clone() else {
+        return Some("real server pair_tailscale response omitted pair_uri".to_string());
+    };
     sim_view.update(cx, |v, cx| {
-        v.apply_network_state(net_on, Some(ts_on), None, Some(probe_off), cx);
+        v.apply_network_state(net_on, Some(ts_on.clone()), None, Some(probe_off), cx);
+        v.apply_tailscale_status_with_gen(req_gen, true, Ok(ts_on), cx);
+        v.apply_tailscale_pair_with_gen(req_gen, Ok(ts_pair), cx);
     });
     if sim_view.read(cx).network.addresses.len() != 2 {
         return Some("MobilePairingView did not retain live VPN address".to_string());
+    }
+    match &sim_view.read(cx).active_issuance {
+        Some(PairingIssuance::Scannable(active))
+            if active.source == IssuanceSource::Tailscale
+                && active.pair_uri == expected_pair_uri => {}
+        other => {
+            return Some(format!(
+                "current req_gen Tailscale QR was not accepted: {other:?}"
+            ));
+        }
     }
 
     None
