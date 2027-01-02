@@ -5819,7 +5819,7 @@ for raw in sys.stdin:
         &err_turn_id,
         "tapp-orphan-302",
         &chrono::Utc::now().to_rfc3339(),
-        false,
+        || false,
     )
     .expect("seed orphan");
     fs::write(&trigger_err, "go").expect("write trigger err");
@@ -5851,7 +5851,7 @@ for raw in sys.stdin:
     let turn_err_id = snap["turns"][0]["id"].as_str().expect("turn id");
     for tid in [turn_err_id, "turn-missing-row"] {
         assert!(matches!(
-            seed_attempt_approval(&db, &sid_err, tid, "late", &now, false),
+            seed_attempt_approval(&db, &sid_err, tid, "late", &now, || false),
             Err(af_desk_db::DbError::Conflict {
                 code: "turn_not_active",
                 ..
@@ -5956,7 +5956,7 @@ fn seed_attempt_approval(
     tid: &str,
     id: &str,
     now: &str,
-    closed: bool,
+    is_closed: impl FnOnce() -> bool,
 ) -> Result<(), af_desk_db::DbError> {
     let input = json!({"command":"echo demo"});
     let hash = af_desk_db::compute_tool_action_hash(sid, tid, "agy", id, "Bash", &input);
@@ -5975,7 +5975,7 @@ fn seed_attempt_approval(
             created_at: now,
             expires_at: &(chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339(),
         },
-        || closed,
+        is_closed,
     )
     .map(|_| ())
 }
@@ -6072,11 +6072,34 @@ async fn recovery_preserves_same_time_and_backdated_retry_and_rejects_failed_com
         })?;
         Ok(row.inbox_id)
     };
-    seed_attempt_approval(&db, &sid, tid, "old", &stamp, false).unwrap();
+    let locker = af_desk_db::rusqlite::Connection::open(fx.data_dir.join("agentflow.db")).unwrap();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ctx.for_attempt(ctx.redact_for_record.clone())
+        .close_and_expire("process_exited", Some(tx))
+        .await
+        .unwrap();
+    assert!(
+        rx.try_recv()
+            .expect("empty snapshot must not wait for a writer")
+    );
+    locker.execute_batch("ROLLBACK").unwrap();
+
     let old_q = question("old-q", &stamp, false).unwrap();
+    seed_attempt_approval(&db, &sid, tid, "old", &stamp, || {
+        assert!(!ctx.attempt.is_closed());
+        ctx.attempt.mark_closed();
+        false
+    })
+    .unwrap();
+    assert!(ctx.attempt.is_closed());
+    assert_eq!(
+        db.get_session_tool_approval("old").unwrap().unwrap().status,
+        "pending"
+    );
     ctx.attempt.close(&db, &sid, tid).unwrap();
     assert!(matches!(
-        seed_attempt_approval(&db, &sid, tid, "late", &stamp, ctx.attempt.is_closed()),
+        seed_attempt_approval(&db, &sid, tid, "late", &stamp, || ctx.attempt.is_closed()),
         Err(af_desk_db::DbError::Conflict {
             code: "turn_not_active",
             ..
@@ -6097,10 +6120,9 @@ async fn recovery_preserves_same_time_and_backdated_retry_and_rejects_failed_com
             (now - chrono::Duration::minutes(1)).to_rfc3339(),
         ),
     ] {
-        seed_attempt_approval(&db, &sid, tid, id, &ts, false).unwrap();
+        seed_attempt_approval(&db, &sid, tid, id, &ts, || false).unwrap();
         retry_rows.push((id, question(&format!("{id}-q"), &ts, false).unwrap()));
     }
-    let locker = af_desk_db::rusqlite::Connection::open(fx.data_dir.join("agentflow.db")).unwrap();
     let (cancelled, tx) = stopped_fixture_turn(&fx, &sid, tid);
     locker.execute_batch("BEGIN IMMEDIATE").unwrap();
     ctx.clone()
@@ -6159,6 +6181,59 @@ async fn recovery_preserves_same_time_and_backdated_retry_and_rejects_failed_com
         "a dropped sender must not confirm stop"
     );
     drop(locker);
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_while_waiting_workspace_confirms_without_cli_attempt() {
+    let stage = temp_dir("stop-wait-workspace-stage");
+    let bin = stage.join("agy");
+    write_fake_agy_acp_parallel_script(&bin);
+    let fx = ApprovalFixture::start("stop-wait-workspace", bin, None).await;
+    let lease =
+        af_desk_server::workspace_isolation::acquire_workspace_write_lease(&fx.workspace).await;
+    let mut events = fx.server.state().batch4_state.subscribe_ephemeral();
+    for via_http in [false, true] {
+        let sid = fx.create_supervised_session("agy").await;
+        fx.send_message(&sid, "wait for workspace").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.session_id.as_deref() == Some(sid.as_str())
+                    && event.payload["phase"] == "waiting_workspace"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn must reach workspace wait");
+        if via_http {
+            let (status, body) = send_json(
+                fx.port,
+                "POST",
+                &format!("/api/sessions/{sid}/interrupt"),
+                None,
+                Some(TEST_TOKEN),
+                Some(&json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.get("stopping").is_none(), "{body}");
+        } else {
+            let cancelled = af_desk_server::session_runner::stop_active_turn(
+                &fx.server.batch3_state().session,
+                &sid,
+            )
+            .expect("registered workspace waiter");
+            assert!(
+                cancelled.cli_settled().await,
+                "workspace wait cancelled before CLI start"
+            );
+        }
+    }
+    drop(lease);
     fx.finish().await;
     fs::remove_dir_all(stage).unwrap();
 }

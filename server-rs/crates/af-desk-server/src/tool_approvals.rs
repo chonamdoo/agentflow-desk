@@ -1157,6 +1157,7 @@ impl TurnToolApprovalContext {
         let (approvals, questions) = run_db(&self.db, move |db| {
             let now = Utc::now().to_rfc3339();
             let approvals = match &target {
+                Expiry::All if !ctx.attempt.has_pending_approvals() => Ok(Vec::new()),
                 Expiry::All => db.expire_pending_session_tool_approvals_for_turn_matching(
                     &ctx.session_id,
                     &ctx.turn_id,
@@ -1173,7 +1174,12 @@ impl TurnToolApprovalContext {
                 .map(|row| row.into_iter().collect()),
                 Expiry::Question(_) => Ok(Vec::new()),
             };
+            let approvals = match approvals {
+                Err(err) if transient_busy(&err) => return Err(err),
+                other => other,
+            };
             let questions = match &target {
+                Expiry::All if !ctx.attempt.has_pending_questions() => Ok(Vec::new()),
                 Expiry::Approval(..) => Ok(Vec::new()),
                 Expiry::All | Expiry::Question(_) => db.expire_live_session_questions_matching(
                     &ctx.session_id,
@@ -1206,8 +1212,8 @@ impl TurnToolApprovalContext {
         if changed {
             sync_db_events_and_notify(&self.db, &self.realtime).await;
         }
-        approvals?;
         questions?;
+        approvals?;
         Ok(())
     }
 

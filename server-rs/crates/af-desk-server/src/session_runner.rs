@@ -9846,7 +9846,37 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     });
 }
 
-type CliSettledSignal = Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>;
+type CliSettledSignal = std::sync::Mutex<Option<TurnSettlement>>;
+
+struct TurnSettlement {
+    tx: oneshot::Sender<bool>,
+    cleanups: Vec<oneshot::Receiver<bool>>,
+}
+
+impl TurnSettlement {
+    fn track_cleanup(&mut self) -> oneshot::Sender<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cleanups.push(rx);
+        tx
+    }
+
+    fn hand_off(mut self) -> oneshot::Sender<bool> {
+        if self.cleanups.is_empty() {
+            return self.tx;
+        }
+        let tx = self.track_cleanup();
+        tokio::spawn(self.reply());
+        tx
+    }
+
+    async fn reply(self) {
+        let mut settled = true;
+        for cleanup in self.cleanups {
+            settled &= matches!(cleanup.await, Ok(true));
+        }
+        let _ = self.tx.send(settled);
+    }
+}
 
 struct GatedSessionAttemptCtx<'a> {
     cli_settled: &'a CliSettledSignal,
@@ -10417,10 +10447,17 @@ async fn run_gated_session_turn_attempt(
             .cli_settled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .take()
+            .map(TurnSettlement::hand_off);
         approval_guard.finish("turn_cancelled", settled).await;
     } else {
-        approval_guard.finish("process_exited", None).await;
+        let cleanup = ctx
+            .cli_settled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .map(TurnSettlement::track_cleanup);
+        approval_guard.finish("process_exited", cleanup).await;
     }
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
@@ -12462,7 +12499,7 @@ pub fn spawn_session_turn_holding_workspace(
         keep_turn_rights_until_start(&params, provenance);
     }
 
-    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<bool>();
     {
@@ -12559,12 +12596,18 @@ pub fn spawn_session_turn_holding_workspace(
         );
         let (db, realtime) = (params.db, params.realtime);
         tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+        let _ = cli_settled_tx.send(true);
         return;
     }
 
-    tokio::spawn(async move {
-        let _done_tx = done_tx;
-        let cli_settled: CliSettledSignal = Arc::new(std::sync::Mutex::new(Some(cli_settled_tx)));
+    async fn run_registered_turn(
+        params: SpawnTurnParams,
+        provenance: crate::policy_shadow::TurnProvenance,
+        held_workspace: Option<crate::workspace_isolation::WorkspaceWriteLease>,
+        authorized_estop_epoch: i64,
+        mut cancel_rx: oneshot::Receiver<()>,
+        cli_settled: &CliSettledSignal,
+    ) {
         let SpawnTurnParams {
             db,
             state,
@@ -14771,7 +14814,7 @@ pub fn spawn_session_turn_holding_workspace(
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let first_prefix_sha256 = prefix_sha256.clone();
         let attempt_ctx = GatedSessionAttemptCtx {
-            cli_settled: &cli_settled,
+            cli_settled,
             db: &db,
             state: &state,
             realtime: &realtime,
@@ -17729,6 +17772,29 @@ pub fn spawn_session_turn_holding_workspace(
         }
         if !has_active_turn(&state, &session.id) {
             drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+        }
+    }
+
+    tokio::spawn(async move {
+        let _done_tx = done_tx;
+        let cli_settled = std::sync::Mutex::new(Some(TurnSettlement {
+            tx: cli_settled_tx,
+            cleanups: Vec::new(),
+        }));
+        run_registered_turn(
+            params,
+            provenance,
+            held_workspace,
+            authorized_estop_epoch,
+            cancel_rx,
+            &cli_settled,
+        )
+        .await;
+        if let Some(settlement) = cli_settled
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            settlement.reply().await;
         }
     });
 }

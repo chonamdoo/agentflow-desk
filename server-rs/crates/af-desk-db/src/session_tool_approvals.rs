@@ -45,6 +45,14 @@ impl ApprovalAttempt {
         })
     }
 
+    pub fn has_pending_approvals(&self) -> bool {
+        self.pending.get().is_none_or(|p| !p.approvals.is_empty())
+    }
+
+    pub fn has_pending_questions(&self) -> bool {
+        self.pending.get().is_none_or(|p| !p.questions.is_empty())
+    }
+
     pub fn includes_approval(&self, id: &str) -> bool {
         !self.is_closed() || self.pending.get().is_some_and(|p| p.approvals.contains(id))
     }
