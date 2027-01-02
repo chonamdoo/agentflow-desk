@@ -4164,9 +4164,7 @@ public struct ProjectSessionView: View {
                         && (hostMode == nil || hostMode == .normal)
                         && !isDisconnected(state: liveState)
                         && currentSession?.isArchived != true
-                    let parentTurnActive = liveState.isTurnInFlight
-                        || liveState.isSending
-                        || (liveState.session == nil && cachedSession?.isActiveTurn == true)
+                    let parentTurnActive = liveState.isTurnInFlight || liveState.isSending
                     OverviewAgentsSheet(
                         agentsModel: threadOverviewModel.agentsViewModel,
                         isAvailableNow: { projectsStore?.state.serverCapabilities.supportsSessionAgents == true },

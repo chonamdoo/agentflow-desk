@@ -305,6 +305,9 @@ final class SubagentStopRealServerTests: XCTestCase {
             let disabledProviders = ProviderDirectory([
                 ProviderEntry(id: ProviderId("claude"), displayName: "Claude", subagentStop: false)
             ], isReceived: true)
+            let unknownProviders = ProviderDirectory([
+                ProviderEntry(id: ProviderId("claude"), displayName: "Claude", subagentStop: nil)
+            ], isReceived: true)
             XCTAssertEqual(
                 OverviewAgentsSheet.resolveStoppableControlItemId(
                     for: child1Agent,
@@ -327,6 +330,20 @@ final class SubagentStopRealServerTests: XCTestCase {
                     sessionState: liveSessionState,
                     fallbackProvider: "claude",
                     providers: disabledProviders,
+                    sessionScope: .standard,
+                    estopActive: false,
+                    hostMode: .normal,
+                    connectionAllowsControl: true,
+                    parentTurnActive: true
+                )
+            )
+            XCTAssertNil(
+                OverviewAgentsSheet.resolveStoppableControlItemId(
+                    for: child1Agent,
+                    activeSessionId: sessionId,
+                    sessionState: liveSessionState,
+                    fallbackProvider: "claude",
+                    providers: unknownProviders,
                     sessionScope: .standard,
                     estopActive: false,
                     hostMode: .normal,

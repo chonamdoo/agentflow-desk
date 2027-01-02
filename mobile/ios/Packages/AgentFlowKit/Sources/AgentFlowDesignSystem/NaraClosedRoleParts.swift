@@ -337,6 +337,8 @@ public struct NaraConfirmDangerModel: Identifiable, Sendable, Equatable {
 
 public struct NaraConfirmDangerView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @AccessibilityFocusState private var cancelFocused: Bool
+    @State private var initialFocusApplied = false
     private let model: NaraConfirmDangerModel
     private let onConfirm: () -> Void
     private let onCancel: () -> Void
@@ -378,6 +380,11 @@ public struct NaraConfirmDangerView: View {
         .naraDialogSurface(scheme: colorScheme)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-confirm-danger-\(model.id)")
+        .onAppear {
+            guard !initialFocusApplied else { return }
+            initialFocusApplied = true
+            cancelFocused = true
+        }
     }
 
     @ViewBuilder
@@ -432,6 +439,7 @@ public struct NaraConfirmDangerView: View {
         Button(model.cancelLabel, action: onCancel)
             .buttonStyle(SurfaceSecondaryButtonStyle())
             .keyboardShortcut(.cancelAction)
+            .accessibilityFocused($cancelFocused)
             .accessibilityIdentifier(model.cancelIdentifier)
     }
 }

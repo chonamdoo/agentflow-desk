@@ -974,7 +974,7 @@ struct OverviewRightPanelView: View {
                     && matchedSession?.isArchived != true
                 let sessionState = stores.projectSession.state
                 let parentTurnActive = sessionState.sessionId == activeSession.sessionId
-                    && (sessionState.isTurnInFlight || sessionState.isSending || matchedSession?.isActiveTurn == true)
+                    && (sessionState.isTurnInFlight || sessionState.isSending)
                 OverviewAgentsSheet(
                     agentsModel: model.agentsViewModel,
                     isAvailableNow: { stores.projects.state.serverCapabilities.supportsSessionAgents },
@@ -1998,7 +1998,7 @@ struct OverviewAgentsSheet: View {
             return nil
         }
         let providerKey = agent.provider ?? fallbackProvider
-        guard providers.entry(providerKey)?.subagentStop != false else {
+        guard providers.entry(providerKey)?.subagentStop == true else {
             return nil
         }
         guard let matchedId = SessionAgentTargetResolver.resolveTeammateSubagentId(

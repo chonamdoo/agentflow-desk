@@ -2125,9 +2125,56 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 accept: "application/json",
                 classifySessionRead: true
             ).data
-            let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+            let snapshotDto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
                 try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
             }
+            var mergedQueuedMessages = snapshotDto.queuedMessages
+            if mergedQueuedMessages == nil {
+                do {
+                    let queueResponse: QueueMutationResponseDTO = try await apiClient.get(
+                        baseURL: pinned.profile.baseURL,
+                        path: "/api/sessions/\(encodedSession)/queue",
+                        bearerToken: pinned.token
+                    )
+                    mergedQueuedMessages = queueResponse.messages
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch DomainError.unauthorized {
+                    throw DomainError.unauthorized
+                } catch {
+                    mergedQueuedMessages = snapshotDto.queuedMessages
+                }
+            }
+            var mergedWorkTasks = snapshotDto.workTasks
+            let sessionRole = snapshotDto.session?.role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hasParentSession = snapshotDto.session?.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if mergedWorkTasks == nil,
+               sessionRole == "pm" || hasParentSession {
+                do {
+                    mergedWorkTasks = try await apiClient.get(
+                        baseURL: pinned.profile.baseURL,
+                        path: "/api/sessions/\(encodedSession)/work-tasks",
+                        bearerToken: pinned.token
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch DomainError.unauthorized {
+                    throw DomainError.unauthorized
+                } catch {
+                    mergedWorkTasks = nil
+                }
+            }
+            let dto = SessionDetailResponseDTO(
+                session: snapshotDto.session,
+                items: snapshotDto.items,
+                turns: snapshotDto.turns,
+                queuedMessages: mergedQueuedMessages,
+                activeTodoPlan: snapshotDto.activeTodoPlan,
+                turnTiming: snapshotDto.turnTiming,
+                workTasks: mergedWorkTasks,
+                hasMoreTurns: snapshotDto.hasMoreTurns,
+                earlierTurns: snapshotDto.earlierTurns
+            )
             let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
             guard let afRun = detail.session.afRun, !afRun.isEmpty else {
                 return detail.resolvingCardState(session: detail.session, isResolved: detail.session.linkedCardState != nil)

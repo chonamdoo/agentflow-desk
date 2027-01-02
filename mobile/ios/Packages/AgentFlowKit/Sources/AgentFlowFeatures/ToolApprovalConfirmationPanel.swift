@@ -2,16 +2,7 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
-struct ToolApprovalConfirmationFrameKey: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
-    }
-}
-
 struct ToolApprovalConfirmationPanel: View {
-    static let safeAreaFrameId = "tool-approval-safe-area"
     static let approveId = "tool-approval-confirm"
     static let cancelId = "tool-approval-cancel"
 
@@ -57,14 +48,11 @@ struct ToolApprovalConfirmationPanel: View {
                     onConfirm: onApprove,
                     onCancel: onCancel
                 )
-                .frame(maxWidth: 480, maxHeight: geometry.size.height * 0.88)
+                .frame(maxWidth: 480, maxHeight: geometry.size.height * 0.88, alignment: .bottom)
                 .padding(.horizontal, AgentFlowSpace.u3)
                 .padding(.bottom, bottomPadding)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .transformPreference(ToolApprovalConfirmationFrameKey.self) { frames in
-                frames[Self.safeAreaFrameId] = geometry.frame(in: .global)
-            }
         }
         .tint(palette.ring)
         .accessibilityAddTraits(.isModal)
