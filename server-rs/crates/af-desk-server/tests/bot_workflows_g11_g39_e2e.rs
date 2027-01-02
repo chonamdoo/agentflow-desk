@@ -12795,7 +12795,10 @@ cat '{}'
     let write = json!({"kind":"file","stepName":"save","mode":"write","relPath":"checked.md","contentFromStateKey":"input","outputKey":"saved"});
     let ai =
         json!({"kind":"ai","stepName":"draft","goalPrompt":"Draft a link","outputKey":"article"});
+    let delegate = json!({"kind":"delegate_af","stepName":"delegate","repoId":"repo-u18","taskSummary":"Publish report","outputKey":"delegated"});
     for (trigger, steps) in [
+        (json!({"type":"manual"}), json!([repair, delegate])),
+        (json!({"type":"manual"}), json!([code, ai, delegate])),
         (json!({"type":"manual"}), json!([repair, write])),
         (json!({"type":"manual"}), json!([code, ai, write])),
         (json!({"type":"schedule","cron":"0 9 * * *"}), json!([code])),
@@ -13049,6 +13052,27 @@ cat '{}'
             .matches("Repair only the broken")
             .count()
     };
+    let partial = format!("{fixed} {original}");
+    let tampered = format!("{} {fixed}", fixed.replace("invalid/", "invalid/other"));
+    let (st, res) = h.req(Method::POST, &trial, Some(json!({
+        "source":{"kind":"definition","steps":[repair]},
+        "initialState":{"input":format!("{original} {original}")},
+        "stubs":{"repair":{
+            "statuses":{"https://broken.invalid/":404,"https://fixed.invalid/":200,"https://fixed.invalid/other":200},
+            "attempts":[partial,tampered]
+        }}
+    }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["trial"]["reasonCode"], "invariant_violation", "{res}");
+    assert!(res["trial"]["verifiedTrialReceipt"].is_null());
+    respond(&tampered);
+    let before = count();
+    let (st, res) = h.req(Method::POST, &run(&wid), input(&partial)).await;
+    assert_eq!(st, StatusCode::CREATED, "{res}");
+    let rid = res["workflowRun"]["workflowRunId"].as_str().unwrap();
+    let trace = wait_workflow_status(&h, rid, "NEEDS_YOU").await;
+    assert!(trace.to_string().contains("invariant_violation"), "{trace}");
+    assert_eq!(count(), before + 1);
     for (proposal, reason, attempts) in [
         ("Read", "invariant_violation", 1),
         (

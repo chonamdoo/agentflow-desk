@@ -112,6 +112,7 @@ fn document(body: &str) -> Result<Document<'_>, &'static str> {
 
 pub(crate) struct Check<'a> {
     original: Document<'a>,
+    healthy: Vec<Option<String>>,
     pub body: &'a str,
     limit: Option<usize>,
     calls: usize,
@@ -138,8 +139,10 @@ impl<'a> Check<'a> {
             .get(step["sourceStateKey"].as_str().unwrap_or("input"))
             .and_then(Value::as_str)
             .ok_or(ERROR)?;
+        let original = document(body)?;
         Ok(Self {
-            original: document(body)?,
+            healthy: vec![None; original.links.len()],
+            original,
             body,
             limit,
             calls: 0,
@@ -151,10 +154,32 @@ impl<'a> Check<'a> {
             return Err(ERROR);
         }
         let doc = document(body).map_err(|_| INVARIANT)?;
-        if doc.links.len() != self.original.links.len() || doc.outside != self.original.outside {
+        if doc.links.len() != self.original.links.len()
+            || doc.outside != self.original.outside
+            || self
+                .healthy
+                .iter()
+                .zip(&doc.links)
+                .any(|(prior, &next)| prior.as_deref().is_some_and(|raw| raw != next))
+        {
             return Err(INVARIANT);
         }
         Ok(doc.links)
+    }
+
+    pub fn record_status(
+        &mut self,
+        index: usize,
+        raw: &str,
+        status: u16,
+    ) -> Result<bool, &'static str> {
+        let broken = match status {
+            200..=299 => false,
+            404 | 410 => true,
+            _ => return Err(ERROR),
+        };
+        self.healthy[index] = (!broken).then(|| raw.to_owned());
+        Ok(broken)
     }
 
     pub fn result(&mut self, body: &str, broken: &[&str]) -> Result<Option<Value>, &'static str> {
@@ -179,14 +204,6 @@ impl<'a> Check<'a> {
     }
 }
 
-pub(crate) fn broken(status: u16) -> Result<bool, &'static str> {
-    match status {
-        200..=299 => Ok(false),
-        404 | 410 => Ok(true),
-        _ => Err(ERROR),
-    }
-}
-
 pub(super) fn simulate(
     step: &Value,
     state: &Map<String, Value>,
@@ -196,12 +213,12 @@ pub(super) fn simulate(
     let mut body = check.body;
     loop {
         let mut bad = Vec::new();
-        for raw in check.targets(body)? {
+        for (index, raw) in check.targets(body)?.into_iter().enumerate() {
             let status = stub["statuses"][raw]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .ok_or(ERROR)?;
-            if broken(status)? {
+            if check.record_status(index, raw, status)? {
                 bad.push(raw);
             }
         }

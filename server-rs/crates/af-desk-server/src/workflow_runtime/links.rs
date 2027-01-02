@@ -7,7 +7,7 @@ use super::bounded_repair;
 use super::model::check_link_scope;
 use super::types::{WorkflowStepExecutionRequest, WorkflowStepResult, WorkflowStepRunError};
 use crate::bot_chat_runner::BotChatRuntime;
-use crate::workflow_trial::links::{Check, ERROR, broken};
+use crate::workflow_trial::links::{Check, ERROR};
 
 async fn execute(
     rt: &BotChatRuntime,
@@ -30,7 +30,7 @@ async fn execute(
             let mut failures = Vec::new();
             for (index, raw) in targets.into_iter().enumerate() {
                 let response = status(rt, raw, &guard).await?;
-                if broken(response)? {
+                if check.record_status(index, raw, response)? {
                     bad.push(raw);
                     failures.push(json!({"link":index+1,"status":response}));
                 }

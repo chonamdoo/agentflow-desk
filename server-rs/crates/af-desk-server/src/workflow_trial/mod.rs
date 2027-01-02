@@ -408,6 +408,7 @@ pub fn run_trial(
                     }
                     Ok(("assumed", json!({ "assumed": true, "modelCalls": 0 })))
                 }
+                "delegate_af" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
                 "delegate_af" => {
                     let repo = jstr(step, "repoId");
                     if delegate_scope.as_ref().is_some_and(|s| !s.contains(repo)) {
