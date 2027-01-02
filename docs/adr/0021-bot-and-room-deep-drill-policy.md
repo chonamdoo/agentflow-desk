@@ -43,7 +43,7 @@
 ### 2.3 엣지 케이스 정책 6가지
 
 1. **스케줄·자동화 전용 봇 그룹 초대 차단**
-   - `kind ∈ {schedule, scheduler, routine, automation, watch}`, 스케줄/감시 전용 `slug`/`originTemplateId`/`role`, 또는 `state ∈ {archived, estopped}` 봇은 `roomEligible = false`로 분류한다.
+   - `kind ∈ {schedule, scheduler, routine, automation, watch}`, 스케줄/감시 전용 `slug`/`originTemplateId`/`role`, 또는 `state == archived` 봇은 `roomEligible = false`로 분류한다 *(과거 `estopped` 상태는 `#5237`·`ADR-0035 §11`으로 전역 E-Stop이 폐기되며 1회성 이행 시 `paused`로 전환된다)*.
    - 서버(`server-rs/crates/af-desk-db/src/rooms.rs`의 `validate_room_members_tx`)는 `roomEligible == false` 봇이 멤버에 포함되면 `400 room_member_not_eligible`로 거부하고, Mac GPUI·Android·iOS 그룹 멤버 선택 UI에서도 제외한다.
    - 일반 대화형 봇에 루틴이 1~2개 연결된 경우는 그룹 초대를 허용하되 스케줄 실행과 그룹 턴을 독립 유지한다.
 2. **체인당 2-pass 총량 상한 = 1회**
@@ -55,7 +55,7 @@
    - `딥 드릴 ON` + `@특정봇`: Hop 0 1회 정제 후 멘션된 그 1명에게만 정제 프롬프트를 전달한다(`targeted_single` 유지).
    - `딥 드릴 OFF` + `@딥드릴`: 멘션된 1명이 2-pass 수행 후 종료한다.
 5. **실행 중 멤버 상태 변화 방어**
-   - `archived`/`estopped` 봇은 초대 단계에서 차단하며, 체인 진행 중 정지·인증 오류는 방 전체를 깨지 않고 안전 종료/안내를 남긴다.
+   - `archived` 봇은 초대 단계에서 차단하며(레거시 `estopped` 상태는 `#5237`·`ADR-0035 §11` 이행 시 `paused`로 전환), 체인 진행 중 정지·인증 오류는 방 전체를 깨지 않고 안전 종료/안내를 남긴다.
 6. **재귀 딥드릴 차단**
    - `chain_deep_drill_used == true` 상태에서는 동일 체인 내 후속 홉의 2-pass 재진입을 차단한다.
 

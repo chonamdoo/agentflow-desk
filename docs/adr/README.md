@@ -17,7 +17,7 @@
 | [0011](0011-agy-routing-through-per-turn-desk-mcp-tools.md) | agy 봇의 위임·룸 전달은 턴마다 여는 Desk MCP 도구로만 받는다 | accepted (2026-12-05, `proposed`에서 변경) | agy 패스의 위임·룸 전달을 응답 태그가 아닌 Desk MCP 도구 호출로 받는다 | — |
 | [0012](0012-unified-agent-instructions-and-workspace-permission-defaults.md) | AgentFlow 단일 공통 지침(`INSTRUCTIONS.md`) SSOT 및 워크스페이스 권한 기본값(옵션 1) | accepted | 공통 지침 파일 하나와 워크스페이스 권한 기본값 | "매 턴 system 주입" 문구는 0015가 개정 |
 | [0013](0013-provider-adapter-interface-and-registry.md) | 프로바이더는 정적 레지스트리와 계약 어댑터로만 추가한다 | accepted | 프로바이더 추가 경로를 정적 레지스트리와 어댑터로 한정 | — |
-| [0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) | 선언형 아키텍처·개발패턴 CI 자동 검증 (`af-arch-lint`) | accepted | 아키텍처 규칙을 선언하고 `af-arch-lint`로 검사 | — |
+| [0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) | 선언형 아키텍처·개발패턴 CI 자동 검증 (`af-arch-lint`) | accepted | 이 저장소 자체 정적 검사·독립 CLI 전용(사용자 프로젝트 자동 제안·생성 폐기, `PR #4969`) | — |
 | [0015](0015-prompt-cache-and-context.md) | 프롬프트는 정적 층과 턴 층으로 나누고, 전달·점유·재시드는 관측한 값으로만 판정한다 | accepted | 프롬프트 층 분리와 관측값 기반 판정 | 0009·0012의 "매 턴 system 주입" 문구 개정 |
 | [0016](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md) | PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계 | accepted | PM 봇용 읽기 전용 MCP와 Code Mode 실험 경계 | — |
 | [0017](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md) | 운영 진단 경계, 아키텍처 CI 강제, 프롬프트 캐시 위생, QA 노드 격리 및 스킬 평가 상한 | accepted | 읽기 전용 진단, CI Stage 9 아키텍처 검사, 캐시 위생, 평가 상한 | — |
