@@ -215,7 +215,7 @@ Choice A(공식 런타임 Fail-Fast + 최소 격리 호환 경계)를 채택한�
 | `reports_compaction` | `false`. agy는 CLI 알림이 없어 추정을 "추정"이라고 표시한다(`#5008`). 그때 참·거짓을 "CLI가 알림", "추정이라고 표시함", "없음" 세 값으로 바꾸고 "없음"만 닫힌 값으로 본다. 추정만으로 `true`를 쓰지 않는다. `response_style_delivery`가 `true`를 믿고 응답 방식을 다시 보내지 않기 때문이다 |
 | `cli_sync`, `skills.user_dir`, `skills.project_dir`, `skills.subagent_dir` | `None` |
 | `config_root` | `None`. 앱에서 설정 파일을 보거나 고치지 못한다 |
-| `skill_transport` | `Host` |
+| `skills_mcp` | 선택형 스킬 조회가 꺼져 있거나 전송 방식이 `Host`다. 결과 제출과 별도로 판정한다 |
 | `session_work_tools_mcp`, `todo_scoped_mcp` | 세션별 작업 도구, 할 일 도구를 MCP로 붙이지 못한다 |
 
 **한도 조회와 제거 조건(`#5009`).** 계정 행, 조직, 인증 세대 확인과 무효화는 Class A다. Claude의 `LastTurnObserved`는 대화에서 받은 창을 사용한다. 새 작업 추천의 실시간 조회 대상으로 쓰지 않는다. Grok의 수동 조회 어댑터는 Class B다. `AFDESK_B_OFF=1`이면 `usage`를 실행하지 않는다. 공식 읽기 전용 명령이 인증을 갱신하지 않고 계정과 조직을 한도와 함께 반환하면 전후 `whoami` 대조와 보완 해석기를 제거한다. 그때까지 모델 목록도 수동으로만 갱신한다.

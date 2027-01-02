@@ -720,6 +720,19 @@ export function summarizeConfirmedUpdateNotice(input: {
     return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
   }
   const isKo = input.isKo ?? true;
-  const accessibleLabel = isKo ? "확인된 새 버전 업데이트 있음" : "Confirmed update available";
+  const hasApp = appVersion !== null;
+  const hasCli = toolUpdates.length > 0;
+  const accessibleLabel =
+    hasApp && hasCli
+      ? isKo
+        ? "앱과 CLI 업데이트 있음"
+        : "App and CLI updates available"
+      : hasCli
+        ? isKo
+          ? "CLI 업데이트 있음"
+          : "CLI update available"
+        : isKo
+          ? "확인된 새 버전 업데이트 있음"
+          : "Confirmed update available";
   return { hasUpdate: true, appVersion, toolUpdates, accessibleLabel };
 }

@@ -737,16 +737,12 @@ pub(super) fn read_slash_commands_for_context(
         .unwrap_or_default();
     let mut active_products = std::collections::BTreeMap::new();
     if let Ok(releases) = reviewed_releases() {
-        for release in releases {
-            if release.release.revoked
-                || release.release.purged
-                || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                || release.id.chars().any(char::is_whitespace)
-            {
+        for (key, release) in crate::agent_instructions::latest_active_product_releases(releases) {
+            if release.id.chars().any(char::is_whitespace) {
                 continue;
             }
             active_products.insert(
-                release.id.to_ascii_lowercase(),
+                key,
                 SlashCommandEntry {
                     name: release.id.clone(),
                     description: one_line_truncated(
@@ -796,36 +792,48 @@ pub(super) fn read_slash_commands_for_context(
         }
     }
     for (key, product_entry) in active_products {
-        match choices.effective_for(&key) {
+        let project_entries = project_by_slug.remove(&key);
+        let user_entries = user_by_slug.remove(&key);
+        let data_entries = data_by_slug.remove(&key);
+        let has_project = project_entries.as_ref().is_some_and(|v| !v.is_empty());
+        let has_user = user_entries.as_ref().is_some_and(|v| !v.is_empty())
+            || data_entries.as_ref().is_some_and(|v| !v.is_empty());
+        let has_collision = has_project || has_user;
+        match crate::agent_instructions::resolve_effective_skill_source(
+            &choices,
+            &key,
+            has_project,
+            has_user,
+        ) {
             crate::agent_instructions::SkillSourceChoice::Project => {
-                if let Some(entries) = project_by_slug.remove(&key) {
+                if let Some(entries) = project_entries {
                     for entry in entries {
                         push_skill(entry);
                     }
-                } else if include_bundled {
+                } else if include_bundled || has_collision {
                     push_skill(product_entry);
                 }
             }
             crate::agent_instructions::SkillSourceChoice::User => {
                 let mut pushed_override = false;
-                if let Some(entries) = user_by_slug.remove(&key) {
+                if let Some(entries) = user_entries {
                     for entry in entries {
                         push_skill(entry);
                         pushed_override = true;
                     }
                 }
-                if let Some(entries) = data_by_slug.remove(&key) {
+                if let Some(entries) = data_entries {
                     for entry in entries {
                         push_skill(entry);
                         pushed_override = true;
                     }
                 }
-                if !pushed_override && include_bundled {
+                if !pushed_override && (include_bundled || has_collision) {
                     push_skill(product_entry);
                 }
             }
             crate::agent_instructions::SkillSourceChoice::Product => {
-                if include_bundled {
+                if include_bundled || has_collision {
                     push_skill(product_entry);
                 }
             }

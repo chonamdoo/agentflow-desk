@@ -235,35 +235,42 @@ export function HostLocationRow({
             </button>
           ))}
           {remoteEncryptedAvailable && (
-            <button
-              type="button"
-              data-testid="host-switcher-remote-work-open"
-              onClick={() => {
-                setOpen(false);
-                setDetailsOpen(true);
-              }}
-              className="nara-focus-inset mt-[var(--s1u)] flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] border-t border-[var(--line)] px-[var(--s2u)] pt-[var(--s2u)] pb-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-            >
-              <span className="min-w-0 flex-1 truncate">{t("executionComputer.openDetails")}</span>
-              <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-            </button>
+            <div className="mt-[var(--s1u)] border-t border-[var(--line)] pt-[var(--s1u)]">
+              <button
+                type="button"
+                data-testid="host-switcher-remote-work-open"
+                onClick={() => {
+                  setOpen(false);
+                  setDetailsOpen(true);
+                }}
+                className="nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {t("executionComputer.openDetails")}
+                </span>
+                <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+              </button>
+            </div>
           )}
-          <button
-            type="button"
-            data-testid="host-switcher-manage"
-            onClick={() => {
-              setOpen(false);
-              void navigate({ to: "/channels" });
-            }}
+          <div
             className={cn(
-              "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
               !remoteEncryptedAvailable &&
-                "mt-[var(--s1u)] border-t border-[var(--line)] pt-[var(--s2u)]",
+                "mt-[var(--s1u)] border-t border-[var(--line)] pt-[var(--s1u)]",
             )}
           >
-            <span className="min-w-0 flex-1 truncate">{t("hostLocation.manageChannels")}</span>
-            <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-          </button>
+            <button
+              type="button"
+              data-testid="host-switcher-manage"
+              onClick={() => {
+                setOpen(false);
+                void navigate({ to: "/channels" });
+              }}
+              className="nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+            >
+              <span className="min-w-0 flex-1 truncate">{t("hostLocation.manageChannels")}</span>
+              <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+            </button>
+          </div>
         </PopoverContent>
       </Popover>
       {(remoteEncryptedAvailable || detailsOpen) && (

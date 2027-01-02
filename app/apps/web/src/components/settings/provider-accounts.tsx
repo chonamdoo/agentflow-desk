@@ -582,6 +582,7 @@ export function ProviderAccountsSettings({
   const [loginAttempt, setLoginAttempt] = useState<{
     readonly accountId: string;
     readonly seq: number;
+    readonly hostScope: string;
     readonly expectedAuthGeneration: number | null;
     readonly outcome: LoginStartOutcome | null;
     readonly error: unknown;
@@ -752,30 +753,49 @@ export function ProviderAccountsSettings({
     }
   };
 
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const hostScopeKey = `${hostInstanceId ?? ""}:${connectionPeriod}`;
+  const loginAbortRef = useRef<AbortController | null>(null);
+  const activeLoginAttempt =
+    loginAttempt && loginAttempt.hostScope === hostScopeKey ? loginAttempt : null;
+
+  const currentHostScope = () => {
+    const conn = useConnectionStore.getState();
+    return `${conn.hostInstanceId ?? ""}:${conn.connectionPeriod}`;
+  };
+
   const startLoginMutation = useMutation({
     mutationFn: async ({
       id,
       requestId,
+      signal,
     }: {
       id: string;
       requestId: string;
       seq: number;
+      startHostScope: string;
+      signal: AbortSignal;
+      cleanupHostSub: () => void;
     }): Promise<LoginStartOutcome> => {
       try {
-        const started = await client.providerAccounts.startLoginSession(id, requestId);
+        const started = await client.providerAccounts.startLoginSession(id, requestId, { signal });
         return { kind: "session", session: started };
       } catch (error) {
+        if (signal.aborted) throw error;
         if (error instanceof LegacyLoginCommandFallbackError) {
           return { kind: "legacy", command: error.command };
         }
         if (isUnsupportedLoginSessionError(error)) {
-          const info = await client.providerAccounts.loginCommand(id);
+          const info = await client.providerAccounts.loginCommand(id, { signal });
           return { kind: "legacy", command: info };
         }
         throw error;
       }
     },
-    onSuccess: (outcome, { id, requestId, seq }) => {
+    onSuccess: (outcome, { id, requestId, seq, startHostScope, signal, cleanupHostSub }) => {
+      cleanupHostSub();
+      if (signal.aborted || currentHostScope() !== startHostScope) return;
       if (pendingLoginRequestIdRef.current?.requestId === requestId) {
         pendingLoginRequestIdRef.current = null;
       }
@@ -788,26 +808,30 @@ export function ProviderAccountsSettings({
         client.providerAccounts
           .cancelLoginSession(id, outcome.session.attemptId)
           .then((ended) => {
+            if (currentHostScope() !== startHostScope) return;
             if (ended.recheckRequired) recheckAccountIdsRef.current.add(id);
           })
-          .catch((error: unknown) =>
+          .catch((error: unknown) => {
+            if (currentHostScope() !== startHostScope) return;
             toast.error(
               formatProviderAccountMutationError(error, t("providers.login.cancelFailed")),
-            ),
-          );
+            );
+          });
       }
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
-        prev && prev.accountId === id && prev.seq === seq
+        prev && prev.accountId === id && prev.seq === seq && prev.hostScope === startHostScope
           ? { ...prev, outcome, error: null }
           : prev,
       );
     },
-    onError: (error, { id, seq }) => {
+    onError: (error, { id, seq, startHostScope, signal, cleanupHostSub }) => {
+      cleanupHostSub();
       cancelledLoginSeqsRef.current.delete(seq);
+      if (signal.aborted || currentHostScope() !== startHostScope) return;
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
-        prev && prev.accountId === id && prev.seq === seq
+        prev && prev.accountId === id && prev.seq === seq && prev.hostScope === startHostScope
           ? { ...prev, outcome: null, error }
           : prev,
       );
@@ -815,7 +839,34 @@ export function ProviderAccountsSettings({
   });
 
   const handleLoginCommand = (id: string, startNew = false) => {
+    loginAbortRef.current?.abort();
+    const controller = new AbortController();
+    loginAbortRef.current = controller;
+    const startHostScope = currentHostScope();
     const seq = ++loginRequestSeqRef.current;
+    let hostUnsubbed = false;
+    const unsubHost = useConnectionStore.subscribe((next) => {
+      const nextScope = `${next.hostInstanceId ?? ""}:${next.connectionPeriod}`;
+      if (nextScope !== startHostScope) {
+        controller.abort();
+        if (!hostUnsubbed) {
+          hostUnsubbed = true;
+          unsubHost();
+        }
+        pendingLoginRequestIdRef.current = null;
+        startedLoginAccountRef.current = null;
+        cancelledLoginSeqsRef.current.clear();
+        recheckAccountIdsRef.current.clear();
+        setLoginAttempt((prev) => (prev?.hostScope === startHostScope ? null : prev));
+      }
+    });
+    const cleanupHostSub = () => {
+      if (!hostUnsubbed) {
+        hostUnsubbed = true;
+        unsubHost();
+      }
+    };
+    controller.signal.addEventListener("abort", cleanupHostSub, { once: true });
     startedLoginAccountRef.current = null;
     if (startNew) recheckAccountIdsRef.current.delete(id);
     const recheckFirst = recheckAccountIdsRef.current.has(id);
@@ -826,6 +877,7 @@ export function ProviderAccountsSettings({
     setLoginAttempt({
       accountId: id,
       seq,
+      hostScope: startHostScope,
       expectedAuthGeneration,
       outcome: null,
       error: null,
@@ -844,17 +896,26 @@ export function ProviderAccountsSettings({
       }`;
     pendingLoginRequestIdRef.current = { accountId: id, requestId };
     startedLoginAccountRef.current = id;
-    startLoginMutation.mutate({ id, requestId, seq });
+    startLoginMutation.mutate({
+      id,
+      requestId,
+      seq,
+      startHostScope,
+      signal: controller.signal,
+      cleanupHostSub,
+    });
   };
 
   const closeLogin = () => {
+    loginAbortRef.current?.abort();
+    loginAbortRef.current = null;
     loginRequestSeqRef.current += 1;
     pendingLoginRequestIdRef.current = null;
     startedLoginAccountRef.current = null;
     setLoginAttempt(null);
   };
 
-  const loginAccount = accounts.find((entry) => entry.account.id === loginAttempt?.accountId);
+  const loginAccount = accounts.find((entry) => entry.account.id === activeLoginAttempt?.accountId);
   const loginProviderId = loginAccount
     ? normalizeAccountFailoverProvider(loginAccount.account.providerKind)
     : null;
@@ -2232,30 +2293,38 @@ export function ProviderAccountsSettings({
       </Dialog>
 
       <ProviderLoginDialog
-        key={loginAttempt ? `${loginAttempt.accountId}:${loginAttempt.seq}` : "closed"}
-        accountId={loginAttempt?.accountId ?? null}
+        key={
+          activeLoginAttempt
+            ? `${hostScopeKey}:${activeLoginAttempt.accountId}:${activeLoginAttempt.seq}`
+            : "closed"
+        }
+        accountId={activeLoginAttempt?.accountId ?? null}
         accountLabel={loginAccountLabel}
-        expectedAuthGeneration={loginAttempt?.expectedAuthGeneration ?? null}
+        expectedAuthGeneration={activeLoginAttempt?.expectedAuthGeneration ?? null}
         hostKind={hostKind}
         loginSessionSupported={loginSessionSupported}
         viewOnly={viewOnly}
-        startOutcome={loginAttempt?.outcome ?? null}
+        startOutcome={activeLoginAttempt?.outcome ?? null}
         startPending={
-          startLoginMutation.isPending && startLoginMutation.variables?.seq === loginAttempt?.seq
+          startLoginMutation.isPending &&
+          startLoginMutation.variables?.seq === activeLoginAttempt?.seq
         }
-        startError={loginAttempt?.error ?? null}
-        recheckFirst={loginAttempt?.recheckFirst ?? false}
+        startError={activeLoginAttempt?.error ?? null}
+        recheckFirst={activeLoginAttempt?.recheckFirst ?? false}
         onStartAttempt={(id) => handleLoginCommand(id, true)}
         onEnded={(ended) => {
           if (ended.recheckRequired) recheckAccountIdsRef.current.add(ended.accountId);
-          if (ended.state !== "cancelled" || loginRequestSeqRef.current !== loginAttempt?.seq) {
+          if (
+            ended.state !== "cancelled" ||
+            loginRequestSeqRef.current !== activeLoginAttempt?.seq
+          ) {
             return;
           }
           closeLogin();
           toast(t("providers.login.cancelled"), { id: "provider-login-cancelled" });
         }}
         onCancelPending={() => {
-          if (loginAttempt) cancelledLoginSeqsRef.current.add(loginAttempt.seq);
+          if (activeLoginAttempt) cancelledLoginSeqsRef.current.add(activeLoginAttempt.seq);
           closeLogin();
           toast(t("providers.login.cancelled"), { id: "provider-login-cancelled" });
         }}

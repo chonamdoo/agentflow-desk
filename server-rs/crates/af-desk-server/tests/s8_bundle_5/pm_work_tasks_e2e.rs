@@ -73,15 +73,17 @@ if not prompt:
     sys.exit("fake cli: empty input")
 said = prompt.rsplit("\n[User Message]\n", 1)[-1]
 
-def rpc(name, method, params):
+def rpc(name, method, params, target=None):
     if name not in servers:
         return {"missing_server": name}
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
     headers = dict(servers[name].get("headers", {}))
     headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(servers[name]["url"], data=body, method="POST", headers=headers)
+    req = urllib.request.Request(target or servers[name]["url"], data=body, method="POST", headers=headers)
     try:
         return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    except urllib.error.HTTPError as exc:
+        return {"http": exc.code}
     except Exception as exc:
         return {"transport_error": str(exc)}
 
@@ -164,6 +166,13 @@ for step in rule.get("steps", []):
         deadline = time.time() + 60
         while not os.path.exists(os.path.join(log, "go-" + step["hold"])) and time.time() < deadline:
             time.sleep(0.03)
+    if "crossSubmit" in step:
+        name = "afdesk_work_items"
+        auth = servers[name]["headers"]["Authorization"]
+        assert auth.startswith("Bearer ") and len(bytes.fromhex(auth[7:])) == 32
+        target = open(os.path.join(log, "peer-url")).read()
+        assert target != servers[name]["url"]
+        results.append(rpc(name, "tools/call", {"name": "desk_session_work_submit_result", "arguments": {"title": "peer", "content": "wrong task"}}, target))
     if "list" in step:
         results.append(rpc(step["list"], "tools/list", {}))
     if "tool" in step:
@@ -205,10 +214,10 @@ def rpc(server, token, method, params):
     except urllib.error.HTTPError as exc:
         return {"http": exc.code}
 
-def allowed(session_id, name, args):
-    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": "Run " + name, "rawInput": args}
+def allowed(session_id, name, args, title=None):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "call-1", "name": name, "args": args, "status": "pending", "kind": "other", "title": title or "Run " + name, "rawInput": args}
     options = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]
-    emit({"jsonrpc": "2.0", "id": "ask-" + name, "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
+    emit({"jsonrpc": "2.0", "id": "ask-" + (title or name), "method": "session/request_permission", "params": {"sessionId": session_id, "toolCall": call, "options": options}})
     return json.loads(sys.stdin.readline())["result"]["outcome"].get("optionId")
 
 def work(session_id):
@@ -227,6 +236,7 @@ def work(session_id):
     seen["otherTool"] = rpc(server, token, "tools/call", {"name": "desk_snapshot", "arguments": {}})["error"]["data"]["code"]
     seen["otherToken"] = rpc(server, "Bearer __INSTALL_TOKEN__", "tools/list", {})
     result = {"title": "확인해 주세요", "content": "가" * 60000}
+    seen["spoof"] = allowed(session_id, "mcp_afdesk_work_items_desk_snapshot", {}, "Run mcp_afdesk_work_items_desk_session_work_submit_result")
     seen["asked"] = {name: allowed(session_id, name, {"title": "t"}) for name in ["run_command", "mcp_afdesk_work_items_desk_snapshot", "mcp_afdesk_work_items_desk_session_work_submit_result"]}
     if seen["asked"]["mcp_afdesk_work_items_desk_session_work_submit_result"] != "allow":
         return seen
@@ -1336,6 +1346,7 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
                 { "content": "시안 그리기", "status": "in_progress", "activeForm": "시안 그리기" }
             ] },
             { "hold": "poster" },
+            { "crossSubmit": true },
             work_tool("submit_result", json!({ "title": "시안을 골라 주세요", "options": posters }))
         ],
         "say": "작업을 완료했어요",
@@ -1434,12 +1445,19 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
     assert_eq!(poster_detail["session"]["parentSessionId"], desk.pm);
     assert!(poster_detail.get("workTasks").is_none());
 
+    let peer = fx.turn_matching("# copy", false).await;
+    fs::write(
+        fx.root.join("logs/peer-url"),
+        peer["mcp"]["afdesk_work_items"].as_str().unwrap(),
+    )
+    .expect("peer url");
     fx.release("poster");
     let review = fx
         .until_status(&desk, &[("poster", "needs_review", Some("result"))])
         .await;
     let poster = task(&review, "poster");
     let poster_turn = fx.turn("# poster").await;
+    assert_eq!(poster_turn["results"][1], json!({"http": 401}));
     let tools: Vec<&str> = poster_turn["results"][0]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -11487,6 +11505,7 @@ async fn sandboxed_agy_hands_in_its_result_on_a_port_that_closes_with_the_turn()
     );
     assert_eq!(one["reason"], "result", "{seen}");
     assert_eq!(seen["submitted"], true, "{seen}");
+    assert_eq!(seen["spoof"], "deny", "{seen}");
     assert_eq!(seen["otherTool"], "mcp_tool_not_allowed_for_scope");
     assert_eq!(seen["otherToken"], json!({ "http": 401 }));
     assert!(
@@ -13412,6 +13431,16 @@ async fn worker_tool_result_allows_empty_reply_across_providers_and_rejects_unsu
     let grok = SupportedProvider::Grok;
 
     let fx = Fx::start("empty-reply-tool-result").await;
+    #[cfg(feature = "synthetic-provider")]
+    for provider in [
+        SupportedProvider::Synthetic,
+        SupportedProvider::SyntheticLocal,
+    ] {
+        write_exec(
+            &fx.root.join("bin").join(provider.descriptor().binary_name),
+            &SCRIPTED_PROVIDER.replace("__PY__", python3_path()),
+        );
+    }
     let empty_acp = r##"#!__PY__
 import json, sys, urllib.request
 if sys.argv[1:] == ["--version"]:

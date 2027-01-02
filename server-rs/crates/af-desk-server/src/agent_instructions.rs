@@ -37,7 +37,7 @@ use crate::providers::feature_flags::{
 };
 use crate::providers::{
     HookFormat, HookSourcePath, HookSourceScope, HookSourceSpec, SkillOverrideStore,
-    SkillTransport, SupportedProvider,
+    SupportedProvider,
 };
 
 /// Canonical filename for unified AgentFlow agent instructions.
@@ -788,6 +788,19 @@ pub struct ProjectSkillCatalogContext {
     pub project_root: PathBuf,
 }
 
+pub const USER_OVERRIDE_CATALOG_SOURCE: &str = "user_override";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserOverrideSkillCatalogPin {
+    pub id: String,
+    pub version: String,
+    pub name: String,
+    pub description: String,
+    pub canonical_path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSkillCatalogSnapshot {
     pub scope_key: String,
@@ -796,6 +809,9 @@ pub struct WorkerSkillCatalogSnapshot {
     pub entries: Vec<SkillCatalogEntry>,
     pub project_catalog: Option<project_skill_trust::ProjectSkillCatalogSnapshot>,
     pub project_catalog_unavailable_reason: Option<&'static str>,
+    pub user_overrides: Vec<UserOverrideSkillCatalogPin>,
+    pub user_override_data_dir: Option<PathBuf>,
+    pub user_override_project_id: Option<String>,
 }
 
 fn encode_catalog_scope_segment(raw: Option<&str>) -> String {
@@ -852,19 +868,6 @@ pub struct SkillSourceChoices {
 }
 
 impl SkillSourceChoices {
-    pub fn effective_for(&self, slug: &str) -> SkillSourceChoice {
-        let key = slug.to_ascii_lowercase();
-        match self.project.get(&key).map(String::as_str) {
-            Some("project") => return SkillSourceChoice::Project,
-            Some("product") => return SkillSourceChoice::Product,
-            _ => {}
-        }
-        if self.global.get(&key).map(String::as_str) == Some("user") {
-            return SkillSourceChoice::User;
-        }
-        SkillSourceChoice::Product
-    }
-
     pub fn global_choice_for(&self, slug: &str) -> Option<&str> {
         self.global
             .get(&slug.to_ascii_lowercase())
@@ -876,6 +879,42 @@ impl SkillSourceChoices {
             .get(&slug.to_ascii_lowercase())
             .map(String::as_str)
     }
+}
+
+pub fn resolve_effective_skill_source(
+    choices: &SkillSourceChoices,
+    slug: &str,
+    has_valid_project_pin: bool,
+    has_valid_user_skill: bool,
+) -> SkillSourceChoice {
+    if slug.eq_ignore_ascii_case(MANDATORY_CODING_PRINCIPLES_SKILL_ID) {
+        return SkillSourceChoice::Product;
+    }
+    let key = slug.to_ascii_lowercase();
+    match choices.project.get(&key).map(String::as_str) {
+        Some("project") if has_valid_project_pin => return SkillSourceChoice::Project,
+        Some("product") => return SkillSourceChoice::Product,
+        _ => {}
+    }
+    if choices.global.get(&key).map(String::as_str) == Some("user") && has_valid_user_skill {
+        return SkillSourceChoice::User;
+    }
+    SkillSourceChoice::Product
+}
+
+pub fn latest_active_product_releases(
+    releases: &[af_skill_bundle::registry::ReviewedRelease],
+) -> BTreeMap<String, &af_skill_bundle::registry::ReviewedRelease> {
+    let mut latest = BTreeMap::new();
+    for release in releases {
+        if !release.release.revoked
+            && !release.release.purged
+            && release.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        {
+            latest.insert(release.id.to_ascii_lowercase(), release);
+        }
+    }
+    latest
 }
 
 pub fn read_skill_source_choices(data_dir: &Path, project_id: Option<&str>) -> SkillSourceChoices {
@@ -978,10 +1017,7 @@ pub fn resolve_worker_product_skill_catalog_for_turn(
         data_dir,
         home_dir,
     } = opts;
-    if class_b_off
-        || !policy.enabled
-        || provider.is_some_and(|p| p.skill_transport() == SkillTransport::Host)
-    {
+    if class_b_off || !policy.enabled || provider.is_some_and(|p| !p.supports_skills_mcp()) {
         return None;
     }
     let embedded = registered_embedded_skill_catalog().ok()?;
@@ -996,19 +1032,25 @@ pub fn resolve_worker_product_skill_catalog_for_turn(
         .map(|entry| entry.id.to_ascii_lowercase())
         .collect();
     let mut omitted_embedded_keys: BTreeSet<String> = BTreeSet::new();
+    let mut user_candidates: BTreeMap<String, VerifiedLocalPin> = BTreeMap::new();
     if let Some(dir) = data_dir {
         for key in &embedded_ids {
-            if choices.effective_for(key) == SkillSourceChoice::User
-                && resolve_user_skill_override(dir, home_dir, provider, key)
-                    .ok()
-                    .flatten()
-                    .is_some()
+            if key.eq_ignore_ascii_case(MANDATORY_CODING_PRINCIPLES_SKILL_ID) {
+                continue;
+            }
+            if choices.global_choice_for(key) == Some("user")
+                && let Ok(Some(local)) = resolve_user_skill_override(dir, home_dir, provider, key)
             {
-                omitted_embedded_keys.insert(key.clone());
+                user_candidates.insert(key.clone(), local);
             }
         }
     }
-    let (catalog, project_catalog, project_catalog_unavailable_reason) = match project_context {
+    let (
+        project_snapshot_opt,
+        project_entries,
+        project_override_keys,
+        project_catalog_unavailable_reason,
+    ) = match project_context {
         Some(ctx) => match project_skill_trust::allowed_catalog_snapshot(
             &ctx.data_dir,
             &ctx.project_id,
@@ -1018,13 +1060,17 @@ pub fn resolve_worker_product_skill_catalog_for_turn(
                 let mut project_entries = Vec::with_capacity(snapshot.pins.len());
                 let mut kept_pins = Vec::with_capacity(snapshot.pins.len());
                 let mut kept_approvals = Vec::with_capacity(snapshot.pins.len());
+                let mut project_override_keys = BTreeSet::new();
                 for pin in snapshot.pins {
                     let slug_key = pin.approval.slug.to_ascii_lowercase();
                     if embedded_ids.contains(&slug_key) {
-                        if choices.effective_for(&slug_key) != SkillSourceChoice::Project {
+                        let has_user = user_candidates.contains_key(&slug_key);
+                        if resolve_effective_skill_source(&choices, &slug_key, true, has_user)
+                            != SkillSourceChoice::Project
+                        {
                             continue;
                         }
-                        omitted_embedded_keys.insert(slug_key);
+                        project_override_keys.insert(slug_key);
                     }
                     let Some(origin) =
                         project_skill_trust::catalog_origin_for_source(&pin.approval.source)
@@ -1048,65 +1094,116 @@ pub fn resolve_worker_product_skill_catalog_for_turn(
                 }
                 snapshot.pins = kept_pins;
                 snapshot.pinned_approvals = kept_approvals;
-                let base_embedded = if omitted_embedded_keys.is_empty() {
-                    embedded.clone()
-                } else {
-                    let kept_embedded: Vec<SkillCatalogEntry> = embedded
-                        .entries()
-                        .iter()
-                        .filter(|entry| {
-                            !omitted_embedded_keys.contains(&entry.id.to_ascii_lowercase())
-                        })
-                        .cloned()
-                        .collect();
-                    RegisteredSkillCatalog::from_entries(kept_embedded).ok()?
-                };
-                if project_entries.is_empty() {
-                    (base_embedded, None, None)
-                } else if let Ok(project_catalog) =
-                    RegisteredSkillCatalog::from_entries(project_entries)
-                    && let Ok(merged) = base_embedded.merge(&project_catalog)
-                {
-                    (merged, Some(snapshot), None)
-                } else {
-                    (base_embedded, None, Some("project_skills_unavailable"))
-                }
-            }
-            Err(err) => {
-                let base_embedded = if omitted_embedded_keys.is_empty() {
-                    embedded.clone()
-                } else {
-                    let kept_embedded: Vec<SkillCatalogEntry> = embedded
-                        .entries()
-                        .iter()
-                        .filter(|entry| {
-                            !omitted_embedded_keys.contains(&entry.id.to_ascii_lowercase())
-                        })
-                        .cloned()
-                        .collect();
-                    RegisteredSkillCatalog::from_entries(kept_embedded).ok()?
-                };
                 (
-                    base_embedded,
+                    (!project_entries.is_empty()).then_some(snapshot),
+                    project_entries,
+                    project_override_keys,
                     None,
-                    Some(project_skill_trust::project_verify_error_reason(err)),
                 )
             }
+            Err(err) => (
+                None,
+                Vec::new(),
+                BTreeSet::new(),
+                Some(project_skill_trust::project_verify_error_reason(err)),
+            ),
         },
-        None => {
-            let base_embedded = if omitted_embedded_keys.is_empty() {
-                embedded.clone()
-            } else {
-                let kept_embedded: Vec<SkillCatalogEntry> = embedded
-                    .entries()
-                    .iter()
-                    .filter(|entry| !omitted_embedded_keys.contains(&entry.id.to_ascii_lowercase()))
-                    .cloned()
-                    .collect();
-                RegisteredSkillCatalog::from_entries(kept_embedded).ok()?
-            };
-            (base_embedded, None, None)
+        None => (None, Vec::new(), BTreeSet::new(), None),
+    };
+    omitted_embedded_keys.extend(project_override_keys.iter().cloned());
+    let mut user_overrides = Vec::new();
+    let mut user_entries = Vec::new();
+    for (key, local) in user_candidates {
+        let has_proj = project_override_keys.contains(&key);
+        if resolve_effective_skill_source(&choices, &key, has_proj, true) != SkillSourceChoice::User
+        {
+            continue;
         }
+        let Ok(meta) = fs::symlink_metadata(&local.canonical_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            continue;
+        }
+        let max_user_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
+            + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
+        let Ok((file, _)) = open_regular_no_follow(&local.canonical_path) else {
+            continue;
+        };
+        let Ok(raw_bytes) = af_skill_bundle::fs_no_follow::read_bounded(
+            file,
+            max_user_bytes,
+            &local.canonical_path,
+        ) else {
+            continue;
+        };
+        let sha256 = af_skill_bundle::tree::sha256_lower_hex(&raw_bytes);
+        if sha256.len() < 12 {
+            continue;
+        }
+        let description = crate::skill_mcp::sanitize_mcp_description(&local.skill.description);
+        let description = if description.is_empty() {
+            local.skill.id.clone()
+        } else {
+            description
+        };
+        let version = format!("user-{}", &sha256[..12]);
+        let bytes = raw_bytes.len() as u64;
+        omitted_embedded_keys.insert(key);
+        user_entries.push(SkillCatalogEntry {
+            source: USER_OVERRIDE_CATALOG_SOURCE.to_string(),
+            id: local.skill.id.clone(),
+            version: version.clone(),
+            name: local.skill.name.clone(),
+            description: description.clone(),
+            sha256: sha256.clone(),
+            origin: Some("user-local".to_string()),
+            body_bytes: Some(bytes),
+            reference_count: Some(0),
+        });
+        user_overrides.push(UserOverrideSkillCatalogPin {
+            id: local.skill.id,
+            version,
+            name: local.skill.name,
+            description,
+            canonical_path: local.canonical_path,
+            sha256,
+            bytes,
+        });
+    }
+    let mut catalog = if omitted_embedded_keys.is_empty() {
+        embedded.clone()
+    } else {
+        let kept_embedded: Vec<SkillCatalogEntry> = embedded
+            .entries()
+            .iter()
+            .filter(|entry| !omitted_embedded_keys.contains(&entry.id.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        RegisteredSkillCatalog::from_entries(kept_embedded).ok()?
+    };
+    if !user_entries.is_empty() {
+        if let Ok(user_catalog) = RegisteredSkillCatalog::from_entries(user_entries)
+            && let Ok(merged) = catalog.merge(&user_catalog)
+        {
+            catalog = merged;
+        } else {
+            user_overrides.clear();
+        }
+    }
+    let (project_catalog, project_catalog_unavailable_reason) = if project_entries.is_empty() {
+        (None, project_catalog_unavailable_reason)
+    } else if let Ok(proj_cat) = RegisteredSkillCatalog::from_entries(project_entries)
+        && let Ok(merged) = catalog.merge(&proj_cat)
+    {
+        catalog = merged;
+        (project_snapshot_opt, None)
+    } else {
+        (None, Some("project_skills_unavailable"))
     };
     let page = catalog.list_all(scope_key).ok()?;
     Some(WorkerSkillCatalogSnapshot {
@@ -1116,6 +1213,13 @@ pub fn resolve_worker_product_skill_catalog_for_turn(
         entries: page.entries,
         project_catalog,
         project_catalog_unavailable_reason,
+        user_override_data_dir: (!user_overrides.is_empty())
+            .then(|| data_dir.map(Path::to_path_buf))
+            .flatten(),
+        user_override_project_id: (!user_overrides.is_empty())
+            .then(|| project_context.map(|ctx| ctx.project_id.clone()))
+            .flatten(),
+        user_overrides,
     })
 }
 
@@ -1144,6 +1248,9 @@ pub fn strip_project_skills_from_catalog(
         entries: page.entries,
         project_catalog: None,
         project_catalog_unavailable_reason: Some("project_unavailable"),
+        user_overrides: snapshot.user_overrides,
+        user_override_data_dir: snapshot.user_override_data_dir,
+        user_override_project_id: snapshot.user_override_project_id,
     })
 }
 
@@ -4130,95 +4237,114 @@ fn resolve_skills_injection_for_provider_inner(
             .rev()
             .find(|r| !r.release.revoked && !r.release.purged && r.id == pin)
         {
-            let explicit_override = if !include_auto_recommendations {
-                skill_choices.effective_for(pin)
-            } else {
-                SkillSourceChoice::Product
-            };
             let product_source_label =
                 format!("embedded_reviewed:{}@{}", found.id, found.release.version);
             let mut override_resolved: Option<ResolvedAutoSkill> = None;
             let mut override_failed = false;
-            match explicit_override {
-                SkillSourceChoice::Project => {
-                    match resolve_approved_project_pinned_skill(project_context, pin) {
-                        ApprovedProjectPinLookup::Found(matched) => {
-                            let ApprovedProjectPinMatch {
-                                skill,
-                                binding,
-                                pin: approved_pin,
-                            } = *matched;
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: "collision_resolved".to_string(),
-                                selected_source: Some(format!(
-                                    "{}:{}@{}",
-                                    project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE,
-                                    approved_pin.approval.slug,
-                                    approved_pin.version
-                                )),
-                                selected_path: None,
-                                shadowed_sources: vec![product_source_label.clone()],
-                                delivery_channel: None,
-                                reason: "project_override_selected".to_string(),
-                            });
-                            approved_project_pins.insert(skill.id.clone(), (binding, approved_pin));
-                            override_resolved = Some(skill);
-                        }
-                        ApprovedProjectPinLookup::VerifyFailed(reason) => {
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: "failed".to_string(),
-                                selected_source: None,
-                                selected_path: None,
-                                shadowed_sources: vec![product_source_label.clone()],
-                                delivery_channel: None,
-                                reason: reason.to_string(),
-                            });
-                            override_failed = true;
-                        }
+            let mut fallback_notes: Vec<String> = Vec::new();
+            let can_override = !include_auto_recommendations
+                && !found
+                    .id
+                    .eq_ignore_ascii_case(MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+            if can_override {
+                let project_lookup = if skill_choices.project_choice_for(pin) == Some("project") {
+                    Some(resolve_approved_project_pinned_skill(project_context, pin))
+                } else {
+                    None
+                };
+                let project_match = match project_lookup {
+                    Some(ApprovedProjectPinLookup::Found(matched)) => Some(matched),
+                    Some(ApprovedProjectPinLookup::VerifyFailed(reason)) => {
+                        pin_diagnostics.push(SkillPinDiagnostic {
+                            slug: pin.to_string(),
+                            status: "failed".to_string(),
+                            selected_source: None,
+                            selected_path: None,
+                            shadowed_sources: vec![product_source_label.clone()],
+                            delivery_channel: None,
+                            reason: reason.to_string(),
+                        });
+                        override_failed = true;
+                        None
+                    }
+                    Some(
                         ApprovedProjectPinLookup::NotApproved
-                        | ApprovedProjectPinLookup::SnapshotFailed(_) => {}
+                        | ApprovedProjectPinLookup::SnapshotFailed(_),
+                    )
+                    | None => None,
+                };
+                if !override_failed {
+                    let user_match = if project_match.is_none()
+                        && skill_choices.global_choice_for(pin) == Some("user")
+                    {
+                        match resolve_user_skill_override(data_dir, home_dir, provider, pin) {
+                            Ok(opt) => opt,
+                            Err(failure) => {
+                                fallback_notes
+                                    .push(format!("user_override_rejected:{}", failure.reason));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match resolve_effective_skill_source(
+                        &skill_choices,
+                        pin,
+                        project_match.is_some(),
+                        user_match.is_some(),
+                    ) {
+                        SkillSourceChoice::Project => {
+                            if let Some(matched) = project_match {
+                                let ApprovedProjectPinMatch {
+                                    skill,
+                                    binding,
+                                    pin: approved_pin,
+                                } = *matched;
+                                pin_diagnostics.push(SkillPinDiagnostic {
+                                    slug: pin.to_string(),
+                                    status: "collision_resolved".to_string(),
+                                    selected_source: Some(format!(
+                                        "{}:{}@{}",
+                                        project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE,
+                                        approved_pin.approval.slug,
+                                        approved_pin.version
+                                    )),
+                                    selected_path: None,
+                                    shadowed_sources: vec![product_source_label.clone()],
+                                    delivery_channel: None,
+                                    reason: "project_override_selected".to_string(),
+                                });
+                                approved_project_pins
+                                    .insert(skill.id.clone(), (binding, approved_pin));
+                                override_resolved = Some(skill);
+                            }
+                        }
+                        SkillSourceChoice::User => {
+                            if let Some(local) = user_match {
+                                let mut shadowed_sources = vec![product_source_label.clone()];
+                                shadowed_sources.extend(local.shadowed_sources.iter().cloned());
+                                let canon_display = local.canonical_path.display().to_string();
+                                pin_diagnostics.push(SkillPinDiagnostic {
+                                    slug: pin.to_string(),
+                                    status: "collision_resolved".to_string(),
+                                    selected_source: Some(format!(
+                                        "{}:{canon_display}",
+                                        local.source_kind.as_str()
+                                    )),
+                                    selected_path: Some(canon_display),
+                                    shadowed_sources,
+                                    delivery_channel: None,
+                                    reason: "user_override_selected".to_string(),
+                                });
+                                let skill = local.skill.clone();
+                                local_pin_sources.insert(pin.to_string(), local);
+                                override_resolved = Some(skill);
+                            }
+                        }
+                        SkillSourceChoice::Product => {}
                     }
                 }
-                SkillSourceChoice::User => {
-                    match resolve_user_skill_override(data_dir, home_dir, provider, pin) {
-                        Ok(Some(local)) => {
-                            let mut shadowed_sources = vec![product_source_label.clone()];
-                            shadowed_sources.extend(local.shadowed_sources.iter().cloned());
-                            let canon_display = local.canonical_path.display().to_string();
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: "collision_resolved".to_string(),
-                                selected_source: Some(format!(
-                                    "{}:{canon_display}",
-                                    local.source_kind.as_str()
-                                )),
-                                selected_path: Some(canon_display),
-                                shadowed_sources,
-                                delivery_channel: None,
-                                reason: "user_override_selected".to_string(),
-                            });
-                            let skill = local.skill.clone();
-                            local_pin_sources.insert(pin.to_string(), local);
-                            override_resolved = Some(skill);
-                        }
-                        Ok(None) => {}
-                        Err(failure) => {
-                            pin_diagnostics.push(SkillPinDiagnostic {
-                                slug: pin.to_string(),
-                                status: "failed".to_string(),
-                                selected_source: None,
-                                selected_path: failure.failed_path.map(|p| p.display().to_string()),
-                                shadowed_sources: vec![product_source_label.clone()],
-                                delivery_channel: None,
-                                reason: failure.reason,
-                            });
-                            override_failed = true;
-                        }
-                    }
-                }
-                SkillSourceChoice::Product => {}
             }
             if override_failed {
                 continue;
@@ -4226,11 +4352,12 @@ fn resolve_skills_injection_for_provider_inner(
             if let Some(skill) = override_resolved {
                 skill
             } else {
-                let shadowed_sources = if let Some(workspace_dir) = auto_workspace {
+                let mut shadowed_sources = if let Some(workspace_dir) = auto_workspace {
                     inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin)
                 } else {
                     Vec::new()
                 };
+                shadowed_sources.extend(fallback_notes);
                 let mut reasons = vec![
                     "owner_pin".to_string(),
                     "source:embedded_reviewed".to_string(),
@@ -7809,15 +7936,24 @@ fn read_collision_candidate(
     path: &Path,
     slug: &str,
     source_label: &str,
-) -> Option<ResolvedAutoSkill> {
+) -> Option<(ResolvedAutoSkill, String)> {
     let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
         + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > max_bytes {
         return None;
     }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return None;
+    }
     let bytes = read_utf8_no_follow_ancestors(path, max_bytes).ok()?;
-    parse_local_markdown_entry(&bytes, slug, source_label)
+    let sha256 = format!(
+        "sha256:{}",
+        af_skill_bundle::tree::sha256_lower_hex(bytes.as_bytes())
+    );
+    let parsed = parse_local_markdown_entry(&bytes, slug, source_label)?;
+    Some((parsed, sha256))
 }
 
 fn same_product_skill_content(candidate: &ResolvedAutoSkill, product: &ResolvedAutoSkill) -> bool {
@@ -7836,28 +7972,36 @@ pub fn discover_skill_collisions(
     let Ok(releases) = reviewed_releases() else {
         return Vec::new();
     };
+    let latest_releases = latest_active_product_releases(releases);
     let settings = af_desk_db::settings::try_read_persisted_settings_json(data_dir).ok();
     let choices = settings
         .as_ref()
-        .map(|s| read_skill_source_choices_from_settings(s, project_id))
+        .map(|s| {
+            read_skill_source_choices_from_settings(s, is_owner.then_some(project_id).flatten())
+        })
         .unwrap_or_default();
-    let saved_project_slugs: BTreeSet<String> = match (is_owner, settings.as_ref(), project_id) {
-        (true, Some(s), Some(pid)) => project_skill_trust::saved_approvals(s, pid)
-            .into_iter()
-            .map(|a| a.slug.to_ascii_lowercase())
-            .collect(),
-        _ => BTreeSet::new(),
-    };
+    let verified_project_pins: BTreeMap<String, (String, String)> =
+        match (is_owner, project_id, project_dir) {
+            (true, Some(pid), Some(root)) => {
+                project_skill_trust::allowed_catalog_snapshot(data_dir, pid, root)
+                    .map(|snap| {
+                        snap.pins
+                            .into_iter()
+                            .map(|pin| {
+                                (
+                                    pin.approval.slug.to_ascii_lowercase(),
+                                    (pin.approval.source, pin.approval.sha256),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            _ => BTreeMap::new(),
+        };
     let mut out = Vec::new();
-    for release in releases {
-        if release.release.revoked
-            || release.release.purged
-            || release.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
-        {
-            continue;
-        }
+    for (slug_key, release) in latest_releases {
         let slug = &release.id;
-        let slug_key = slug.to_ascii_lowercase();
         let product = ResolvedAutoSkill {
             id: release.id.clone(),
             version: release.release.version.clone(),
@@ -7878,7 +8022,7 @@ pub fn discover_skill_collisions(
                 continue;
             }
             let skill_md = home.join(dir).join(slug).join("SKILL.md");
-            let Some(candidate) = read_collision_candidate(&skill_md, slug, "user") else {
+            let Some((candidate, _)) = read_collision_candidate(&skill_md, slug, "user") else {
                 continue;
             };
             if same_product_skill_content(&candidate, &product) {
@@ -7894,7 +8038,7 @@ pub fn discover_skill_collisions(
             }
         }
         let data_skill_md = data_dir.join("skills").join(slug).join("SKILL.md");
-        if let Some(candidate) = read_collision_candidate(&data_skill_md, slug, "user")
+        if let Some((candidate, _)) = read_collision_candidate(&data_skill_md, slug, "user")
             && !same_product_skill_content(&candidate, &product)
             && seen_origins.insert("user:data_dir/skills".to_string())
         {
@@ -7905,7 +8049,7 @@ pub fn discover_skill_collisions(
                 "description": candidate.description,
             }));
         }
-        let mut project_differing = false;
+        let mut project_approved_valid = false;
         if is_owner && let Some(root) = project_dir {
             for (dir, _) in project_skill_dirs()
                 .into_iter()
@@ -7915,19 +8059,26 @@ pub fn discover_skill_collisions(
                     continue;
                 }
                 let skill_md = root.join(dir).join(slug).join("SKILL.md");
-                let Some(candidate) = read_collision_candidate(&skill_md, slug, "project") else {
+                let Some((candidate, sha256)) =
+                    read_collision_candidate(&skill_md, slug, "project")
+                else {
                     continue;
                 };
                 if same_product_skill_content(&candidate, &product) {
                     continue;
                 }
                 if seen_origins.insert(format!("project:{dir}")) {
-                    project_differing = true;
+                    let approved = verified_project_pins
+                        .get(&slug_key)
+                        .is_some_and(|(src, pin_sha)| src == dir && pin_sha == &sha256);
+                    if approved {
+                        project_approved_valid = true;
+                    }
                     sources.push(json!({
                         "kind": "project",
                         "origin": dir,
                         "description": candidate.description,
-                        "approved": saved_project_slugs.contains(&slug_key),
+                        "approved": approved,
                     }));
                 }
             }
@@ -7935,15 +8086,9 @@ pub fn discover_skill_collisions(
         if sources.is_empty() {
             continue;
         }
-        let selected = match choices.effective_for(slug) {
-            SkillSourceChoice::Project
-                if project_differing && saved_project_slugs.contains(&slug_key) =>
-            {
-                "project"
-            }
-            SkillSourceChoice::User if user_differing => "user",
-            _ => "product",
-        };
+        let selected =
+            resolve_effective_skill_source(&choices, slug, project_approved_valid, user_differing)
+                .as_str();
         out.push(json!({
             "slug": slug,
             "productVersion": release.release.version,

@@ -719,9 +719,8 @@ function createDefaultStep(
       return {
         kind: "code",
         stepName,
-        command: "jq",
-        args: ["."],
-        scratchSubdir: "scratch",
+        command: "links.check",
+        sourceStateKey: "input",
         outputKey: `code_${index + 1}`,
       };
     case "ai":
@@ -2610,6 +2609,35 @@ function SingleBotWorkflowBuilder({
                       <input
                         type="text"
                         data-testid={`workflow-bot-turn-output-${idx}`}
+                        value={String(step.outputKey ?? "")}
+                        onChange={(e) => updateStepField(idx, "outputKey", e.target.value)}
+                        placeholder={lang === "ko" ? "출력 저장 이름" : "Output key"}
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                    </div>
+                  ) : step.kind === "code" ? (
+                    <div className="grid grid-cols-3 gap-[var(--s1_5u)]">
+                      <input
+                        type="text"
+                        aria-label={lang === "ko" ? "코드 명령" : "Code command"}
+                        data-testid={`workflow-code-command-${idx}`}
+                        value={String(step.command ?? "links.check")}
+                        readOnly
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                      <input
+                        type="text"
+                        aria-label={lang === "ko" ? "입력 상태 키" : "Source state key"}
+                        data-testid={`workflow-code-source-key-${idx}`}
+                        value={String(step.sourceStateKey ?? "input")}
+                        onChange={(e) => updateStepField(idx, "sourceStateKey", e.target.value)}
+                        placeholder={lang === "ko" ? "입력 원본 이름" : "Source state key"}
+                        className={`${AF_INPUT_CLASS} font-mono`}
+                      />
+                      <input
+                        type="text"
+                        aria-label={lang === "ko" ? "출력 저장 이름" : "Output key"}
+                        data-testid={`workflow-code-output-key-${idx}`}
                         value={String(step.outputKey ?? "")}
                         onChange={(e) => updateStepField(idx, "outputKey", e.target.value)}
                         placeholder={lang === "ko" ? "출력 저장 이름" : "Output key"}

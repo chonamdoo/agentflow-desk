@@ -496,7 +496,11 @@ fn check_skill_companions_metadata(
 fn active_product_skill_keys() -> Result<BTreeSet<String>, ()> {
     reviewed_releases().map_err(|_| ()).map(|list| {
         list.iter()
-            .filter(|r| !r.release.revoked && !r.release.purged)
+            .filter(|r| {
+                !r.release.revoked
+                    && !r.release.purged
+                    && r.id != af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            })
             .map(|r| r.id.to_ascii_lowercase())
             .collect()
     })
@@ -506,20 +510,28 @@ fn blocked_reserved_keys(settings: Option<&Value>, pid: &str) -> Result<BTreeSet
     let releases = reviewed_releases().map_err(|_| ())?;
     let active: BTreeSet<String> = releases
         .iter()
-        .filter(|r| !r.release.revoked && !r.release.purged)
+        .filter(|r| {
+            !r.release.revoked
+                && !r.release.purged
+                && r.id != af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        })
         .map(|r| r.id.to_ascii_lowercase())
         .collect();
     let project_choices = settings
         .map(|s| af_desk_db::settings::read_project_skill_source_choices(s, pid))
         .unwrap_or_default();
-    Ok(releases
+    let mut blocked: BTreeSet<String> = releases
         .iter()
         .map(|r| r.id.to_ascii_lowercase())
         .filter(|key| {
             !(active.contains(key)
                 && project_choices.get(key).map(String::as_str) == Some("project"))
         })
-        .collect())
+        .collect();
+    blocked.insert(
+        af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID.to_ascii_lowercase(),
+    );
+    Ok(blocked)
 }
 
 fn scan(
@@ -711,7 +723,7 @@ pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
     if list.is_empty() {
         return Vec::new();
     }
-    match scan(pid, root, Some(&list), None) {
+    match scan(pid, root, Some(&list), Some(settings)) {
         Ok(report) => report.candidates,
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
             eprintln!(

@@ -185,11 +185,9 @@ fn turn_off_agy_cli_memory(transport: &mut TurnTransport) -> Result<(), super::P
 impl ProviderAdapter for AgyAdapter {
     const QUESTION_MCP: Option<super::question_mcp::Channel> =
         Some(super::question_mcp::Channel::Acp);
-    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::SandboxedStdio;
     const TEAMMATE_APPROVAL_LIMIT: Option<Duration> = Some(Duration::from_secs(60));
     const MCP_CALL_DEADLINE: super::McpCallDeadline =
         super::McpCallDeadline::Fixed(Duration::from_secs(180));
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::AcpStdio;
     const SUPERVISED_SHELL_NOTICE: Option<&'static str> = Some(
         "이 명령이 작업 폴더에 파일을 쓰면 허용해도 실패해요. 지금 agy의 셸은 작업 폴더에 쓸 수 없어요.",
@@ -364,6 +362,9 @@ impl ProviderAdapter for AgyAdapter {
             subagent_stop: false,
             history_hide: false,
             hooks: true,
+            mcp_transport: super::SkillTransport::SandboxedStdio,
+            skills_mcp: true,
+            session_work_tools_mcp: true,
             skill_switches: false,
             mcp_sse: super::McpSseSupport::ServerRelay,
             forbids_supervised_mutating_mcp: false,

@@ -1278,10 +1278,8 @@ impl ProviderAdapter for ClaudeAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--verbose"),
         super::runtime_settings::AllowedArgRule::Bool("--debug"),
     ];
-    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const MCP_CALL_DEADLINE: super::McpCallDeadline =
         super::McpCallDeadline::Configured(super::mcp_call_deadline::LONG_SESSION_MCP_CALL_LIMIT);
-    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {
@@ -1429,6 +1427,9 @@ impl ProviderAdapter for ClaudeAdapter {
             subagent_stop: true,
             history_hide: false,
             hooks: true,
+            mcp_transport: super::SkillTransport::StdioConfig,
+            skills_mcp: true,
+            session_work_tools_mcp: true,
             skill_switches: true,
             mcp_sse: super::McpSseSupport::Native,
             forbids_supervised_mutating_mcp: false,

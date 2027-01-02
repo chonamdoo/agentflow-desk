@@ -35,6 +35,8 @@ export interface SidebarUsageAlert {
   readonly kind: "warning" | "exhausted";
   readonly remainingPercent: number | null;
   readonly isSubOnePercent: boolean;
+  readonly exhaustedCount: number;
+  readonly warningCount: number;
 }
 
 export interface UsageHostOption {
@@ -214,11 +216,15 @@ export function computeSidebarUsageAlert(
 ): SidebarUsageAlert | null {
   if (!data) return null;
   const warnPercent = data.warnPercent ?? 85;
-  let worstWarning: SidebarUsageAlert | null = null;
+  const exhaustedKeys = new Set<string>();
+  const warningKeys = new Set<string>();
+  let worstWarningRemaining: number | null = null;
+  let worstWarningSubOne = false;
   const windowAccounts = new Set<string>();
 
   for (const window of data.windows) {
-    windowAccounts.add(`${window.provider}::${window.accountId ?? ""}`);
+    const accountKey = `${window.provider}::${window.accountId ?? ""}`;
+    windowAccounts.add(accountKey);
     if (window.quotaOrigin === "unknown" || window.quotaOrigin === "stale") {
       if (window.status !== "limited" && window.status !== "restricted") continue;
     }
@@ -232,29 +238,30 @@ export function computeSidebarUsageAlert(
       window.quotaOrigin === "zero" ||
       (rem === 0 && window.remainingIsZero !== false);
     if (isExhausted) {
-      return { kind: "exhausted", remainingPercent: rem ?? 0, isSubOnePercent: false };
+      exhaustedKeys.add(accountKey);
+      continue;
     }
     const isWarn =
       window.status === "warning" || isSubOne || (rem !== null && isLowRemaining(rem, warnPercent));
     if (isWarn) {
-      if (
-        !worstWarning ||
-        (rem !== null &&
-          (worstWarning.remainingPercent === null || rem < worstWarning.remainingPercent))
-      ) {
-        worstWarning = { kind: "warning", remainingPercent: rem, isSubOnePercent: isSubOne };
+      warningKeys.add(accountKey);
+      if (worstWarningRemaining === null || (rem !== null && rem < worstWarningRemaining)) {
+        worstWarningRemaining = rem;
+        worstWarningSubOne = isSubOne;
       }
     }
   }
 
   for (const entry of data.summary?.entries ?? []) {
-    if (windowAccounts.has(`${entry.provider}::${entry.accountId}`)) continue;
+    const accountKey = `${entry.provider}::${entry.accountId}`;
+    if (windowAccounts.has(accountKey)) continue;
     if (entry.resetsAt) {
       const resetMs = Date.parse(entry.resetsAt);
       if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
     }
     if (entry.state === "limited" || entry.state === "restricted" || entry.quotaOrigin === "zero") {
-      return { kind: "exhausted", remainingPercent: 0, isSubOnePercent: false };
+      exhaustedKeys.add(accountKey);
+      continue;
     }
     if (entry.state !== "available") continue;
     if (entry.quotaOrigin === "unknown" || entry.quotaOrigin === "stale") continue;
@@ -263,24 +270,43 @@ export function computeSidebarUsageAlert(
     const rounded = Math.max(0, Math.min(100, Math.round(rem)));
     const isSubOne = (rem > 0 && rem < 1) || (rounded === 0 && entry.remainingIsZero === false);
     if (entry.remainingIsZero === true || (rem === 0 && entry.remainingIsZero !== false)) {
-      return { kind: "exhausted", remainingPercent: 0, isSubOnePercent: false };
+      exhaustedKeys.add(accountKey);
+      continue;
     }
     if (isSubOne || isLowRemaining(rounded, warnPercent)) {
-      if (
-        !worstWarning ||
-        worstWarning.remainingPercent === null ||
-        rounded < worstWarning.remainingPercent
-      ) {
-        worstWarning = {
-          kind: "warning",
-          remainingPercent: rounded,
-          isSubOnePercent: isSubOne,
-        };
+      warningKeys.add(accountKey);
+      if (worstWarningRemaining === null || rounded < worstWarningRemaining) {
+        worstWarningRemaining = rounded;
+        worstWarningSubOne = isSubOne;
       }
     }
   }
 
-  return worstWarning;
+  for (const key of exhaustedKeys) {
+    warningKeys.delete(key);
+  }
+  const exhaustedCount = exhaustedKeys.size;
+  const warningCount = warningKeys.size;
+
+  if (exhaustedCount > 0) {
+    return {
+      kind: "exhausted",
+      remainingPercent: 0,
+      isSubOnePercent: false,
+      exhaustedCount,
+      warningCount,
+    };
+  }
+  if (warningCount > 0) {
+    return {
+      kind: "warning",
+      remainingPercent: worstWarningRemaining,
+      isSubOnePercent: worstWarningSubOne,
+      exhaustedCount: 0,
+      warningCount,
+    };
+  }
+  return null;
 }
 
 export function computeRemainingTimePercent(

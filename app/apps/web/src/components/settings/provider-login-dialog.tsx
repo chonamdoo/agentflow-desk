@@ -34,6 +34,7 @@ import {
   needsRemoteLoginTerms,
 } from "@/lib/remote-login";
 import { useSecondClock } from "@/lib/second-clock";
+import { useConnectionStore } from "@/stores/connection";
 
 const POLL_INTERVAL_MS = Math.min(
   PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS,
@@ -268,7 +269,11 @@ export function ProviderLoginDialog({
 }) {
   const client = useClient();
   const { t } = useI18n();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const hostScopeKey = `${hostInstanceId ?? ""}:${connectionPeriod}`;
   const [instanceState, setInstanceState] = useState<{
+    readonly hostScopeKey: string;
     readonly accountId: string | null;
     readonly pinnedAuthGeneration: number | null;
     readonly overrideSession: ProviderLoginSessionResponse | null;
@@ -276,6 +281,7 @@ export function ProviderLoginDialog({
     readonly extraCopy: AccountLoginCommandResponse | null;
     readonly goneAttemptId: string | null;
   }>({
+    hostScopeKey,
     accountId: null,
     pinnedAuthGeneration: null,
     overrideSession: null,
@@ -289,8 +295,9 @@ export function ProviderLoginDialog({
     ...EMPTY_AUTHORIZE_STEP,
   });
 
-  if (instanceState.accountId !== accountId) {
+  if (instanceState.accountId !== accountId || instanceState.hostScopeKey !== hostScopeKey) {
     setInstanceState({
+      hostScopeKey,
       accountId,
       pinnedAuthGeneration: expectedAuthGeneration ?? null,
       overrideSession: null,
@@ -346,7 +353,7 @@ export function ProviderLoginDialog({
   );
 
   const statusQuery = useQuery<ProviderLoginSessionResponse>({
-    queryKey: ["provider-login-status", accountId, baseSession?.attemptId],
+    queryKey: ["provider-login-status", hostScopeKey, accountId, baseSession?.attemptId],
     enabled: pollEnabled,
     refetchInterval: (query) => {
       if (isLoginAttemptGone(query.state.error)) return false;
@@ -356,21 +363,41 @@ export function ProviderLoginDialog({
     },
     gcTime: 0,
     retry: false,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const attemptId = baseSession?.attemptId ?? "";
+      const startHost = useConnectionStore.getState().hostInstanceId;
+      const startPeriod = useConnectionStore.getState().connectionPeriod;
       const next = await client.providerAccounts
-        .getLoginSessionStatus(accountId ?? "", attemptId)
+        .getLoginSessionStatus(accountId ?? "", attemptId, { signal })
         .catch((error: unknown) => {
-          if (isLoginAttemptGone(error)) markGone(attemptId);
+          const cur = useConnectionStore.getState();
+          if (
+            !signal.aborted &&
+            cur.hostInstanceId === startHost &&
+            cur.connectionPeriod === startPeriod &&
+            isLoginAttemptGone(error)
+          ) {
+            markGone(attemptId);
+          }
           throw error;
         });
+      const cur = useConnectionStore.getState();
+      if (
+        signal.aborted ||
+        cur.hostInstanceId !== startHost ||
+        cur.connectionPeriod !== startPeriod
+      ) {
+        return next;
+      }
       if (
         !isAuthGenStale(next) &&
         next.state === "succeeded" &&
         hasValidLoginVerificationPair(next)
       ) {
         setInstanceState((prev) =>
-          prev.accountId === accountId && !prev.confirmedSuccess
+          prev.accountId === accountId &&
+          prev.hostScopeKey === hostScopeKey &&
+          !prev.confirmedSuccess
             ? { ...prev, confirmedSuccess: next }
             : prev,
         );

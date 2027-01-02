@@ -31,8 +31,8 @@ use crate::agent_instructions::project_skill_trust::{
     verify_and_read_project_skill_file, verify_project_approval_for_list,
 };
 use crate::agent_instructions::{
-    AutoSkillsInjection, SkillDeliveryChannel, WorkerSkillCatalogSnapshot,
-    append_bounded_skill_notes, format_skill_pin_diagnostic_notes,
+    AutoSkillsInjection, SkillDeliveryChannel, USER_OVERRIDE_CATALOG_SOURCE,
+    WorkerSkillCatalogSnapshot, append_bounded_skill_notes, format_skill_pin_diagnostic_notes,
 };
 use crate::providers::{
     ProviderDescriptor, SkillMcpAttachment, SkillTransport, SupportedProvider,
@@ -169,6 +169,33 @@ struct CatalogItemPlan {
     files: BTreeMap<String, CatalogFilePlan>,
     project_pin: Option<ApprovedProjectSkillPin>,
     bot_pin_files: Option<BTreeMap<String, Vec<u8>>>,
+    user_override_path: Option<PathBuf>,
+}
+
+fn verify_and_read_user_override_file(
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, ProductSkillCatalogError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ProductSkillCatalogError::Revoked)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ProductSkillCatalogError::ExcludedSecurity);
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err(ProductSkillCatalogError::ExcludedSecurity);
+    }
+    if meta.len() != expected_bytes {
+        return Err(ProductSkillCatalogError::IntegrityMismatch);
+    }
+    let (file, _) =
+        open_regular_no_follow(path).map_err(|_| ProductSkillCatalogError::ExcludedSecurity)?;
+    let bytes = read_bounded(file, expected_bytes, path)
+        .map_err(|_| ProductSkillCatalogError::IntegrityMismatch)?;
+    if bytes.len() as u64 != expected_bytes || sha256_lower_hex(&bytes) != expected_sha256 {
+        return Err(ProductSkillCatalogError::IntegrityMismatch);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -1083,6 +1110,8 @@ struct ProductSkillCatalogState {
     project_pinned_approvals: Vec<ProjectSkillApproval>,
     project_active_check: Option<Arc<ProjectActiveChecker>>,
     allow_bot_pins: bool,
+    user_override_data_dir: Option<PathBuf>,
+    user_override_project_id: Option<String>,
     exposure_target: OnceLock<ProjectSkillExposureTarget>,
     shutdown: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
@@ -2695,6 +2724,7 @@ impl ProductSkillCatalogState {
         if let Some(src) = source
             && src != EMBEDDED_REVIEWED_CATALOG_SOURCE
             && src != PROJECT_APPROVED_CATALOG_SOURCE
+            && src != USER_OVERRIDE_CATALOG_SOURCE
             && !(self.allow_bot_pins && src == BOT_PIN_CATALOG_SOURCE)
         {
             return Err(ProductSkillCatalogError::DisallowedSource);
@@ -2797,6 +2827,32 @@ impl ProductSkillCatalogState {
                 .and_then(|files| files.get(rel_path))
                 .ok_or(ProductSkillCatalogError::UnknownFile)?;
             Cow::Borrowed(bytes.as_slice())
+        } else if item.source == USER_OVERRIDE_CATALOG_SOURCE {
+            if rel_path != "SKILL.md" {
+                return Err(ProductSkillCatalogError::UnknownFile);
+            }
+            let Some(data_dir) = self.user_override_data_dir.as_deref() else {
+                return Err(ProductSkillCatalogError::Revoked);
+            };
+            let choices = crate::agent_instructions::read_skill_source_choices(
+                data_dir,
+                self.user_override_project_id.as_deref(),
+            );
+            if crate::agent_instructions::resolve_effective_skill_source(&choices, id, false, true)
+                != crate::agent_instructions::SkillSourceChoice::User
+                || (choices.project_choice_for(id) == Some("project")
+                    && self.project_binding.is_some())
+            {
+                return Err(ProductSkillCatalogError::Revoked);
+            }
+            let Some(path) = item.user_override_path.as_deref() else {
+                return Err(ProductSkillCatalogError::Revoked);
+            };
+            Cow::Owned(verify_and_read_user_override_file(
+                path,
+                target_bytes,
+                target_sha256,
+            )?)
         } else if item.source == PROJECT_APPROVED_CATALOG_SOURCE {
             let binding = self.project_binding.as_ref().ok_or_else(|| {
                 state.revoke_project();
@@ -3347,6 +3403,64 @@ impl ProductSkillCatalogState {
                 reason: Some(catalog_host::error_reason(&err)),
             });
             return Err(err);
+        }
+        if item.source == USER_OVERRIDE_CATALOG_SOURCE {
+            let Some(data_dir) = self.user_override_data_dir.as_deref() else {
+                Self::remove_pending_reservation(&mut state.pending_reads, &key, reservation_id);
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: Some(source),
+                    version: Some(version),
+                    bytes: Some(bytes),
+                    sha256: Some(sha256),
+                    approval_version,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            };
+            let choices = crate::agent_instructions::read_skill_source_choices(
+                data_dir,
+                self.user_override_project_id.as_deref(),
+            );
+            let still_user = crate::agent_instructions::resolve_effective_skill_source(
+                &choices, &item.id, false, true,
+            ) == crate::agent_instructions::SkillSourceChoice::User
+                && !(choices.project_choice_for(&item.id) == Some("project")
+                    && self.project_binding.is_some());
+            let file_ok = item.user_override_path.as_deref().is_some_and(|path| {
+                verify_and_read_user_override_file(path, bytes, &sha256).is_ok()
+            });
+            if !still_user || !file_ok {
+                Self::remove_pending_reservation(&mut state.pending_reads, &key, reservation_id);
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: Some(source),
+                    version: Some(version),
+                    bytes: Some(bytes),
+                    sha256: Some(sha256),
+                    approval_version,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some(if still_user {
+                        "integrity_mismatch"
+                    } else {
+                        "revoked"
+                    }),
+                });
+                return Err(if still_user {
+                    ProductSkillCatalogError::IntegrityMismatch
+                } else {
+                    ProductSkillCatalogError::Revoked
+                });
+            }
         }
         if item.source == PROJECT_APPROVED_CATALOG_SOURCE {
             let Some(binding) = self.project_binding.as_ref() else {
@@ -4068,6 +4182,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                 pin_source,
                 project_pin,
                 bot_pin_files,
+                user_override_path,
             ) = if entry.source == EMBEDDED_REVIEWED_CATALOG_SOURCE {
                 let release = find_reviewed_release(&entry.id, &entry.version)
                     .ok()
@@ -4134,6 +4249,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                     "reviewed",
                     None,
                     None,
+                    None,
                 )
             } else if entry.source == PROJECT_APPROVED_CATALOG_SOURCE {
                 let proj_snapshot = snapshot
@@ -4189,6 +4305,33 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                     "project_approved",
                     Some(pin.clone()),
                     None,
+                    None,
+                )
+            } else if entry.source == USER_OVERRIDE_CATALOG_SOURCE {
+                let user_pin = snapshot
+                    .user_overrides
+                    .iter()
+                    .find(|p| p.id == entry.id)
+                    .ok_or_else(|| format!("missing user override for {:?}", entry.id))?;
+                if user_pin.version != entry.version
+                    || user_pin.sha256 != entry.sha256
+                    || entry.body_bytes != Some(user_pin.bytes)
+                    || entry.reference_count != Some(0)
+                    || !is_lower_hex(&user_pin.sha256, 64)
+                {
+                    return Err(format!(
+                        "mismatched user override metadata for {:?}",
+                        entry.id
+                    ));
+                }
+                (
+                    user_pin.sha256.clone(),
+                    user_pin.bytes,
+                    false,
+                    USER_OVERRIDE_CATALOG_SOURCE,
+                    None,
+                    None,
+                    Some(user_pin.canonical_path.clone()),
                 )
             } else if allow_bot_pins && entry.source == BOT_PIN_CATALOG_SOURCE {
                 let bot_pin = bot_pins
@@ -4239,6 +4382,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                     BOT_PIN_CATALOG_SOURCE,
                     None,
                     Some(raw_files),
+                    None,
                 )
             } else {
                 return Err(format!("disallowed catalog source {:?}", entry.source));
@@ -4283,6 +4427,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                     files: file_plans,
                     project_pin,
                     bot_pin_files,
+                    user_override_path,
                 },
             );
         }
@@ -4350,6 +4495,8 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             project_pinned_approvals,
             project_active_check,
             allow_bot_pins,
+            user_override_data_dir: snapshot.user_override_data_dir.clone(),
+            user_override_project_id: snapshot.user_override_project_id.clone(),
             exposure_target: OnceLock::new(),
             shutdown: Arc::clone(&shutdown),
             active_conns: Arc::new(AtomicUsize::new(0)),
@@ -4488,10 +4635,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     resolution: &AutoSkillResolution,
     class_b_off: bool,
 ) -> Option<ActiveSkillMcpSession> {
-    if class_b_off
-        || provider.skill_transport() == SkillTransport::Host
-        || !has_non_mandatory_auto_skill(resolution)
-    {
+    if class_b_off || !provider.supports_skills_mcp() || !has_non_mandatory_auto_skill(resolution) {
         return None;
     }
     if !probe_af_supports_skill_mcp(af_bin) {
@@ -5332,6 +5476,9 @@ async fn prepare_pins_with_skipped_for_project(
                                 pins: kept_pins,
                             }),
                             project_catalog_unavailable_reason: None,
+                            user_overrides: Vec::new(),
+                            user_override_data_dir: None,
+                            user_override_project_id: None,
                         },
                         bot_binding,
                         bot_pins: kept_bot_pins,

@@ -10,8 +10,7 @@ import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
-import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
-import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
+import { buildApprovalWarningReasons, NaraApprovalWarningSlot } from "@/components/nara";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { usePendingToolApprovals } from "@/components/shell/sidebar/sidebar-bots";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
@@ -33,10 +32,11 @@ import { platform } from "@/lib/platform";
 import { useProject, useTranscript } from "@/lib/queries";
 import {
   extractToolApprovalId,
+  normalizeSecurityWarning,
   submitSessionToolApprovalDecision,
   toApprovalRequestItem,
 } from "@/lib/tool-approvals";
-import { hasLoadedRootTurn, type TranscriptState } from "@/lib/transcript/reducer";
+import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { FactoryInboxCard, factoryInboxKind, isFactoryNotice } from "./factory-inbox";
 import { InboxActions, PrReviewStatus } from "./inbox-actions";
@@ -44,36 +44,107 @@ import { SettledLine } from "./settled-line";
 import { TriageCard } from "./triage-card";
 
 function MirroredFallback({ item }: { item: InboxItem }) {
+  const { lang, t } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
+  const normalizedSecurity = normalizeSecurityWarning(item.securityWarning);
   const duplicateBody =
     typeof item.body === "string" &&
-    typeof item.securityWarning === "string" &&
-    item.body.trim() === item.securityWarning.trim();
+    normalizedSecurity !== undefined &&
+    item.body.trim() === normalizedSecurity.trim();
   const visibleBody = duplicateBody ? null : item.body;
-  const invisibleCount = countInvisibleControlChars([
-    item.title,
-    item.securityWarning,
-    visibleBody,
-  ]);
+  const invisibleCount = countInvisibleControlChars([item.title, normalizedSecurity, visibleBody]);
+  const reasons = buildApprovalWarningReasons({
+    securityWarning: normalizedSecurity,
+    invisibleCount,
+    securityLabel: t("approval.securityWarningLabel"),
+    lang: locale,
+    compact: true,
+    securityTestId: "inbox-fallback-security-warning",
+    invisibleTestId: "inbox-fallback-invisible-chars-warning",
+  });
   return (
-    <div className="space-y-2 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
-      <h3 className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
+    <div className="space-y-1.5 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 shadow-[var(--lift-1)]">
+      <h3 className="truncate text-[length:var(--t-body)] font-medium text-[var(--fg)]">
         {formatVisibleApprovalText(item.title)}
       </h3>
-      <SecurityWarningBanner
-        warning={item.securityWarning}
+      <NaraApprovalWarningSlot
+        requestId={item.id}
+        reasons={reasons}
         compact
-        testId="inbox-fallback-security-warning"
+        testId="inbox-fallback-warning"
       />
-      <InvisibleCharsWarning
-        count={invisibleCount}
-        testId="inbox-fallback-invisible-chars-warning"
-      />
-      {visibleBody && (
-        <p className="mt-1 whitespace-pre-wrap break-words text-[length:var(--t-ui)] text-[var(--fg3)]">
+      {visibleBody ? (
+        <p className="mt-1 line-clamp-1 break-words text-[length:var(--t-ui)] text-[var(--fg3)]">
           {formatVisibleApprovalText(visibleBody)}
         </p>
-      )}
+      ) : null}
     </div>
+  );
+}
+
+function ApprovalListSummaryRow({
+  item,
+  onOpenDetail,
+}: {
+  item: InboxItem;
+  onOpenDetail?: () => void;
+}) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const approvalId = extractToolApprovalId(item.id);
+  const approvalsQuery = usePendingToolApprovals();
+  const matched = approvalId
+    ? approvalsQuery.data?.find((rec) => rec.approvalId === approvalId)
+    : undefined;
+  const matchedItem = matched ? toApprovalRequestItem(matched) : null;
+  const normalizedSecurity = normalizeSecurityWarning(
+    item.securityWarning ?? matched?.securityWarning,
+  );
+  const invisibleCount = countInvisibleControlChars([
+    item.title,
+    item.body,
+    normalizedSecurity,
+    matchedItem?.title,
+    matchedItem?.command,
+    matchedItem?.reason,
+  ]);
+  const summaryParts: string[] = [];
+  if (normalizedSecurity) {
+    summaryParts.push(isKo ? "보안 경고 포함" : "Security warning");
+  }
+  if (invisibleCount > 0) {
+    summaryParts.push(isKo ? `숨은 문자 ${invisibleCount}개` : `${invisibleCount} hidden chars`);
+  }
+  const warningHint = summaryParts.join(" · ");
+  const commandSummary =
+    !normalizedSecurity && typeof item.body === "string" && item.body.trim().length > 0
+      ? formatVisibleApprovalText(item.body.split(/\r?\n/, 1)[0]?.trim() ?? "")
+      : null;
+
+  return (
+    <button
+      type="button"
+      data-testid={`inbox-approval-summary-${item.id}`}
+      onClick={() => onOpenDetail?.()}
+      className="nara-focus-inset flex w-full flex-col gap-1 rounded-[var(--r-xl)] bg-[var(--card)] px-4 py-3 text-left shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
+    >
+      <span className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+        {formatVisibleApprovalText(item.title)}
+      </span>
+      {warningHint ? (
+        <span
+          data-testid="inbox-entry-warning-summary"
+          data-invisible-count={invisibleCount > 0 ? invisibleCount : undefined}
+          className="truncate text-[length:var(--t-2xs)] font-medium text-[var(--failed)]"
+        >
+          {warningHint}
+        </span>
+      ) : commandSummary ? (
+        <span className="truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+          {commandSummary}
+        </span>
+      ) : null}
+    </button>
   );
 }
 
@@ -335,6 +406,7 @@ export function InboxEntry({
   item,
   focused = false,
   selected = false,
+  listSummaryMode = false,
   staggerIndex,
   onSelect,
   onOpenDetail,
@@ -342,16 +414,35 @@ export function InboxEntry({
   item: InboxItem;
   focused?: boolean;
   selected?: boolean;
+  listSummaryMode?: boolean;
   staggerIndex?: number;
   onSelect?: () => void;
   onOpenDetail?: () => void;
 }) {
   const project = useProject(item.projectId);
   const { lang, t } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
   const resolved = item.status !== "open";
   const isAfItem = isAfInboxItem(item);
   const mirrors = item.kind === "approval" || item.kind === "question";
   const kindMeta = inboxKindMeta(item.kind);
+  const entryInvisibleCount = countInvisibleControlChars([
+    item.title,
+    item.body,
+    resolved
+      ? (() => {
+          const settled = InboxSettlement.safeParse(item.resolution);
+          return settled.success ? settled.data.note : null;
+        })()
+      : null,
+  ]);
+  const entryWarningReasons = buildApprovalWarningReasons({
+    invisibleCount: entryInvisibleCount,
+    securityLabel: t("approval.securityWarningLabel"),
+    lang: locale,
+    compact: true,
+    invisibleTestId: "inbox-entry-invisible-chars-warning",
+  });
 
   const verifiedRows: KeyValueItem[] = [
     ...(item.pr
@@ -480,6 +571,8 @@ export function InboxEntry({
       </div>
       {isAfItem && !resolved ? (
         <AfInboxCard item={item} />
+      ) : listSummaryMode && item.kind === "approval" && !resolved ? (
+        <ApprovalListSummaryRow item={item} onOpenDetail={onOpenDetail ?? onSelect} />
       ) : mirrors && !resolved ? (
         <MirroredRequest item={item} onOpenDetail={onOpenDetail} />
       ) : item.kind === "triage" ? (
@@ -498,18 +591,11 @@ export function InboxEntry({
           <h3 className="text-[length:var(--t-body)] font-semibold tracking-tight text-foreground">
             {formatVisibleApprovalText(item.title)}
           </h3>
-          <InvisibleCharsWarning
-            count={countInvisibleControlChars([
-              item.title,
-              item.body,
-              resolved
-                ? (() => {
-                    const settled = InboxSettlement.safeParse(item.resolution);
-                    return settled.success ? settled.data.note : null;
-                  })()
-                : null,
-            ])}
-            testId="inbox-entry-invisible-chars-warning"
+          <NaraApprovalWarningSlot
+            requestId={item.id}
+            reasons={entryWarningReasons}
+            compact
+            testId="inbox-entry-unified-warning"
           />
           {verifiedRows.length > 0 && (
             <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />

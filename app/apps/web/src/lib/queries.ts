@@ -17,8 +17,9 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useContext, useEffect, useMemo } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { t as translate } from "@/lib/i18n";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -449,51 +450,104 @@ export function useTranscript(
   return { transcript, focusedTranscript, isLoading: query.isLoading, error: query.error };
 }
 
-/** The root turns before a loaded transcript's earliest one, and loading them a page at a time. */
+export type EarlierTurnsStatus = "idle" | "loading" | "success" | "end" | "error";
+
 export interface EarlierTurns {
-  /** How many there are on the server (0 once the whole thread is loaded). */
   count: number;
   hasMore: boolean;
   loading: boolean;
-  /** Load the page before the earliest loaded turn into the session's transcript. */
+  status: EarlierTurnsStatus;
+  error: string | null;
   load: () => void;
 }
 
-/** Earlier root turns of a session's loaded transcript (scrolling up a long session). */
 export function useEarlierTurns(sessionId: string): EarlierTurns {
   const client = useClient();
+  const inFlightSessionsRef = useRef<Set<string>>(new Set());
+  const [phase, setPhase] = useState<{
+    readonly sessionId: string;
+    readonly loadedOnce: boolean;
+    readonly error: string | null;
+  }>({ sessionId, loadedOnce: false, error: null });
+
+  const scopedPhase =
+    phase.sessionId === sessionId ? phase : { sessionId, loadedOnce: false, error: null };
+
   const count = useTranscriptsStore((s) => s.byId[sessionId]?.earlierTurns ?? 0);
   const hasMore = useTranscriptsStore((s) => {
     const transcript = s.byId[sessionId];
     return transcript ? hasEarlierTurns(transcript) : false;
   });
   const page = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (targetSessionId: string) => {
       const guard = captureConnectionResponseGuard();
-      const t = useTranscriptsStore.getState().byId[sessionId];
+      const t = useTranscriptsStore.getState().byId[targetSessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
       if (!t || !before || !hasEarlierTurns(t)) return;
-      const snap = await client.getSessionSnapshot(sessionId, {
+      const snap = await client.getSessionSnapshot(targetSessionId, {
         turns: TRANSCRIPT_PAGE_TURNS,
         before,
         countEarlier: false,
       });
       if (
         !isConnectionResponseGuardCurrent(guard) ||
-        !useTranscriptsStore.getState().byId[sessionId]
+        !useTranscriptsStore.getState().byId[targetSessionId]
       ) {
         return;
       }
       useTranscriptsStore.getState().load(snap, { hostInstanceId: guard.hostInstanceId });
     },
-    onError: (error) => toast.error("Couldn't load earlier turns", { description: error.message }),
+    onSuccess: (_data, targetSessionId) => {
+      inFlightSessionsRef.current.delete(targetSessionId);
+      setPhase((prev) =>
+        prev.sessionId === targetSessionId
+          ? { sessionId: targetSessionId, loadedOnce: true, error: null }
+          : prev,
+      );
+    },
+    onError: (error, targetSessionId) => {
+      inFlightSessionsRef.current.delete(targetSessionId);
+      const message = error instanceof Error ? error.message : String(error);
+      const fallbackMsg = translate("transcript.earlierError");
+      setPhase((prev) =>
+        prev.sessionId === targetSessionId
+          ? {
+              sessionId: targetSessionId,
+              loadedOnce: prev.loadedOnce,
+              error: message || fallbackMsg,
+            }
+          : prev,
+      );
+      toast.error(fallbackMsg, { description: message });
+    },
   });
+
+  const loading = page.isPending && page.variables === sessionId;
+  const status: EarlierTurnsStatus = loading
+    ? "loading"
+    : scopedPhase.error
+      ? "error"
+      : !hasMore
+        ? "end"
+        : scopedPhase.loadedOnce
+          ? "success"
+          : "idle";
+
   return {
     count,
     hasMore,
-    loading: page.isPending,
+    loading,
+    status,
+    error: scopedPhase.error,
     load: () => {
-      if (!page.isPending) page.mutate();
+      if (inFlightSessionsRef.current.has(sessionId) || loading || !hasMore) return;
+      inFlightSessionsRef.current.add(sessionId);
+      setPhase((prev) => ({
+        sessionId,
+        loadedOnce: prev.sessionId === sessionId ? prev.loadedOnce : false,
+        error: null,
+      }));
+      page.mutate(sessionId);
     },
   };
 }

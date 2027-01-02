@@ -6239,7 +6239,7 @@ async fn unapproved_repo_skills_blocked_across_all_providers_and_approved_allowe
 async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_repo() {
     use af_desk_server::agent_instructions::{
         ProjectSkillCatalogContext, SkillDeliveryMode, SkillWorkspace, SkillsInjectionRequest,
-        WorkerSkillCatalogTurnOptions, discover_skill_collisions,
+        USER_OVERRIDE_CATALOG_SOURCE, WorkerSkillCatalogTurnOptions, discover_skill_collisions,
         project_skill_trust::{
             PROJECT_APPROVED_CATALOG_SOURCE, persist_project_skill_exposures,
             resume_token_needs_project_skill_reseed,
@@ -6275,6 +6275,17 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
         .find(|r| r.id != user_slug.id && r.id != project_slug.id)
         .copied()
         .expect("identical slug");
+    let mut multi_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for r in active.iter() {
+        *multi_counts.entry(r.id.as_str()).or_default() += 1;
+    }
+    let multi_latest_opt = multi_counts
+        .into_iter()
+        .find(|(id, count)| {
+            *count >= 2 && *id != user_slug.id && *id != project_slug.id && *id != identical_slug.id
+        })
+        .and_then(|(id, _)| active.iter().rev().find(|r| r.id == id).copied());
 
     let env = TempEnv::new("skill-collision-choice-5029");
     let user_home = env.root.join("home");
@@ -6378,12 +6389,46 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
         json!({"skillSourceChoices": {(&user_slug.id): "project"}}),
         json!({"projects": {(&pid): {"skillSourceChoices": {(&project_slug.id): "user"}}}}),
         json!({"skillSourceChoices": {"../escape": "user"}}),
+        json!({"skillSourceChoices": {(MANDATORY_CODING_PRINCIPLES_SKILL_ID): "user"}}),
+        json!({"projects": {(&pid): {"skillSourceChoices": {(MANDATORY_CODING_PRINCIPLES_SKILL_ID): "project"}}}}),
         json!({"skillSourceChoices": too_many}),
     ] {
         let (st, body) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], json!("invalid_settings_patch"));
     }
+
+    let first_40: serde_json::Map<String, Value> = (0..40)
+        .map(|i| (format!("split-a-{i}"), json!("user")))
+        .collect();
+    let (st, split_ok) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"skillSourceChoices": first_40})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{split_ok}");
+    let next_25: serde_json::Map<String, Value> = (0..25)
+        .map(|i| (format!("split-b-{i}"), json!("user")))
+        .collect();
+    let (st, split_fail) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"skillSourceChoices": next_25})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{split_fail}");
+    assert_eq!(split_fail["error"]["code"], json!("invalid_settings_patch"));
+    let (st, split_clear) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"skillSourceChoices": null})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{split_clear}");
 
     let (st, rev_patch) = http_req(
         port,
@@ -6399,6 +6444,22 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{rev_patch}");
+    assert!(matches!(
+        env.open_empty_db()
+            .patch_settings_json(&env.data_dir, &json!({"projects": {(&pid): null}}),),
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    assert!(matches!(
+        env.open_empty_db()
+            .patch_settings_json(&env.data_dir, &json!({"projects": null}),),
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
     let (st, rev_skills) = http_req(
         port,
         Method::GET,
@@ -6453,14 +6514,69 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
     );
     assert!(
         non_owner_cols.iter().all(|c| {
-            c["sources"]
-                .as_array()
-                .expect("sources")
-                .iter()
-                .all(|s| s["kind"] != "project")
+            c["projectChoice"].is_null()
+                && c["sources"]
+                    .as_array()
+                    .expect("sources")
+                    .iter()
+                    .all(|s| s["kind"] != "project")
         }),
-        "non-owner collisions must omit project sources: {non_owner_cols:?}"
+        "non-owner collisions must omit project sources and projectChoice: {non_owner_cols:?}"
     );
+    if let Some(multi_latest) = multi_latest_opt {
+        let multi_dir = env.data_dir.join("skills").join(&multi_latest.id);
+        fs::create_dir_all(&multi_dir).expect("multi dir");
+        fs::write(
+            multi_dir.join("SKILL.md"),
+            format!(
+                "---\nname: {}\ndescription: Multi version differing\n---\nMULTI_DIFF_5029\n",
+                multi_latest.id
+            ),
+        )
+        .expect("write multi differing");
+        let diff_cols = discover_skill_collisions(
+            &env.data_dir,
+            &user_home,
+            Some(&pid),
+            Some(&env.workspace),
+            true,
+        );
+        let multi_matches: Vec<&Value> = diff_cols
+            .iter()
+            .filter(|c| c["slug"] == multi_latest.id)
+            .collect();
+        assert_eq!(
+            multi_matches.len(),
+            1,
+            "multi-version skill must produce exactly one collision entry: {multi_matches:?}"
+        );
+        assert_eq!(
+            multi_matches[0]["productVersion"],
+            json!(multi_latest.release.version)
+        );
+        fs::write(
+            multi_dir.join("SKILL.md"),
+            format!(
+                "---\nname: {}\ndescription: {:?}\n---\n{}\n",
+                multi_latest.parsed.name,
+                multi_latest.parsed.description,
+                multi_latest.parsed.instructions_md.trim()
+            ),
+        )
+        .expect("write multi identical");
+        let same_cols = discover_skill_collisions(
+            &env.data_dir,
+            &user_home,
+            Some(&pid),
+            Some(&env.workspace),
+            true,
+        );
+        assert!(
+            !same_cols.iter().any(|c| c["slug"] == multi_latest.id),
+            "multi-version skill matching latest release must be suppressed: {same_cols:?}"
+        );
+        let _ = fs::remove_dir_all(&multi_dir);
+    }
 
     let proj_ctx = ProjectSkillCatalogContext {
         data_dir: env.data_dir.clone(),
@@ -6545,6 +6661,37 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
         );
     }
 
+    let db_for_cmds = Arc::new(
+        af_desk_db::DeskDb::open(&env.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open server db for commands"),
+    );
+    let (cmd_sess, _) = db_for_cmds
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "provider": SupportedProvider::ALL[0].id(),
+                "role": "worker",
+                "purpose": af_desk_db::WORK_SESSION_PURPOSE,
+                "cwd": env.workspace,
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("cmd session");
+    for url in [
+        format!("/api/projects/{pid}/commands"),
+        format!("/api/sessions/{}/commands", cmd_sess.id),
+    ] {
+        let (st, cmds) = http_req(port, Method::GET, &url, None).await;
+        assert_eq!(st, StatusCode::OK, "url={url} body={cmds}");
+        let entry = cmds
+            .as_array()
+            .expect("cmds")
+            .iter()
+            .find(|c| c["name"] == user_slug.id)
+            .expect("colliding user slug must remain visible with default product entry");
+        assert_ne!(entry["description"], json!("User global override desc"));
+    }
+
     let (st, opt_user) = http_req(
         port,
         Method::PATCH,
@@ -6610,14 +6757,88 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
             );
         } else {
             let cat = cat.expect("catalog");
+            let user_entry = cat
+                .entries
+                .iter()
+                .find(|e| e.id == user_slug.id)
+                .expect("user override entry must be present in MCP catalog");
+            assert_eq!(
+                user_entry.source, USER_OVERRIDE_CATALOG_SOURCE,
+                "provider={id}: overridden user skill must use user_override source"
+            );
             assert!(
-                !cat.entries
-                    .iter()
-                    .any(|e| e.id == user_slug.id && e.source != PROJECT_APPROVED_CATALOG_SOURCE),
+                !cat.entries.iter().any(|e| {
+                    e.id == user_slug.id
+                        && e.source
+                            == af_skill_bundle::auto_resolve::EMBEDDED_REVIEWED_CATALOG_SOURCE
+                }),
                 "provider={id}: overridden user skill must omit embedded catalog entry"
             );
         }
     }
+
+    let (st, proj_pin_product) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "skillSourceChoices": { (&user_slug.id): "product" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{proj_pin_product}");
+    let pinned_product_inj =
+        resolve_required_skills_for_turn_with_project(SkillsInjectionRequest {
+            data_dir: &env.data_dir,
+            workspace: SkillWorkspace::Project(&env.workspace),
+            home_dir: Some(&user_home),
+            provider: Some(SupportedProvider::ALL[0]),
+            policy: &pin_user_policy,
+            class_b_off: false,
+            delivery_mode: &SkillDeliveryMode::InlineBody,
+            project_context: Some(&proj_ctx),
+        })
+        .expect("project explicit product overrides global user");
+    assert!(
+        !pinned_product_inj
+            .prompt_section
+            .contains("USER_GLOBAL_BODY_5029")
+    );
+    let (st, proj_clear_to_global) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "projects": {
+                (&pid): {
+                    "skillSourceChoices": { (&user_slug.id): null }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{proj_clear_to_global}");
+    let back_to_global_user =
+        resolve_required_skills_for_turn_with_project(SkillsInjectionRequest {
+            data_dir: &env.data_dir,
+            workspace: SkillWorkspace::Project(&env.workspace),
+            home_dir: Some(&user_home),
+            provider: Some(SupportedProvider::ALL[0]),
+            policy: &pin_user_policy,
+            class_b_off: false,
+            delivery_mode: &SkillDeliveryMode::InlineBody,
+            project_context: Some(&proj_ctx),
+        })
+        .expect("clearing project choice restores global user");
+    assert!(
+        back_to_global_user
+            .prompt_section
+            .contains("USER_GLOBAL_BODY_5029")
+    );
 
     let (st, cancel_user) = http_req(
         port,
@@ -6870,6 +7091,69 @@ async fn explicit_skill_collision_choice_across_global_project_and_self_hosting_
             .any(|e| e.id == "sibling-guide" && e.source == PROJECT_APPROVED_CATALOG_SOURCE),
         "canceling collision override must not drop unrelated approved sibling"
     );
+
+    let atomic_ws = env.root.join("atomic-ws");
+    fs::create_dir_all(atomic_ws.join(".agent-flow/skills").join(&project_slug.id))
+        .expect("atomic skill dir");
+    let atomic_raw = format!(
+        "---\nname: {}\ndescription: Atomic override desc\n---\nATOMIC_BODY_5029\n",
+        project_slug.id
+    );
+    fs::write(
+        atomic_ws
+            .join(".agent-flow/skills")
+            .join(&project_slug.id)
+            .join("SKILL.md"),
+        &atomic_raw,
+    )
+    .expect("write atomic skill");
+    let (st, atomic_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"AtomicSelfHost","path":atomic_ws})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{atomic_proj}");
+    let pid_atomic = atomic_proj["project"]["id"].as_str().unwrap().to_string();
+    let atomic_sha = format!(
+        "sha256:{}",
+        af_skill_bundle::tree::sha256_lower_hex(atomic_raw.as_bytes())
+    );
+    let atomic_canon = fs::canonicalize(&atomic_ws).expect("canonical atomic ws");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino = fs::metadata(&atomic_canon).expect("atomic meta").ino();
+        let atomic_scope = af_skill_bundle::tree::sha256_lower_hex(
+            format!("{pid_atomic}\0{}\0{ino}", atomic_canon.to_string_lossy()).as_bytes(),
+        );
+        let (st, atomic_resp) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "projects": {
+                    (&pid_atomic): {
+                        "skillSourceChoices": { (&project_slug.id): "project" },
+                        "approvedSkills": [{
+                            "slug": project_slug.id,
+                            "source": ".agent-flow/skills",
+                            "sha256": atomic_sha,
+                            "scope": atomic_scope
+                        }],
+                        "approvedSkillsVersion": 0
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "single PATCH atomic approval: {atomic_resp}"
+        );
+    }
 
     srv.shutdown().await;
 }

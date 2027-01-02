@@ -4,10 +4,10 @@ import type {
   ItemOf,
   SessionToolApprovalRecord,
 } from "@codeden/contracts";
-import { AlertTriangle, ShieldAlert } from "lucide-react";
-import { InvisibleCharsWarning } from "@/components/common/invisible-chars-warning";
-import { SecurityWarningBanner } from "@/components/common/security-warning-banner";
+import { AlertTriangle, RefreshCw, ShieldAlert } from "lucide-react";
+import { buildApprovalWarningReasons, NaraApprovalWarningSlot } from "@/components/nara";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { countInvisibleControlChars } from "@/lib/invisible-chars";
 import { useProject, useSession } from "@/lib/queries";
 import { normalizeSecurityWarning } from "@/lib/tool-approvals";
@@ -43,6 +43,8 @@ export function ApprovalReviewDetail({
   sessions = [],
   disconnected = false,
   onFallbackToList,
+  onReloadDetail,
+  reloadingDetail = false,
   onRevisionDraftReady,
 }: {
   readonly inboxItem: InboxItem | undefined | null;
@@ -56,13 +58,28 @@ export function ApprovalReviewDetail({
   readonly sessions?: readonly { id: string; projectId: string | null }[];
   readonly disconnected?: boolean;
   readonly onFallbackToList?: (reason: string) => void;
+  readonly onReloadDetail?: () => void;
+  readonly reloadingDetail?: boolean;
   readonly onRevisionDraftReady?: (sessionId: string) => void;
 }) {
+  const { lang, t } = useI18n();
+  const locale = lang === "ko" ? "ko" : "en";
   const safeTarget = resolveSafeApprovalTarget(inboxItem, sessions);
   const session = useSession(safeTarget.kind === "detail" ? safeTarget.sessionId : undefined);
   const project = useProject(safeTarget.kind === "detail" ? safeTarget.projectId : undefined);
   const fallbackSecurityWarning = normalizeSecurityWarning(inboxItem?.securityWarning);
-  const fallbackInvisibleCount = countInvisibleControlChars([fallbackSecurityWarning]);
+  const fallbackInvisibleCount = countInvisibleControlChars([
+    inboxItem?.title,
+    fallbackSecurityWarning,
+  ]);
+  const fallbackWarningReasons = buildApprovalWarningReasons({
+    securityWarning: fallbackSecurityWarning,
+    invisibleCount: fallbackInvisibleCount,
+    securityLabel: t("approval.securityWarningLabel"),
+    lang: locale,
+    securityTestId: "approval-review-fallback-security-warning",
+    invisibleTestId: "approval-review-fallback-invisible-chars-warning",
+  });
 
   if (safeTarget.kind === "fallback_list") {
     return (
@@ -74,15 +91,10 @@ export function ApprovalReviewDetail({
           <AlertTriangle className="size-4 shrink-0" />
           <span>요청 식별자를 안전하게 확인할 수 없어 목록으로 돌아가야 합니다.</span>
         </div>
-        <SecurityWarningBanner
-          warning={fallbackSecurityWarning}
-          compact
-          testId="approval-review-fallback-security-warning"
-        />
-        <InvisibleCharsWarning
-          count={fallbackInvisibleCount}
-          compact
-          testId="approval-review-fallback-invisible-chars-warning"
+        <NaraApprovalWarningSlot
+          requestId={inboxItem?.id ?? "ambiguous"}
+          reasons={fallbackWarningReasons}
+          testId="approval-review-fallback-warning"
         />
         <div className="font-mono text-2xs text-[var(--fg3,var(--muted-foreground))]">
           reason: {safeTarget.reason}
@@ -107,33 +119,47 @@ export function ApprovalReviewDetail({
     return (
       <section
         data-testid="approval-review-missing-detail"
-        className="flex flex-col gap-[var(--s2u)] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s4u)] text-xs text-[var(--fg3,var(--muted-foreground))]"
+        className="flex flex-col gap-[var(--s3u)] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s4u)] text-xs text-[var(--fg3,var(--muted-foreground))]"
       >
         <div className="flex items-center gap-[var(--s2u)] font-semibold text-[var(--needs,var(--status-waiting))]">
           <ShieldAlert className="size-4 shrink-0" />
           <span>승인 상세 근거를 아직 불러오지 못했습니다.</span>
         </div>
-        <SecurityWarningBanner
-          warning={fallbackSecurityWarning}
-          compact
-          testId="approval-review-fallback-security-warning"
+        <NaraApprovalWarningSlot
+          requestId={safeTarget.requestId}
+          reasons={fallbackWarningReasons}
+          testId="approval-review-fallback-warning"
         />
-        <InvisibleCharsWarning
-          count={fallbackInvisibleCount}
-          compact
-          testId="approval-review-fallback-invisible-chars-warning"
-        />
-        <p className="break-all">
+        <p className="break-all text-[var(--fg2)]">
           프로젝트 {project?.name ?? safeTarget.projectId ?? "미지정"} · 세션{" "}
           <code>{session?.id ?? safeTarget.sessionId}</code> · 요청{" "}
           <code>{safeTarget.requestId}</code>
         </p>
+        {onReloadDetail ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={reloadingDetail}
+            data-testid="approval-review-reload-btn"
+            onClick={onReloadDetail}
+            className="self-start"
+          >
+            <RefreshCw
+              className={reloadingDetail ? "mr-1.5 size-3.5 animate-spin" : "mr-1.5 size-3.5"}
+            />
+            {locale === "ko" ? "다시 불러오기" : "Reload details"}
+          </Button>
+        ) : null}
       </section>
     );
   }
 
   return (
-    <div data-testid="approval-review-detail" className="flex flex-col gap-[var(--s3u)]">
+    <div
+      data-testid="approval-review-detail"
+      className="flex min-w-0 max-w-full flex-col gap-[var(--s3u)]"
+    >
       <ApprovalCard
         key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
         item={approvalItem}

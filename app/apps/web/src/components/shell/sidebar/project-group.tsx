@@ -16,7 +16,7 @@ import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
 import { DeleteSessionDialog } from "@/components/thread/delete-session-dialog";
 import { Button } from "@/components/ui/button";
-import { statusTone } from "@/lib/format";
+import { ago, statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshotData } from "@/lib/queries";
@@ -237,7 +237,7 @@ function SessionTaskMenuRow({
   settled: boolean;
   onRequestArchive: (opener?: HTMLElement | null) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const actions = useSessionActions(session);
   const menu = useRowMenu();
   const activeSessionId = useLayoutStore((s) => s.shellSessionId);
@@ -282,7 +282,7 @@ function SessionTaskMenuRow({
       data-session-id={session.id}
       data-sidebar-row=""
       data-active={active ? "true" : undefined}
-      className={cn(rowClassName, "group/task gap-1 pr-1")}
+      className={cn(rowClassName, "group/task gap-1.5 pr-[var(--s2u)]")}
     >
       {renaming ? (
         <div className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)]">
@@ -365,10 +365,18 @@ function SessionTaskMenuRow({
             className={cn(
               "flex shrink-0 items-center",
               actions.pinned
-                ? "gap-0 group-focus-within/task:gap-[var(--s0_5u)] group-hover/task:gap-[var(--s0_5u)] has-[[data-state=open]]:gap-[var(--s0_5u)]"
+                ? "gap-1 group-focus-within/task:gap-[var(--s0_5u)] group-hover/task:gap-[var(--s0_5u)] has-[[data-state=open]]:gap-[var(--s0_5u)]"
                 : "gap-[var(--s0_5u)]",
             )}
           >
+            {actions.pinned ? (
+              <span
+                data-testid={`sidebar-pinned-time-${task.sessionId}`}
+                className="shrink-0 text-[length:var(--t-3xs)] text-[var(--fg4)] tabular-nums group-focus-within/task:hidden group-hover/task:hidden has-[[data-state=open]]:hidden"
+              >
+                {ago(session.updatedAt, lang)}
+              </span>
+            ) : null}
             {actions.canPin && (
               <button
                 type="button"
@@ -483,7 +491,7 @@ function SessionChildTaskRow({
         <div
           data-sidebar-row=""
           data-active={active ? "true" : undefined}
-          className={cn(rowClassName, "group/task gap-1 pr-1")}
+          className={cn(rowClassName, "group/task gap-1.5 pr-[var(--s2u)]")}
         >
           <Link
             to="/sessions/$sessionId"

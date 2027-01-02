@@ -467,6 +467,7 @@ test("enables PM work tasks by default, switches center session with separate dr
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
+    await darkPanel.getByTestId(`pm-work-task-detail-toggle-${copy.id}`).click();
     await darkPanel.getByTestId(`pm-work-task-pause-${copy.id}`).click();
     await expect(darkPanel.getByTestId(`pm-work-task-status-${copy.id}`)).toHaveText("멈춤");
     await darkPanel.getByTestId(`pm-work-task-resume-${copy.id}`).click();
@@ -1011,14 +1012,17 @@ test("#4992 0-task PM team summary, unconfirmed/redacted members, #4782 skill se
     await expect(page.getByTestId("swarm-batches-panel")).toBeVisible();
     await expect(page.getByTestId("swarm-slice-status-poster")).toHaveText("확인 필요");
     await expect(page.getByTestId(`pm-work-task-status-${poster.id}`)).toHaveText("확인 필요");
-    await expect(page.getByTestId(`pm-work-task-continue-${poster.id}`)).toBeVisible();
-    await expect(page.getByTestId(`pm-work-task-continue-reason-${poster.id}`)).toBeVisible();
+    await expect(page.getByTestId(`pm-work-task-continue-${poster.id}`)).toHaveCount(0);
     await expect(page.getByTestId(`pm-work-task-pause-${poster.id}`)).toHaveCount(0);
     await expect(page.getByTestId("swarm-slice-retry-poster")).toHaveCount(0);
 
     await page.getByTestId(`pm-work-task-detail-toggle-${poster.id}`).click();
     const detailPanel = page.getByTestId(`pm-work-task-detail-${poster.id}`);
     await expect(detailPanel).toBeVisible();
+    await expect(detailPanel.getByTestId(`pm-work-task-continue-${poster.id}`)).toBeVisible();
+    await expect(
+      detailPanel.getByTestId(`pm-work-task-continue-reason-${poster.id}`),
+    ).toBeVisible();
     await expect(detailPanel.getByTestId("pm-team-member-child-forum")).toContainText(
       "확인할 수 없음",
     );
@@ -1402,6 +1406,10 @@ test("#5288 (#5231) session agents list (§62): real WS live update, active/past
       .filter({ hasText: "광고 문구" })
       .first()
       .click();
+    const inlineDetail = panel.getByTestId("session-agent-live-detail");
+    await expect(inlineDetail).toBeVisible();
+    await expect(inlineDetail).toContainText("광고 문구");
+    await inlineDetail.getByTestId("session-agent-detail-expand").click();
     await expect(page).toHaveURL(new RegExp(`/sessions/${copySessionId}`));
     await expect(page.getByRole("heading", { name: "광고 문구" })).toBeVisible();
 

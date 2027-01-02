@@ -5,10 +5,25 @@ import type {
   ProjectSkillTrustIssue,
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Check, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+} from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { SettingsSection } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { isClientDisconnected, useClientDisconnected } from "@/lib/offline-guard";
 import { snapshotKey } from "@/lib/queries";
@@ -507,6 +522,8 @@ export function NewSessionSkillPicker({
   readonly onToggleSkill: (skillId: string) => void;
   readonly onPruneBlockedSkills?: (nextSelectedSkills: readonly string[]) => void;
 }) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const client = useClient();
   const commandsQuery = useQuery({
     queryKey: ["commands", "project-skill-picker", projectId, provider],
@@ -565,28 +582,26 @@ export function NewSessionSkillPicker({
         data-testid="new-session-skill-picker"
         data-project-id={projectId}
         aria-label="이번 대화 스킬 선택"
-        className="mt-[var(--s3u)] w-full rounded-[var(--r-xl)] border border-[var(--failed)]/40 bg-[var(--failed)]/10 p-[var(--s3u)] text-left"
+        className="mx-auto mb-[var(--s2u)] flex w-full max-w-[var(--sz-composer-max-width)] items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--failed)]/40 bg-[var(--failed)]/10 px-3 py-2 text-left text-2xs text-[var(--failed)]"
       >
-        <div
+        <span
           role="alert"
           data-testid="new-session-skill-picker-error"
-          className="flex flex-wrap items-center justify-between gap-2 text-2xs text-[var(--failed)]"
+          className="min-w-0 truncate"
         >
-          <span>
-            프로젝트 스킬 승인 상태를 확인하지 못해 스킬 선택을 잠갔어요. 다시 확인해 주세요.
-          </span>
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            data-testid="new-session-skill-picker-refresh-btn"
-            disabled={skillsQuery.isFetching}
-            onClick={() => void skillsQuery.refetch()}
-          >
-            <RefreshCw className={cn("size-3", skillsQuery.isFetching && "animate-spin")} />
-            다시 확인
-          </Button>
-        </div>
+          프로젝트 스킬 승인 상태를 확인하지 못해 스킬 선택을 잠갔어요.
+        </span>
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          data-testid="new-session-skill-picker-refresh-btn"
+          disabled={skillsQuery.isFetching}
+          onClick={() => void skillsQuery.refetch()}
+        >
+          <RefreshCw className={cn("size-3", skillsQuery.isFetching && "animate-spin")} />
+          다시 확인
+        </Button>
       </section>
     );
   }
@@ -639,66 +654,168 @@ export function NewSessionSkillPicker({
 
   if (entries.length === 0 && trustEval.issues.length === 0) return null;
 
+  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const filteredEntries = trimmedQuery
+    ? entries.filter(
+        (entry) =>
+          entry.slug.toLowerCase().includes(trimmedQuery) ||
+          entry.description.toLowerCase().includes(trimmedQuery) ||
+          entry.originLabel.toLowerCase().includes(trimmedQuery),
+      )
+    : entries;
+
+  const selectedPreview =
+    selectedSkills.length > 0
+      ? selectedSkills.slice(0, 2).join(", ") +
+        (selectedSkills.length > 2 ? ` 외 ${selectedSkills.length - 2}개` : "")
+      : `사용 가능 ${entries.filter((e) => e.selectable).length}개`;
+
   return (
-    <section
-      data-testid="new-session-skill-picker"
-      data-project-id={projectId}
-      aria-label="이번 대화 스킬 선택"
-      className="mt-[var(--s3u)] w-full space-y-2 rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] text-left"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-2xs font-semibold text-[var(--fg)]">
-          직접 지정 스킬 선택 ({selectedSkills.length}개 선택)
-        </span>
-        <span className="text-3xs text-[var(--fg3)]">
-          여러 개를 고르면 각 ID가 한 번씩 전달돼요 · 실제 전달 근거는 별도 확인
-        </span>
-      </div>
-      {trustEval.issues.length > 0 ? (
-        <div
-          role="alert"
-          data-testid="new-session-skill-picker-trust-issues"
-          className="space-y-1 rounded-lg border border-[var(--needs)]/40 bg-[var(--needs)]/10 px-2.5 py-2 text-2xs text-[var(--fg)]"
+    <>
+      <section
+        data-testid="new-session-skill-picker"
+        data-project-id={projectId}
+        aria-label="이번 대화 스킬 선택"
+        className="mx-auto mb-[var(--s2u)] flex w-full max-w-[var(--sz-composer-max-width)] items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] px-3 py-1.5 text-left"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2 text-2xs">
+          <SlidersHorizontal className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+          <span className="shrink-0 font-semibold text-[var(--fg)]">
+            스킬 {selectedSkills.length > 0 ? `${selectedSkills.length}개 선택` : "선택"}
+          </span>
+          <span className="min-w-0 truncate text-[var(--fg3)]">{selectedPreview}</span>
+          {trustEval.issues.length > 0 ? (
+            <span
+              data-testid="new-session-skill-picker-trust-issues-indicator"
+              className="shrink-0 font-medium text-[var(--needs)]"
+            >
+              · 확인 필요 {trustEval.issues.length}
+            </span>
+          ) : null}
+        </div>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={disabled}
+          data-testid="new-session-skill-picker-open-btn"
+          onClick={() => setPickerOpen(true)}
+          className="shrink-0"
         >
-          {trustEval.issues.map((issue, idx) => (
-            <p key={`${issue.code}-${issue.source ?? idx}`} className="flex items-start gap-1.5">
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--needs)]" />
-              <span>{trustIssueMessageKo(issue)}</span>
-            </p>
-          ))}
-        </div>
-      ) : null}
-      {entries.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {entries.map((entry) => {
-            const active = selectedSkills.includes(entry.slug);
-            return (
-              <button
-                key={entry.key}
-                type="button"
-                aria-pressed={active}
-                disabled={disabled || !entry.selectable}
-                data-testid={`composer-skill-option-${entry.key}`}
-                onClick={() => onToggleSkill(entry.slug)}
-                className={cn(
-                  "nara-focus-inset inline-flex min-h-8 items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 py-1 text-2xs transition-colors",
-                  active
-                    ? "border-[var(--action)] bg-[var(--sel)] font-semibold text-[var(--fg)]"
-                    : "border-[var(--line)] bg-[var(--s2)] text-[var(--fg2)] hover:bg-[var(--hov)]",
-                  !entry.selectable && "cursor-not-allowed opacity-55",
-                )}
-                title={entry.description || undefined}
+          {selectedSkills.length > 0 ? "스킬 변경" : "스킬 고르기"}
+        </Button>
+      </section>
+
+      <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
+        <DialogContent data-testid="new-session-skill-picker-modal" className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>이번 대화 스킬 선택 ({selectedSkills.length}개 선택)</DialogTitle>
+            <DialogDescription>
+              여러 개를 고르면 각 ID가 한 번씩 전달돼요. 실제 전달 근거는 별도 확인합니다.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-3">
+            {trustEval.issues.length > 0 ? (
+              <div
+                role="alert"
+                data-testid="new-session-skill-picker-trust-issues"
+                className="space-y-1 rounded-lg border border-[var(--needs)]/40 bg-[var(--needs)]/10 px-2.5 py-2 text-2xs text-[var(--fg)]"
               >
-                <span className="max-w-44 truncate font-mono">{entry.slug}</span>
-                <span className="rounded-[var(--r-sm)] bg-[var(--s1)] px-1 py-0.5 text-3xs text-[var(--fg3)]">
-                  {entry.originLabel}
-                </span>
-                <span className="text-3xs text-[var(--fg3)]">{entry.approvalLabel}</span>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-    </section>
+                {trustEval.issues.map((issue, idx) => (
+                  <p
+                    key={`${issue.code}-${issue.source ?? idx}`}
+                    className="flex items-start gap-1.5"
+                  >
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--needs)]" />
+                    <span>{trustIssueMessageKo(issue)}</span>
+                  </p>
+                ))}
+              </div>
+            ) : null}
+
+            <div className="flex items-center gap-2 rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--bg)] px-2.5 py-1.5">
+              <Search className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="스킬 이름 또는 설명 검색"
+                aria-label="스킬 검색"
+                data-testid="new-session-skill-picker-search"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--fg)] outline-none placeholder:text-[var(--fg4)]"
+              />
+            </div>
+
+            <div className="max-h-72 overflow-y-auto divide-y divide-[var(--line)] scroll-thin">
+              {filteredEntries.length === 0 ? (
+                <p className="py-6 text-center text-2xs text-[var(--fg3)]">
+                  일치하는 스킬이 없어요.
+                </p>
+              ) : (
+                filteredEntries.map((entry) => {
+                  const active = selectedSkills.includes(entry.slug);
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      aria-pressed={active}
+                      disabled={disabled || !entry.selectable}
+                      data-testid={`composer-skill-option-${entry.key}`}
+                      onClick={() => onToggleSkill(entry.slug)}
+                      className={cn(
+                        "nara-focus-inset flex w-full items-start gap-2.5 px-2 py-2.5 text-left transition-colors hover:bg-[var(--hov)]",
+                        active && "bg-[var(--sel)]",
+                        !entry.selectable && "cursor-not-allowed opacity-55",
+                      )}
+                      title={entry.description || undefined}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "mt-0.5 grid size-4 shrink-0 place-items-center rounded-[var(--r-sm)] border",
+                          active
+                            ? "border-[var(--brand)] bg-[var(--brand)] text-[var(--tile-fg)]"
+                            : "border-[var(--line)] bg-[var(--bg)] text-transparent",
+                        )}
+                      >
+                        <Check className="size-3" />
+                      </span>
+                      <span className="min-w-0 flex-1 space-y-0.5">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="min-w-0 truncate font-mono text-xs font-semibold text-[var(--fg)]">
+                            {entry.slug}
+                          </span>
+                          <span className="shrink-0 text-3xs text-[var(--fg3)]">
+                            {entry.originLabel} · {entry.approvalLabel}
+                          </span>
+                        </span>
+                        {entry.description ? (
+                          <span className="block line-clamp-1 text-2xs text-[var(--fg2)]">
+                            {entry.description}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="action"
+              data-testid="new-session-skill-picker-apply-btn"
+              onClick={() => setPickerOpen(false)}
+            >
+              적용 ({selectedSkills.length})
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

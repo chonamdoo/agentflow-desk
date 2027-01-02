@@ -382,13 +382,15 @@ export const WorkflowStepSpecSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("code"),
     stepName: NonEmptyIdSchema,
-    command: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
-    args: z.array(z.string().max(512)).max(32).default([]),
+    command: z.literal("links.check"),
+    sourceStateKey: z.string().min(1).max(128).optional(),
     scratchSubdir: z
       .string()
       .min(1)
       .max(128)
-      .regex(/^(?!\/)(?!.*\.\.)[a-zA-Z0-9._/-]+$/),
+      .regex(/^(?!\/)(?!.*\.\.)[a-zA-Z0-9._/-]+$/)
+      .optional(),
+    deadlineMs: z.number().int().min(1_000).max(3_600_000).optional(),
     outputKey: z.string().min(1).max(128),
   }),
   z.strictObject({

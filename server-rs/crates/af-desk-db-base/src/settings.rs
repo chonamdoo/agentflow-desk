@@ -832,6 +832,10 @@ pub fn touches_skill_source_choices(patch: &Value) -> bool {
         })
 }
 
+fn is_mandatory_product_skill_slug(slug: &str) -> bool {
+    slug.eq_ignore_ascii_case(af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+}
+
 pub fn read_global_skill_source_choices(
     settings: &Value,
 ) -> std::collections::BTreeMap<String, String> {
@@ -843,7 +847,7 @@ pub fn read_global_skill_source_choices(
         return out;
     };
     for (slug, val) in map {
-        if !is_valid_skill_source_choice_slug(slug) {
+        if !is_valid_skill_source_choice_slug(slug) || is_mandatory_product_skill_slug(slug) {
             continue;
         }
         if let Some(choice) = val.as_str()
@@ -867,7 +871,7 @@ pub fn read_project_skill_source_choices(
         return out;
     };
     for (slug, val) in map {
-        if !is_valid_skill_source_choice_slug(slug) {
+        if !is_valid_skill_source_choice_slug(slug) || is_mandatory_product_skill_slug(slug) {
             continue;
         }
         if let Some(choice) = val.as_str()
@@ -916,6 +920,11 @@ fn validate_skill_source_choices_map(
                 "{path_label}.{slug} must be 'product', '{allowed_override}', or null"
             )));
         }
+        if is_mandatory_product_skill_slug(slug) && choice != "product" {
+            return Err(invalid_settings_patch(format!(
+                "{path_label}.{slug} cannot override mandatory internal skill"
+            )));
+        }
     }
     Ok(())
 }
@@ -946,6 +955,7 @@ fn has_project_skill_approval_state(entry: &Value) -> bool {
         obj.contains_key(PROJECT_APPROVED_SKILLS_KEY)
             || obj.contains_key(PROJECT_APPROVED_SKILLS_VERSION_KEY)
             || obj.contains_key(PROJECT_APPROVED_SKILLS_PINS_KEY)
+            || obj.contains_key(SKILL_SOURCE_CHOICES_KEY)
     })
 }
 
@@ -3727,6 +3737,7 @@ pub fn validate_merged_settings(settings: &Value) -> Result<(), DbError> {
     validate_account_failover_patch(settings)?;
     validate_mobile_settings_patch(settings)?;
     validate_provider_policy_patch(settings)?;
+    validate_skill_source_choices_patch(settings)?;
     if let Some(usage) = settings.get("usage") {
         let obj = require_settings_object(usage, "usage")?;
         for field in ["budgets", "prices"] {

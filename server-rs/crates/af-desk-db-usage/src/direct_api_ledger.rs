@@ -89,11 +89,20 @@ impl DirectApiReleaseReason {
     }
 }
 
+pub const SHORT_CONTEXT_MAX_INPUT_TOKENS: i64 = 272_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheWriteByTtl {
+    pub ttl_30m: i64,
+    pub ttl_12h: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectApiTokenUsage {
     pub input_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    pub cache_write_tokens_by_ttl: Option<CacheWriteByTtl>,
     pub output_tokens: i64,
     pub reasoning_tokens: i64,
 }
@@ -104,6 +113,7 @@ pub struct DirectApiTokenRates {
     pub input_micro_usd_per_m: i64,
     pub cache_read_micro_usd_per_m: i64,
     pub cache_write_micro_usd_per_m: i64,
+    pub cache_write_micro_usd_per_m_by_ttl: Option<CacheWriteByTtl>,
     pub output_micro_usd_per_m: i64,
     pub reasoning_micro_usd_per_m: i64,
 }
@@ -297,17 +307,44 @@ fn compute_charge_micro_usd(
     if rates.rate_revision <= 0 {
         return Err(pricing_error("rate_revision must be positive"));
     }
+    let mut numerator = match rates.cache_write_micro_usd_per_m_by_ttl {
+        Some(prices) => {
+            let counts = usage
+                .cache_write_tokens_by_ttl
+                .ok_or_else(|| pricing_error("missing cache write breakdown"))?;
+            if prices.ttl_30m <= 0
+                || prices.ttl_12h <= 0
+                || counts.ttl_30m.checked_add(counts.ttl_12h) != Some(usage.cache_write_tokens)
+                || usage
+                    .input_tokens
+                    .checked_add(usage.cache_read_tokens)
+                    .and_then(|n| n.checked_add(usage.cache_write_tokens))
+                    .is_none_or(|n| n > SHORT_CONTEXT_MAX_INPUT_TOKENS)
+            {
+                return Err(pricing_error(
+                    "invalid cache write rates, breakdown or context length",
+                ));
+            }
+            checked_token_term(counts.ttl_30m, prices.ttl_30m, "cache_write_30m")?
+                .checked_add(checked_token_term(
+                    counts.ttl_12h,
+                    prices.ttl_12h,
+                    "cache_write_12h",
+                )?)
+                .ok_or_else(|| pricing_error("direct API charge sum overflowed"))?
+        }
+        None => checked_token_term(
+            usage.cache_write_tokens,
+            rates.cache_write_micro_usd_per_m,
+            "cache_write",
+        )?,
+    };
     let pairs = [
         (usage.input_tokens, rates.input_micro_usd_per_m, "input"),
         (
             usage.cache_read_tokens,
             rates.cache_read_micro_usd_per_m,
             "cache_read",
-        ),
-        (
-            usage.cache_write_tokens,
-            rates.cache_write_micro_usd_per_m,
-            "cache_write",
         ),
         (usage.output_tokens, rates.output_micro_usd_per_m, "output"),
         (
@@ -316,7 +353,6 @@ fn compute_charge_micro_usd(
             "reasoning",
         ),
     ];
-    let mut numerator: i128 = 0;
     for (tokens, rate, label) in pairs {
         let term = checked_token_term(tokens, rate, label)?;
         numerator = numerator

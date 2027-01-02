@@ -280,8 +280,9 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}/new`, {
       waitUntil: "networkidle",
     });
-    await page.getByRole("button", { name: "시작 도구" }).click();
     await expect(page.getByTestId("new-session-skill-picker")).toBeVisible();
+    await page.getByTestId("new-session-skill-picker-open-btn").click();
+    await expect(page.getByTestId("new-session-skill-picker-modal")).toBeVisible();
     await expect(
       page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
     ).toBeDisabled();
@@ -293,6 +294,8 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     ).toBeDisabled();
     await expect(page.getByTestId("composer-skill-option-catalog:beta-guide")).toHaveCount(0);
     await expect(page.getByTestId("composer-skill-option-catalog:shadowed-skill")).toHaveCount(0);
+    await page.getByTestId("new-session-skill-picker-apply-btn").click();
+    await expect(page.getByTestId("new-session-skill-picker-modal")).toHaveCount(0);
 
     const initialEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await initialEditor.click();
@@ -308,9 +311,10 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await page.goto(`${srv.url}/projects/${encodeURIComponent(projLimit.project.id)}/new`, {
       waitUntil: "networkidle",
     });
-    await page.getByRole("button", { name: "시작 도구" }).click();
+    await page.getByTestId("new-session-skill-picker-open-btn").click();
     await expect(page.getByTestId("new-session-skill-picker-trust-issues")).toContainText("128");
     await expect(page.getByTestId("composer-skill-option-catalog:over-001")).toHaveCount(0);
+    await page.getByTestId("new-session-skill-picker-apply-btn").click();
     const limitEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await limitEditor.click();
     await page.keyboard.type("/skill:over");
@@ -368,13 +372,14 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}/new`, {
       waitUntil: "networkidle",
     });
-    await page.getByRole("button", { name: "시작 도구" }).click();
+    await page.getByTestId("new-session-skill-picker-open-btn").click();
     await expect(
       page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
     ).toBeDisabled();
     await expect(
       page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
     ).toContainText("변경 후 재확인 필요");
+    await page.getByTestId("new-session-skill-picker-apply-btn").click();
     const pickerEditor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await pickerEditor.click();
     await pickerEditor.fill("/skill:beta-guide /skill:beta-guide 확인해 줘");
@@ -499,8 +504,9 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await page.goto(`${srv.url}/projects/${encodeURIComponent(projA.project.id)}/new`, {
       waitUntil: "networkidle",
     });
-    await page.getByRole("button", { name: "시작 도구" }).click();
+    await page.getByTestId("new-session-skill-picker-open-btn").click();
     await page.getByTestId("composer-skill-option-project:.agent-flow/skills::gamma-rule").click();
+    await page.getByTestId("new-session-skill-picker-apply-btn").click();
     await expect(page.getByTestId("composer-selected-skill-gamma-rule")).toBeVisible();
 
     const beforeRevokeSkills = await api<{ projectTrust?: { version?: number } }>(
@@ -518,7 +524,7 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByTestId("composer-selected-skill-gamma-rule")).toHaveCount(0);
 
-    await page.getByRole("button", { name: "시작 도구" }).click();
+    await page.getByTestId("new-session-skill-picker-open-btn").click();
     await expect(
       page.getByTestId("composer-skill-option-project:.agent-flow/skills::alpha-check"),
     ).toBeEnabled();
@@ -526,6 +532,7 @@ printf '%s\\n' '{"type":"assistant","message":{"id":"m1","role":"assistant","con
       page.getByTestId("composer-skill-option-project:.claude/skills::beta-guide"),
     ).toBeEnabled();
     await expect(page.getByTestId("composer-skill-option-catalog:beta-guide")).toHaveCount(0);
+    await page.getByTestId("new-session-skill-picker-apply-btn").click();
 
     const editor = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await expect(editor).toBeVisible();

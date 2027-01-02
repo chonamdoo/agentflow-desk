@@ -703,8 +703,8 @@ async fn maybe_prepare_inline_report_mcp_for_turn(
     {
         return None;
     }
-    let write_mcp_config_file =
-        provider.skill_transport() == crate::providers::SkillTransport::StdioConfig;
+    let write_mcp_config_file = provider.descriptor().capabilities.mcp_transport
+        == crate::providers::SkillTransport::StdioConfig;
     crate::inline_report_mcp::maybe_prepare_session_inline_report_mcp(
         data_dir,
         capability_enabled,
@@ -6087,7 +6087,7 @@ fn product_catalog_block_reason(
     if options.skill_mcp_class_b_off {
         return Some("skill_mcp_disabled");
     }
-    if official.skill_transport() == crate::providers::SkillTransport::Host {
+    if !official.supports_skills_mcp() {
         return Some("skill_transport_unsupported");
     }
     match options.skill_mcp_permission {

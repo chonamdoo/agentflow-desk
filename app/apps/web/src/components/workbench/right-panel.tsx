@@ -634,7 +634,7 @@ export function SessionRightStack({
     } else if (runningSubagents.length > 0) {
       out.push({
         id: "agents",
-        title: locale === "ko" ? "실행 중인 에이전트" : "Active agents",
+        title: locale === "ko" ? "작업 중인 에이전트" : "Active agents",
         initialCount: 3,
         items: runningSubagents.map((sub) => ({
           id: sub.id,
@@ -1476,7 +1476,11 @@ export function RightPanel({
             </div>
           )}
           {active === "agents" && agentsCapable && (
-            <SessionAgentsPanel key={sessionId} sessionId={sessionId} />
+            <SessionAgentsPanel
+              key={sessionId}
+              sessionId={sessionId}
+              onClosePanel={() => togglePanel(false, sessionId)}
+            />
           )}
           {active === "schedules" && schedulesCapable && (
             <SessionSchedulesPanel key={sessionId} sessionId={sessionId} />

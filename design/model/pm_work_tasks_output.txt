@@ -239,4 +239,31 @@ PM과 작업 이어 하기 도달 가능성: 8 / 8
   BudgetNotRechecked -> RF5
   PmStopStopsTasks -> L_RF
 PM과 작업 이어 하기 변이 검출: 10 / 10
+
+== #4833: 같은 계획의 선택 결과 전달 모델 ==
+선택 결과 전달 모델  상태 910  전이 2104  반례 0  순환 0
+  도달 valid_dev_a_and_after_a_complete
+  도달 paused_valid_done_completes
+  도달 mismatch_blocks_start_holds_dev_a
+  도달 missing_cap_holds_dev_a
+  도달 invalidated_late_done_recorded_but_after_a_blocked
+  도달 dev_a_held_while_indep_b_completes
+  도달 done_before_invalidation_preserved
+  도달 retry_attempt_two_isolates_stale_done
+  도달 retry_before_prev_done_isolates_late_done
+  도달 retry_attempt_2_completes
+선택 결과 전달 도달 가능성: 10 / 10
+  SkipFingerprintCheckOnStart -> SI1_block_start_on_mismatch
+  SkipSourceOrAttemptCheckOnStart -> SI1_block_start_on_mismatch
+  SkipRecheckBeforeAfStart -> SI1_block_start_on_mismatch
+  SkipPinCheckOnResume -> SI1_block_start_on_mismatch
+  StartWithoutSelectedInputCap -> SI1_block_start_on_mismatch
+  SkipShownAckOnApprove -> SI1_block_start_on_mismatch
+  SkipPinCheckInIsDone -> SI2_late_done_does_not_open_dependent
+  HaltWholePlanOnInvalidation -> SI3_invalidation_keeps_independent_running
+  DropValidDoneOnLaterInvalidation -> SI4_valid_completion_preserved
+  CopyStalePinOnRetry -> SI5_retry_isolates_attempts
+  OldAttemptDoneCompletesNewAttempt -> SI5_retry_isolates_attempts
+  RejectPausedValidDone -> SI_liveness_valid_dev_progress
+선택 결과 전달 변이 검출: 12 / 12
 결과: 기대대로
