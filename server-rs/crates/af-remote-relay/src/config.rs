@@ -12,7 +12,9 @@ pub const DEFAULT_MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024;
 pub const DEFAULT_MAX_HOSTS: usize = 1024;
 pub const DEFAULT_MAX_CLIENTS_PER_HOST: usize = 32;
 pub const DEFAULT_MAX_TOTAL_CLIENTS: usize = 8192;
-pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 64;
+pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 320;
+pub const DEFAULT_MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_HOST_TOTAL_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_PENDING_AUTH: usize = 256;
 pub const DEFAULT_MAX_TCP_CONNECTIONS: usize = 10_000;
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,14 +28,14 @@ pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 60;
 pub const DEFAULT_IP_RATE_BURST: u32 = 30;
 pub const DEFAULT_IP_RATE_PER_SEC: u32 = 10;
 pub const DEFAULT_IP_LIMITER_CAPACITY: usize = 16_384;
-pub const DEFAULT_CLIENT_RATE_BURST: u32 = 60;
-pub const DEFAULT_CLIENT_RATE_PER_SEC: u32 = 30;
-pub const DEFAULT_CLIENT_BYTE_BURST: u64 = 4 * 1024 * 1024;
-pub const DEFAULT_CLIENT_BYTES_PER_SEC: u64 = 1024 * 1024;
-pub const DEFAULT_HOST_RATE_BURST: u32 = 200;
-pub const DEFAULT_HOST_RATE_PER_SEC: u32 = 100;
-pub const DEFAULT_HOST_BYTE_BURST: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_HOST_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_CLIENT_RATE_BURST: u32 = 256;
+pub const DEFAULT_CLIENT_RATE_PER_SEC: u32 = 2_048;
+pub const DEFAULT_CLIENT_BYTE_BURST: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_CLIENT_BYTES_PER_SEC: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_HOST_RATE_BURST: u32 = 2_048;
+pub const DEFAULT_HOST_RATE_PER_SEC: u32 = 8_192;
+pub const DEFAULT_HOST_BYTE_BURST: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_HOST_BYTES_PER_SEC: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_CLIENT_TICKET_TTL_SECS: u64 = 60;
 pub const DEFAULT_REPLAY_CACHE_CAPACITY: usize = 16_384;
 pub const MIN_SHARED_SECRET_BYTES: usize = 32;
@@ -93,6 +95,8 @@ pub struct RelayConfig {
     pub max_clients_per_host: usize,
     pub max_total_clients: usize,
     pub max_queue_depth: usize,
+    pub max_queue_bytes: usize,
+    pub max_host_total_queued_bytes: usize,
     pub max_pending_auth: usize,
     pub max_tcp_connections: usize,
     pub auth_timeout: Duration,
@@ -154,6 +158,8 @@ impl RelayConfig {
             max_clients_per_host: DEFAULT_MAX_CLIENTS_PER_HOST,
             max_total_clients: DEFAULT_MAX_TOTAL_CLIENTS,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            max_queue_bytes: DEFAULT_MAX_QUEUE_BYTES,
+            max_host_total_queued_bytes: DEFAULT_MAX_HOST_TOTAL_QUEUED_BYTES,
             max_pending_auth: DEFAULT_MAX_PENDING_AUTH,
             max_tcp_connections: DEFAULT_MAX_TCP_CONNECTIONS,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
@@ -215,6 +221,8 @@ impl RelayConfig {
             || self.max_clients_per_host == 0
             || self.max_total_clients == 0
             || self.max_queue_depth == 0
+            || self.max_queue_bytes == 0
+            || self.max_host_total_queued_bytes == 0
             || self.max_pending_auth == 0
             || self.max_tcp_connections == 0
             || self.ip_rate_burst == 0
