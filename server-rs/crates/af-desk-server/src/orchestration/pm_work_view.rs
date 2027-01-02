@@ -279,11 +279,19 @@ impl WorkSnapshot {
         if let Some(provider) = self.session_providers.get(&task.slice.slice_id) {
             session_providers.insert(task.slice.slice_id.clone(), provider.clone());
         }
+        let mut notes = HashMap::new();
+        if let Some((session_id, known)) = task
+            .session_id
+            .as_ref()
+            .and_then(|id| self.notes.get_key_value(id))
+        {
+            notes.insert(session_id.clone(), known.clone());
+        }
         Self {
             session_id: self.session_id.clone(),
             project_id: self.project_id.clone(),
             tasks: vec![task],
-            notes: HashMap::new(),
+            notes,
             session_providers,
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: self.read_only_blocked_providers.clone(),

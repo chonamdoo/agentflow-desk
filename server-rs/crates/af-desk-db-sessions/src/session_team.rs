@@ -490,7 +490,7 @@ impl SessionsDb<'_> {
         &self,
         ended_since: &str,
     ) -> Result<Vec<LiveTeamSession>, DbError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare_cached(LIVE_TEAM_SESSIONS_SQL)?;
             Ok(stmt
                 .query_map(params![WORK_SESSION_PURPOSE, ended_since], |row| {

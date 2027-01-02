@@ -2979,7 +2979,9 @@ async fn every_conversation_lists_its_agents_once_and_says_what_it_cannot_see() 
     let first = fx.agents(&desk.pm, "scope=active&limit=1").await;
     let cursor = first["nextCursor"].as_str().expect("next");
     let list = format!("/api/sessions/{}/agents", desk.pm);
+    let padded = cursor.replacen('.', ".0", 1);
     for path in [
+        format!("{list}?cursor={padded}"),
         format!("{list}?scope=past&cursor={cursor}"),
         format!("/api/sessions/{chat}/agents?scope=active&cursor={cursor}"),
         format!("{list}?cursor=bad"),
@@ -3047,32 +3049,69 @@ async fn every_conversation_lists_its_agents_once_and_says_what_it_cannot_see() 
     let (_, heard) = next_agents_frame(&mut sockets[2], &elsewhere["revision"]).await;
     assert!(heard.iter().all(|id| *id == other.pm), "{heard:?}");
 
+    let loose_dir = fx.root.join("loose");
+    fs::create_dir_all(&loose_dir).expect("loose dir");
+    let loose = json!({
+        "provider": "claude", "role": "worker", "cwd": loose_dir, "title": "프로젝트 없는 대화",
+    });
+    let loose = fx.ok(Method::POST, "/api/sessions", Some(loose)).await;
+    let loose = loose["sessionId"].as_str().expect("chat").to_string();
+    fx.rule_with(json!({
+        "when": "혼자 온 일도 나눠 줘",
+        "steps": [{ "emit": recorded[..blue_done] }],
+    }));
+    fx.say(&loose, "혼자 온 일도 나눠 줘").await;
+    let spread = fx
+        .until_agents(&loose, "past", "the loose team is over", |view| {
+            view["counts"] == agent_counts(&[("done", 2)])
+        })
+        .await;
+    assert_eq!(spread["projectId"], Value::Null, "{spread}");
+    for ws in &mut sockets[..2] {
+        let (notice, _) = next_agents_frame(ws, &spread["revision"]).await;
+        assert_eq!(notice["sessionId"], loose, "{notice}");
+        assert_eq!(notice["projectId"], Value::Null, "{notice}");
+    }
+
     db.create_provider_account(&json!({
         "id": "acc-agents", "providerKind": "claude",
         "label": "owner@example.com", "authMode": "subscription_cli",
     }))
     .expect("account");
-    change(
-        "UPDATE sessions SET account_id = 'acc-agents' WHERE id = ?1",
-        &chat,
-    );
     let chat_path = format!("/api/sessions/{chat}/agents?scope=past");
-    let owned = fx.ok(Method::GET, &chat_path, None).await;
-    assert_eq!(
-        owned["items"][0]["accountLabel"], "owner@example.com",
-        "{owned}"
-    );
-    let (status, read) = fx.call_as(&reader, Method::GET, &chat_path, None).await;
-    assert_eq!(status, StatusCode::OK, "{read}");
-    assert_eq!(read["revision"], owned["revision"], "{read}");
-    assert!(read["items"][0].get("accountLabel").is_none(), "{read}");
-    assert!(!read.to_string().contains("owner@example.com"), "{read}");
+    let loose_path = format!("/api/sessions/{loose}/agents?scope=past");
+    for (path, session_id) in [(&chat_path, &chat), (&loose_path, &loose)] {
+        change(
+            "UPDATE sessions SET account_id = 'acc-agents' WHERE id = ?1",
+            session_id,
+        );
+        let owned = fx.ok(Method::GET, path, None).await;
+        assert_eq!(
+            owned["items"][0]["accountLabel"], "owner@example.com",
+            "{owned}"
+        );
+        let (status, read) = fx.call_as(&reader, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(read["revision"], owned["revision"], "{read}");
+        assert!(read["items"][0].get("accountLabel").is_none(), "{read}");
+        assert!(!read.to_string().contains("owner@example.com"), "{read}");
+    }
     for (path, session_id) in [(&chat_path, &chat), (&list, &desk.pm)] {
         let (status, denied) = fx.call_as("wrong", Method::GET, path, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{denied}");
         fx.hides(&stranger, Method::GET, path, session_id, None)
             .await;
     }
+
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    let without_tasks = fx.agents(&desk.pm, "scope=active").await;
+    assert_eq!(without_tasks["taskCounts"], Value::Null, "{without_tasks}");
+    assert_eq!(without_tasks["items"], json!([]), "{without_tasks}");
 }
 
 #[tokio::test]
@@ -5700,6 +5739,7 @@ mod prior_attempt_readonly {
         assert_eq!(replaced["attempt"], 1, "{replaced}");
         assert_eq!(replaced["reason"], "superseded", "{replaced}");
         assert_eq!(replaced["target"]["sessionId"], first_session, "{replaced}");
+        assert!(replaced["endedAt"].is_string(), "{replaced}");
 
         let count_turns = |sid: &str| -> i64 {
             db.with_conn(|conn| {
@@ -5780,6 +5820,53 @@ mod prior_attempt_readonly {
         .await;
         let archived_detail = fx.ok(Method::GET, &detail_path, None).await;
         assert!(archived_detail["attempts"][0]["sessionId"].is_null());
+
+        let earlier = async |observation: &str| {
+            let past = fx.every_agent(&desk.pm, "past", 100).await;
+            let first_key = format!("task:{}:{first_id}:1", desk.pm);
+            let row = past
+                .into_iter()
+                .find(|item| item["key"] == first_key)
+                .expect("the earlier attempt stays listed");
+            assert_eq!(
+                row["target"],
+                json!({ "type": "task", "sessionId": desk.pm, "taskId": retry_id }),
+                "{row}"
+            );
+            let view = fx.agents(&desk.pm, "scope=past").await;
+            assert_eq!(view["observation"], observation, "{view}");
+            assert_eq!(
+                view["counts"].is_null(),
+                observation != "observed",
+                "{view}"
+            );
+            assert!(view["taskCounts"].is_object(), "{view}");
+            row
+        };
+        earlier("observed").await;
+        let change_first = |sql: &str| {
+            db.with_conn(|conn| Ok(conn.execute(sql, [&first_session])?))
+                .expect("change the first attempt")
+        };
+        let failed_turns = change_first("UPDATE turns SET status = 'failed' WHERE session_id = ?1");
+        assert!(failed_turns > 0);
+        change_first("UPDATE pm_swarm_slices SET request_json = NULL WHERE session_id = ?1");
+        let noted = change_first(
+            "UPDATE items SET kind = 'error', data = '{\"error\":{\"message\":\"첫 시도가 깨졌어요\"}}' \
+             WHERE rowid = (SELECT MAX(rowid) FROM items WHERE session_id = ?1)",
+        );
+        assert_eq!(noted, 1);
+        let failed = earlier("observed").await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(failed["detail"], "첫 시도가 깨졌어요", "{failed}");
+
+        change_first("UPDATE sessions SET provider = 'ollama' WHERE id = ?1");
+        let hidden = earlier("unsupported").await;
+        assert_eq!(hidden["unobserved"], json!(["children"]), "{hidden}");
+        assert_eq!(hidden["provider"], "ollama", "{hidden}");
+        change_first("UPDATE sessions SET deleted_at = '2027-01-02T00:00:00.000Z' WHERE id = ?1");
+        let gone = earlier("unobservable").await;
+        assert_eq!(gone["unobserved"], json!(["children"]), "{gone}");
     }
 }
 

@@ -433,9 +433,19 @@ impl WorkTasks {
             }))
         })
         .await?;
-        let Some(mut snapshot) = loaded else {
-            return Ok(None);
-        };
+        match loaded {
+            Some(snapshot) => Ok(Some(self.complete(db, data_dir, snapshot, max_age).await)),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) async fn complete(
+        &self,
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        mut snapshot: WorkSnapshot,
+        max_age: Duration,
+    ) -> WorkSnapshot {
         let settings = af_desk_db::read_settings_json(data_dir);
         if !snapshot.tasks.is_empty() {
             for provider in crate::providers::SupportedProvider::ALL {
@@ -466,7 +476,7 @@ impl WorkTasks {
         }
         snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
         snapshot.blocks = self.blocks(db, data_dir, &snapshot).await;
-        Ok(Some(snapshot))
+        snapshot
     }
 }
 

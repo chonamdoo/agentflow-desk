@@ -5813,7 +5813,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 `GET /api/sessions/:id/agents?scope=active|past&limit=&cursor=`
 
 - `scope`를 빼면 `active`다. `limit`은 1~100이고 빼면 50이다. 다른 값은 `400 invalid_request`다.
-- 인증이 없으면 `401`이다. 허용 프로젝트 밖이거나 없는 대화는 같은 `404 session_not_found`다. `mobile:readonly`도 읽는다.
+- 인증이 없으면 `401`이다. 허용 프로젝트 밖이거나 없는 대화는 같은 `404 session_not_found`다. `mobile:readonly`도 읽는다. 프로젝트가 없는 대화는 `GET /api/sessions/:id`와 같은 범위 규칙으로 읽는다.
+- `settings.sessions.pmWorkTasks`가 꺼져 있으면 작업을 읽지 않고 `af`도 부르지 않는다. 작업 줄은 없고 `taskCounts`는 `null`이다. 대화의 팀원은 그대로 준다.
+- 한 응답의 대화·작업·앞 시도·팀원은 DB의 한 순간을 함께 읽은 것이다. run의 상태는 그다음에 읽는다.
 
 ```json
 {"schema":"desk-session-agents/1","sessionId":"<대화>","projectId":"<프로젝트 또는 null>",
@@ -5834,9 +5836,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - **한 실행은 한 줄이다.** 줄의 이름은 `key`다.
   - 작업은 `task:<부모 대화>:<작업>:<시도>`다. 작업 세션과 `af` run은 따로 줄을 만들지 않는다. 앞 시도는 다른 줄이다. 승인을 기다리는 계획의 작업은 넣지 않는다.
-  - 팀원은 `thread:<대화>:<childThreadId>`다. 여러 턴에 나와도 한 줄이다. 중복 제거와 끝 판정은 §54.8의 집계 하나(`DeskDb::read_session_team`, 모든 턴)를 그대로 쓴다. 끝난 뒤 늦게 온 진행은 되살리지 않는다. 감독 역할(`coordinator`, `monitor`, `narrator`)은 넣지 않는다.
+  - 팀원은 `thread:<대화>:<childThreadId>`다. 여러 턴에 나와도 한 줄이다. 중복 제거와 끝 판정은 §54.8의 집계 하나(`session_team_on_conn`, 모든 턴)를 그대로 쓴다. 토큰은 읽지 않는다. 끝난 뒤 늦게 온 진행은 되살리지 않는다. 감독 역할(`coordinator`, `monitor`, `narrator`)은 넣지 않는다.
 - `parentKey`는 부모 줄의 `key`다. 작업 안 팀원은 그 작업이나 부모 팀원을 가리킨다. 부모 줄은 다른 `scope`나 다른 페이지에 있을 수 있다.
-- `counts`는 작업과 팀원을 더한 줄 수다. `taskCounts`는 작업만 센다. PM 대화가 아니면 `taskCounts`는 `null`이다. 작업 안 팀원은 `taskCounts`에 넣지 않는다.
+- `counts`는 작업과 팀원을 더한 줄 수다. `taskCounts`는 작업만 센다. 프로젝트가 있는 PM 대화가 아니면 `taskCounts`는 `null`이다. 작업 안 팀원은 `taskCounts`에 넣지 않는다.
 - `scope`마다 마지막 페이지까지 읽은 줄 수는 `counts.active`, `counts.past`와 같다.
 
 | 묶음 | `status` | 작업 | 팀원 |
@@ -5849,8 +5851,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `past` | `unconfirmed` | 바뀌었지만 끝을 보지 못한 앞 시도 | 끝을 보지 못함 |
 
 - `reason`은 까닭의 코드다. 작업은 §54.4의 값과 `superseded`, 팀원은 `turn`, `approval`, `usage_limit`, `declined`다. `detail`은 기다리거나 막히거나 실패한 줄의 한 줄 설명이다(200자, 비밀 가림). 둘 다 없으면 `null`이다.
-- `target`은 상세로 갈 곳이다. `type`은 `session`(`sessionId`), `run`(`runId`), `task`(`sessionId`는 부모 대화, `taskId`), `teammate`(`sessionId`, `threadId`, `turnId`, `itemId`) 가운데 하나다. 모르는 값이면 이동을 그리지 않는다.
-- 새것이 먼저다. `active`는 시작, `past`는 끝난 시각 순이다.
+- `target`은 상세로 갈 곳이다. `type`은 `session`(`sessionId`), `run`(`runId`), `task`(`sessionId`는 부모 대화, `taskId`), `teammate`(`sessionId`, `threadId`, `turnId`, `itemId`) 가운데 하나다. 모르는 값이면 이동을 그리지 않는다. 작업의 대화가 보관됐거나 지워졌으면 `session`을 쓰지 않는다. 앞 시도의 `task`는 지금 시도의 `taskId`를 가리킨다.
+- 새것이 먼저다. `active`는 시작, `past`는 끝난 시각 순이다. 끝을 확인한 앞 시도의 `endedAt`은 마지막 턴이 끝난 시각이다.
 
 ### 62.3 확인할 수 없음
 
@@ -5860,15 +5862,15 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 |---|---|---|
 | `observed` | 모두 볼 수 있다. `0`은 정말 없다는 뜻이다 | 수 |
 | `unsupported` | 제공자가 팀원을 알려 주지 않는다 | `null` |
-| `unobservable` | 지금은 읽을 수 없다(모르는 제공자, `AFDESK_B_OFF=1`) | `null` |
+| `unobservable` | 지금은 읽을 수 없다(모르는 제공자, 지워진 작업 대화, `AFDESK_B_OFF=1`) | `null` |
 
-- `unobserved`는 못 본 곳이다. `children`은 이 대화의 팀원, `taskChildren`은 작업 안 팀원이다. 못 본 작업 줄의 `unobserved`에는 `children`이 있다.
+- `unobserved`는 못 본 곳이다. `children`은 이 대화의 팀원, `taskChildren`은 작업 안 팀원이다. 못 본 작업 줄의 `unobserved`에는 `children`이 있다. 보관된 작업 대화의 팀원은 계속 읽는다.
 - 한 곳이라도 못 보면 `counts`는 `null`이다. 둘이 섞이면 `unobservable`이 이긴다. 본 줄은 `items`에 그대로 준다. `taskCounts`는 작업 기록에서 세므로 그대로 준다.
 
 ### 62.4 이어 읽기
 
 - `cursor`는 뜻을 풀지 않는 문자열이다. `(대화, scope, revision)`에 묶인다.
-- 그사이 목록이 바뀌면 `409 agents_cursor_stale`이다. 첫 페이지부터 다시 읽는다. 다른 대화나 다른 `scope`의 커서, 깨진 커서는 `400 invalid_cursor`다.
+- 그사이 목록이 바뀌면 `409 agents_cursor_stale`이다. 첫 페이지부터 다시 읽는다. 다른 대화나 다른 `scope`의 커서, 깨진 커서, 목록 밖을 가리키는 커서는 `400 invalid_cursor`다.
 - `revision`은 두 `scope`의 모든 줄로 만든다. 누가 읽어도 같다. 진행 중인 팀원의 말과 토큰은 넣지 않으므로 그것만으로 커서가 낡지 않는다. 계정 이름도 넣지 않는다.
 
 ### 62.5 계정 이름
@@ -5877,7 +5879,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 62.6 이벤트
 
-목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
+목록이 바뀌면 `/ws`로 `{"type":"session_agents","action":"updated","projectId","sessionId","revision","at"}`를 보낸다. 내용은 싣지 않는다. 허용 프로젝트 밖의 휴대폰에는 가지 않는다. `projectId`가 `null`이면 그 대화를 읽을 수 있는 휴대폰에 간다. 클라이언트는 `revision`이 다르면 다시 읽는다. 저장하지 않는 알림이라 대화를 열 때와 다시 연결할 때 한 번 읽는다. 앞 시도의 대화를 보관하는 것처럼 턴과 작업이 그대로인 변경은 알리지 않는다. 다음에 읽으면 `revision`이 바뀌어 있다.
 
 ## 변경 기록
 

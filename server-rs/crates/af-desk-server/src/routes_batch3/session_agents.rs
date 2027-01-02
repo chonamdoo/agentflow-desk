@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use af_desk_db::DbError;
 use af_protocol::host_mode::HostMode;
@@ -8,13 +8,15 @@ use http_body_util::Full;
 use hyper::Response;
 
 use super::Batch3Context;
-use super::work_tasks::{may_see, no_session};
+use super::work_tasks::no_session;
 use crate::account_failover::lookup_account_label;
 use crate::batch1_context::db_error_response;
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_owner_approval_actor, parse_query_map, run_db};
+use crate::mobile_project_scope::session_in_scope;
 use crate::orchestration::pm_work::READ_BOARD_MAX_AGE;
 use crate::orchestration::session_agents::{
-    AccountView, AgentScope, CursorError, SessionAgents, load_session_agents,
+    AccountView, AgentScope, CursorError, load_session_agents,
 };
 use crate::routes_wave0::json_response_opts;
 
@@ -52,11 +54,24 @@ impl ListQuery {
     }
 }
 
+async fn is_visible(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Box<Reply>> {
+    let scope = super::recall_scope_for_request(ctx)
+        .map_err(|err| Box::new(err.into_response(ctx.csp_host, ctx.skip_csp)))?;
+    let id = session_id.to_string();
+    run_db(ctx.db, move |db| {
+        session_in_scope(db, &Registry::aliases(db)?, &scope, &id)
+    })
+    .await
+    .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))
+}
+
 async fn account_labels(
     ctx: &Batch3Context<'_>,
-    agents: &SessionAgents,
+    session_ids: HashSet<String>,
 ) -> Result<HashMap<String, String>, DbError> {
-    let session_ids = agents.session_ids();
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     run_db(ctx.db, move |db| {
         let accounts = db.list_provider_accounts()?;
         let mut labels = HashMap::new();
@@ -76,7 +91,7 @@ async fn account_labels(
 }
 
 pub(super) async fn list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply {
-    match may_see(ctx, session_id).await {
+    match is_visible(ctx, session_id).await {
         Ok(true) => {}
         Ok(false) => return no_session(ctx, session_id),
         Err(reply) => return *reply,
@@ -98,26 +113,31 @@ pub(super) async fn list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply {
         Ok(agents) => agents,
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let labels = if is_owner_approval_actor(ctx.actor) {
-        match account_labels(ctx, &agents).await {
-            Ok(labels) => Some(labels),
+    let page = match agents.page(query.scope, query.cursor.as_deref(), query.limit) {
+        Ok(page) => page,
+        Err(CursorError::Invalid) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_cursor", "Invalid cursor");
+        }
+        Err(CursorError::Stale) => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "agents_cursor_stale",
+                "The agent list changed. Read it again from the first page",
+            );
+        }
+    };
+    let accounts = if is_owner_approval_actor(ctx.actor) {
+        match account_labels(ctx, page.session_ids()).await {
+            Ok(labels) => AccountView::Owner(labels),
             Err(err) => return db_error_response(err, &ctx.as_batch1()),
         }
     } else {
-        None
+        AccountView::Hidden
     };
-    let accounts = labels
-        .as_ref()
-        .map_or(AccountView::Hidden, AccountView::Owner);
-    match agents.page_json(query.scope, query.cursor.as_deref(), query.limit, &accounts) {
-        Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
-        Err(CursorError::Invalid) => {
-            ctx.err(StatusCode::BAD_REQUEST, "invalid_cursor", "Invalid cursor")
-        }
-        Err(CursorError::Stale) => ctx.err(
-            StatusCode::CONFLICT,
-            "agents_cursor_stale",
-            "The agent list changed. Read it again from the first page",
-        ),
-    }
+    json_response_opts(
+        StatusCode::OK,
+        &page.to_json(&accounts),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }

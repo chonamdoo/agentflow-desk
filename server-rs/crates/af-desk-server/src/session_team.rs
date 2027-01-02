@@ -18,24 +18,37 @@ pub enum TeamSight {
     Observed(Box<TeamReading>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamSupport {
+    Observable,
+    Unsupported,
+    Unobservable,
+}
+
+pub fn team_support(provider: &str) -> TeamSupport {
+    match lookup_provider_contract(provider) {
+        None => TeamSupport::Unobservable,
+        Some(contract) if !contract.delegation.live_subagent_stream.is_supported() => {
+            TeamSupport::Unsupported
+        }
+        Some(_) if is_class_b_off() => TeamSupport::Unobservable,
+        Some(_) => TeamSupport::Observable,
+    }
+}
+
 pub fn observe_team(
     db: &DeskDb,
     session_id: &str,
     provider: &str,
     scope: TeamScope,
 ) -> Result<TeamSight, DbError> {
-    let Some(contract) = lookup_provider_contract(provider) else {
-        return Ok(TeamSight::Unobservable);
-    };
-    if !contract.delegation.live_subagent_stream.is_supported() {
-        return Ok(TeamSight::Unsupported);
-    }
-    if is_class_b_off() {
-        return Ok(TeamSight::Unobservable);
-    }
-    Ok(TeamSight::Observed(Box::new(
-        db.read_session_team(session_id, scope)?,
-    )))
+    Ok(match team_support(provider) {
+        TeamSupport::Unsupported => TeamSight::Unsupported,
+        TeamSupport::Unobservable => TeamSight::Unobservable,
+        TeamSupport::Observable => {
+            TeamSight::Observed(Box::new(db.read_session_team(session_id, scope)?))
+        }
+    })
 }
 
 impl TeamSight {
