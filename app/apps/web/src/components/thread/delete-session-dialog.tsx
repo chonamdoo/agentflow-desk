@@ -14,7 +14,17 @@ import { listSessionSchedules } from "@/components/workbench/session-schedules-a
 import { useI18n } from "@/lib/i18n";
 import type { useSessionActions } from "@/lib/session-actions";
 
-const SCHEDULE_CASCADE_PREFIX = "session_has_schedules:";
+const SCHEDULE_CASCADE_PREFIXES = [
+  "session_has_active_schedules:",
+  "schedule_revision_conflict:",
+] as const;
+
+function stripScheduleCascadePrefix(failure: string): string | null {
+  for (const prefix of SCHEDULE_CASCADE_PREFIXES) {
+    if (failure.startsWith(prefix)) return failure.slice(prefix.length);
+  }
+  return null;
+}
 
 export function DeleteSessionDialog({
   session,
@@ -33,7 +43,10 @@ export function DeleteSessionDialog({
   const { lang, t } = useI18n();
   const isKo = lang === "ko";
   const [error, setError] = useState<string | null>(null);
-  const [cascadeRevision, setCascadeRevision] = useState<string | null>(null);
+  const [cascadeInfo, setCascadeInfo] = useState<{
+    readonly revision: string;
+    readonly activeTitles: readonly string[];
+  } | null>(null);
   return (
     <AlertDialog
       open
@@ -51,16 +64,27 @@ export function DeleteSessionDialog({
             {t("sessionMenu.deleteBody")}
           </AlertDialogDescription>
         </AlertDialogHeader>
-        {cascadeRevision && (
-          <p
+        {cascadeInfo && (
+          <div
             role="alert"
             data-testid="delete-session-cascade-schedules-warning"
-            className="text-[length:var(--t-2xs)] text-[var(--needs)]"
+            className="space-y-1 text-[length:var(--t-2xs)] text-[var(--needs)]"
           >
-            {isKo
-              ? "이 대화에 연결된 스레드 자동화 예약이 있습니다. 계속 삭제하면 연결된 예약도 함께 지워집니다."
-              : "This conversation has thread schedules. Confirming will permanently delete those schedules too."}
-          </p>
+            <p>
+              {isKo
+                ? `이 대화에 켜져 있는 스레드 자동화 예약 ${cascadeInfo.activeTitles.length}개가 있습니다. 계속 삭제하면 연결된 예약도 함께 지워집니다.`
+                : `This conversation has ${cascadeInfo.activeTitles.length} active thread schedule(s). Confirming will permanently delete them too.`}
+            </p>
+            {cascadeInfo.activeTitles.length > 0 && (
+              <ul className="list-disc pl-4 text-[var(--fg2)]">
+                {cascadeInfo.activeTitles.map((name) => (
+                  <li key={name} className="truncate">
+                    {name}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         )}
         {error ? (
           <p role="alert" className="text-[length:var(--t-2xs)] text-[var(--failed)]">
@@ -78,23 +102,35 @@ export function DeleteSessionDialog({
             disabled={actions.deleteBlocked !== null}
             onClick={(event) => {
               event.preventDefault();
-              const req = cascadeRevision
-                ? { cascadeSchedules: true, expectedSchedulesRevision: cascadeRevision }
+              const req = cascadeInfo
+                ? { cascadeSchedules: true, expectedSchedulesRevision: cascadeInfo.revision }
                 : undefined;
               void actions.deleteSession(req).then(async (failure) => {
                 if (!failure) {
                   onClose();
                   return;
                 }
-                if (failure.startsWith(SCHEDULE_CASCADE_PREFIX)) {
-                  const detail = failure.slice(SCHEDULE_CASCADE_PREFIX.length);
+                const cascadeDetail = stripScheduleCascadePrefix(failure);
+                if (cascadeDetail !== null) {
                   const latest = await listSessionSchedules(session.id).catch(() => null);
                   if (latest?.schedulesRevision) {
-                    setCascadeRevision(latest.schedulesRevision);
-                    setError(null);
+                    const activeTitles = latest.schedules
+                      .filter((item) => item.state === "active")
+                      .map((item) => item.title);
+                    setCascadeInfo({
+                      revision: latest.schedulesRevision,
+                      activeTitles,
+                    });
+                    setError(
+                      failure.startsWith("schedule_revision_conflict:")
+                        ? isKo
+                          ? "예약 목록이 방금 바뀌어 최신 목록으로 다시 불러왔어요. 확인 후 한 번 더 눌러 주세요."
+                          : "Schedules changed; refreshed the latest list. Review and confirm again."
+                        : null,
+                    );
                     return;
                   }
-                  setError(detail);
+                  setError(cascadeDetail);
                   return;
                 }
                 setError(failure);
@@ -103,7 +139,7 @@ export function DeleteSessionDialog({
           >
             {actions.deleting
               ? t("sessionMenu.deleting")
-              : cascadeRevision
+              : cascadeInfo
                 ? isKo
                   ? "예약까지 함께 삭제"
                   : "Delete with schedules"

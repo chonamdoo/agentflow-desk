@@ -585,15 +585,24 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
     await schedTab.click();
 
     await expect(page.getByTestId("session-schedules-panel")).toBeVisible();
-    await page.getByTestId("session-schedule-new-btn").click();
     const fullPrompt = "매주 월요일 오전 9시 저장소 상태와 열린 작업 요약을 정리해 주세요.";
-    await page.getByTestId("session-schedule-title-input").fill("주간 점검");
-    await page.getByTestId("session-schedule-cadence-input").fill("매주 월요일 오전 9시");
-    await page.getByTestId("session-schedule-prompt-input").fill(fullPrompt);
-    await page.getByTestId("session-schedule-create-draft-btn").click();
+    const extDraftRes = await page.request.post(
+      `${server.url}/api/sessions/${session.id}/schedule-drafts`,
+      {
+        headers: auth,
+        data: {
+          requestId: "e2e-ext-draft-1",
+          title: "주간 점검",
+          promptMd: fullPrompt,
+          scheduleText: "매주 월요일 오전 9시",
+        },
+      },
+    );
+    expect(extDraftRes.ok()).toBe(true);
 
     const draftsSection = page.getByTestId("session-schedule-drafts");
     await expect(draftsSection).toBeVisible();
+    await expect(draftsSection).toContainText("주간 점검");
     await expect(draftsSection).toContainText(fullPrompt);
     await expect(
       draftsSection.locator("[data-testid^='session-schedule-draft-autonomy-']").first(),
@@ -605,11 +614,67 @@ test("real-server thread schedules draft confirm, WS session_schedules live upda
     const listSection = page.getByTestId("session-schedules-list");
     await expect(listSection).toBeVisible();
     await expect(listSection).toContainText("주간 점검");
+    await expect(listSection).toContainText(/켜짐|Active/);
+
+    const listRes = await page.request.get(`${server.url}/api/sessions/${session.id}/schedules`, {
+      headers: auth,
+    });
+    expect(listRes.ok()).toBe(true);
+    const listJson = (await listRes.json()) as {
+      schedules: Array<{ id: string; revision: string }>;
+    };
+    const createdSchedule = listJson.schedules[0];
+    if (!createdSchedule) throw new Error("expected created schedule");
+
+    const extPauseRes = await page.request.post(
+      `${server.url}/api/sessions/${session.id}/schedules/${createdSchedule.id}/pause`,
+      {
+        headers: auth,
+        data: {
+          requestId: "e2e-ext-pause-1",
+          expectedRevision: createdSchedule.revision,
+        },
+      },
+    );
+    expect(extPauseRes.ok()).toBe(true);
+    await expect(listSection).toContainText(/일시정지|Paused/);
+
+    const pausedList = (await (
+      await page.request.get(`${server.url}/api/sessions/${session.id}/schedules`, {
+        headers: auth,
+      })
+    ).json()) as { schedules: Array<{ id: string; revision: string }> };
+    const pausedSchedule = pausedList.schedules[0];
+    if (!pausedSchedule) throw new Error("expected paused schedule");
+    const extResumeRes = await page.request.post(
+      `${server.url}/api/sessions/${session.id}/schedules/${createdSchedule.id}/resume`,
+      {
+        headers: auth,
+        data: {
+          requestId: "e2e-ext-resume-1",
+          expectedRevision: pausedSchedule.revision,
+        },
+      },
+    );
+    expect(extResumeRes.ok()).toBe(true);
+    await expect(listSection).toContainText(/켜짐|Active/);
+
+    const runResponsePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res.url().includes(`/api/sessions/${session.id}/schedules/${createdSchedule.id}/run`),
+    );
     await listSection
       .getByRole("button", { name: /지금 실행|Run now/ })
       .first()
       .click();
-    await expect(listSection).toContainText("주간 점검");
+    const runRes = await runResponsePromise;
+    expect(runRes.ok()).toBe(true);
+    const runBody = (await runRes.json()) as { run?: { decision?: string } };
+    expect(runBody.run?.decision).toBe("started");
+    await expect(
+      page.getByText(/예약 작업을 지금 실행했어요|Triggered schedule run/),
+    ).toBeVisible();
   } finally {
     await server.stop();
   }

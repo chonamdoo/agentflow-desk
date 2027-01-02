@@ -35,5 +35,5 @@ export const useFailoverNoticesStore = create<FailoverNoticesState>()((set) => (
       delete next[sessionId];
       return { failedHandoffs: next };
     }),
-  clear: () => set((s) => ({ epoch: s.epoch + 1, failedHandoffs: {} })),
+  clear: () => set((s) => ({ epoch: s.epoch + 1 })),
 }));

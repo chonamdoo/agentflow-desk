@@ -24,6 +24,8 @@ function formatAutonomyLabel(autonomy: string | null | undefined, isKo: boolean)
   const value = autonomy?.trim();
   if (!value) return isKo ? "권한 미확인" : "Unknown autonomy";
   switch (value) {
+    case "auto":
+      return isKo ? "자동 실행 (auto)" : "Auto (auto)";
     case "full":
       return isKo ? "전체 자동 실행 (full)" : "Full autonomy (full)";
     case "supervised":
@@ -36,12 +38,43 @@ function formatAutonomyLabel(autonomy: string | null | undefined, isKo: boolean)
   }
 }
 
+function formatQuestionReason(reason: string, isKo: boolean): string {
+  switch (reason.trim()) {
+    case "missing_time":
+      return isKo
+        ? "실행할 시각을 함께 적어 주세요 (예: 오전 9시)."
+        : "Specify a time of day (e.g. 9:00 AM).";
+    case "missing_cycle":
+      return isKo
+        ? "반복 주기를 함께 적어 주세요 (예: 매일, 매주 월요일)."
+        : "Specify a repeating cycle (e.g. daily, every Monday).";
+    case "one_time":
+      return isKo
+        ? "일회성 일정이 아니라 반복되는 주기를 적어 주세요."
+        : "Enter a repeating schedule rather than a one-time date.";
+    default:
+      return reason;
+  }
+}
+
 function formatRunRejectionReason(reason: string | null | undefined, isKo: boolean): string {
   switch (reason) {
     case "turn_running":
       return isKo
         ? "이 대화에서 다른 작업이 실행 중이라 지금은 시작할 수 없어요."
         : "Another turn is already running in this conversation.";
+    case "waiting_for_user":
+      return isKo
+        ? "사용자 응답이나 승인을 기다리는 중이라 지금은 시작할 수 없어요."
+        : "Waiting for your reply or approval in this conversation.";
+    case "messages_waiting":
+      return isKo
+        ? "대기 중인 메시지가 있어 먼저 처리된 뒤 실행할 수 있어요."
+        : "Queued messages are waiting in this conversation.";
+    case "workspace_busy":
+      return isKo
+        ? "같은 작업 폴더에서 다른 작업이 실행 중이라 잠시 보류됐어요."
+        : "The workspace is currently busy with another run.";
     case "limit_resume_waiting":
       return isKo
         ? "한도 해제 후 이어가기 대기 중이라 지금은 시작할 수 없어요."
@@ -401,7 +434,9 @@ export function SessionSchedulesPanel({ sessionId }: { sessionId: string }) {
                       className="space-y-1 rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-[var(--needs)]"
                     >
                       {draft.questions.map((question) => (
-                        <div key={`${question.field}-${question.reason}`}>{question.reason}</div>
+                        <div key={`${question.field}-${question.reason}`}>
+                          {formatQuestionReason(question.reason, isKo)}
+                        </div>
                       ))}
                     </div>
                   )}

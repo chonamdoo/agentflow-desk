@@ -1131,8 +1131,12 @@ export function useSessionActions(session: Session) {
       const pending = deleteMutation.mutateAsync(opts).then(
         () => null,
         (error) => {
-          if (error instanceof ApiRequestError && error.code === "session_has_schedules") {
-            return `session_has_schedules:${message(error)}`;
+          if (
+            error instanceof ApiRequestError &&
+            (error.code === "session_has_active_schedules" ||
+              error.code === "schedule_revision_conflict")
+          ) {
+            return `${error.code}:${message(error)}`;
           }
           return message(error);
         },

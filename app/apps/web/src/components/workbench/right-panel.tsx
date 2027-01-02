@@ -95,7 +95,8 @@ function isLoopbackHostname(hostname: string): boolean {
     host === "::1" ||
     host === "::" ||
     host.startsWith("127.") ||
-    host.startsWith("::ffff:127.")
+    host.startsWith("::ffff:127.") ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)
   );
 }
 
@@ -686,6 +687,7 @@ export function SessionRightStack({
     git.data?.files,
     openRightTab,
     locale,
+    subagentItems,
   ]);
 
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
