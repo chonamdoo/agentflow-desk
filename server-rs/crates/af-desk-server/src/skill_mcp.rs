@@ -4235,9 +4235,13 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             );
         }
 
-        manifest_skills.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
+        manifest_skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.source.cmp(&b.source)));
         let mut sorted_entries = snapshot.entries.clone();
-        sorted_entries.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.id.cmp(&b.id)));
+        sorted_entries.sort_by(|a, b| {
+            a.id.cmp(&b.id)
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.version.cmp(&b.version))
+        });
 
         let manifest = PinManifestV3 {
             schema: SKILL_MCP_PIN_MANIFEST_SCHEMA_V3,
@@ -4342,7 +4346,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
         let compact_index_section = if is_bot_v3 {
             let mut section =
                 format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256);
-            for entry in &snapshot.entries {
+            for entry in &catalog_state.entries {
                 if entry.source != PROJECT_APPROVED_CATALOG_SOURCE {
                     let desc = sanitize_mcp_description(&entry.description);
                     section.push_str(&format!("- {}: {}\n", entry.id, desc));
