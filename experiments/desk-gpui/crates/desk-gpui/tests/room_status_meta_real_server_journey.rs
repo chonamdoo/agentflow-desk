@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode, RoomDetail,
+    ConfirmSessionScheduleDraftRequest, CreateBotRequest, CreateRoomRequest,
+    CreateSessionScheduleDraftRequest, DeskClient, DeskConfig, DeskError, HostMode,
+    InstallOriginRecoveryErrorKind, RoomDetail, SessionScheduleActionRequest, SessionStatus,
+    classify_install_origin_recovery_error,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement,
@@ -350,6 +353,192 @@ pub fn run() {
                 .any(|m| Some(&m.message_id) == pair.reply_message_id.as_ref()
                     && !m.is_user_sender())
         );
+        let project = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/projects",
+            &serde_json::json!({ "source": { "type": "local", "path": server.root.display().to_string() } }),
+        );
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        let created_session = http_post_json(
+            &server.url,
+            &server.token,
+            "/api/sessions",
+            &serde_json::json!({
+                "projectId": project_id,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": server.root.display().to_string(),
+                "text": "ROOM_META_OK schedule check"
+            }),
+        );
+        let session_id = created_session["session"]["id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let settle_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = client
+                .get_session_snapshot(&session_id, Some(1))
+                .await
+                .expect("get_session_snapshot");
+            if snap.session.status == SessionStatus::Idle {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "initial schedule session never became idle: {:?}",
+                snap.session.status
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let sched_list = client
+            .list_session_schedules(&session_id)
+            .await
+            .expect("list_session_schedules on real af-desk-server");
+        assert_eq!(sched_list.session_id, session_id);
+        assert!(sched_list.access.can_manage);
+        assert!(sched_list.schedules.is_empty());
+        assert!(sched_list.drafts.is_empty());
+
+        let draft_resp = client
+            .create_session_schedule_draft(
+                &session_id,
+                &CreateSessionScheduleDraftRequest {
+                    request_id: format!("gpui-journey-draft-{session_id}"),
+                    title: Some("매일 아침 점검".to_string()),
+                    prompt_md: "ROOM_META_OK 매일 점검을 실행하세요".to_string(),
+                    schedule_text: Some("매일 오전 9시".to_string()),
+                    timezone: Some("Asia/Seoul".to_string()),
+                },
+            )
+            .await
+            .expect("create_session_schedule_draft on real af-desk-server");
+        let draft = draft_resp.draft.expect("created draft");
+        assert_eq!(draft.state, "ready");
+        assert_eq!(draft.next_runs_ms.len(), 3);
+        assert_eq!(draft.prompt_md, "ROOM_META_OK 매일 점검을 실행하세요");
+        let draft_autonomy = draft
+            .autonomy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .expect("draft autonomy must be present")
+            .to_string();
+
+        let confirmed_resp = client
+            .confirm_session_schedule_draft(
+                &session_id,
+                &draft.id,
+                &ConfirmSessionScheduleDraftRequest {
+                    request_id: format!("gpui-journey-confirm-{session_id}"),
+                    expected_revision: draft.revision.clone(),
+                    confirmed_next_runs_ms: draft.next_runs_ms.clone(),
+                    confirmed_autonomy: draft_autonomy.clone(),
+                },
+            )
+            .await
+            .expect("confirm_session_schedule_draft on real af-desk-server");
+        let schedule = confirmed_resp.schedule.expect("confirmed schedule");
+        assert!(schedule.is_active());
+        assert_eq!(schedule.autonomy, draft_autonomy);
+        assert_eq!(schedule.next_runs_ms.len(), 3);
+
+        let run_resp = client
+            .run_session_schedule_now(
+                &session_id,
+                &schedule.id,
+                &SessionScheduleActionRequest {
+                    request_id: format!("gpui-journey-run-{session_id}"),
+                    expected_revision: schedule.revision.clone(),
+                },
+            )
+            .await
+            .expect("run_session_schedule_now on real af-desk-server");
+        let run = run_resp.run.expect("run response must carry run outcome");
+        assert!(
+            matches!(
+                run.decision.as_str(),
+                "started" | "rejected" | "held" | "skipped"
+            ),
+            "unexpected run decision: {run:?}"
+        );
+        if run.decision == "started" {
+            assert!(run.turn_id.is_some(), "started run must carry turn_id");
+        } else {
+            assert!(
+                run.reason.as_deref().is_some_and(|r| !r.is_empty()),
+                "non-started run must carry reason: {run:?}"
+            );
+        }
+
+        let paused_resp = client
+            .pause_session_schedule(
+                &session_id,
+                &schedule.id,
+                &SessionScheduleActionRequest {
+                    request_id: format!("gpui-journey-pause-{session_id}"),
+                    expected_revision: schedule.revision.clone(),
+                },
+            )
+            .await
+            .expect("pause_session_schedule on real af-desk-server");
+        let paused_schedule = paused_resp.schedule.expect("paused schedule");
+        assert_ne!(paused_schedule.revision, schedule.revision);
+        assert_eq!(paused_schedule.pause_reason.as_deref(), Some("user"));
+
+        let stale_err = client
+            .resume_session_schedule(
+                &session_id,
+                &schedule.id,
+                &SessionScheduleActionRequest {
+                    request_id: format!("gpui-journey-stale-{session_id}"),
+                    expected_revision: schedule.revision.clone(),
+                },
+            )
+            .await
+            .expect_err("stale revision must fail with 409");
+        assert!(
+            matches!(stale_err, DeskError::HttpStatus { status: 409, .. }),
+            "expected 409 conflict for stale revision, got: {stale_err:?}"
+        );
+        assert_eq!(
+            stale_err.api_error_code().as_deref(),
+            Some("schedule_revision_conflict")
+        );
+
+        let refreshed_list = client
+            .list_session_schedules(&session_id)
+            .await
+            .expect("re-list schedules after 409");
+        let refreshed_item = refreshed_list
+            .schedules
+            .iter()
+            .find(|item| item.id == schedule.id)
+            .expect("refreshed schedule item");
+        assert_eq!(refreshed_item.revision, paused_schedule.revision);
+        assert!(refreshed_item.last_run.is_some() || refreshed_item.active_run.is_some());
+
+        let recovery = client
+            .inspect_install_origin_recovery()
+            .await
+            .expect("inspect_install_origin_recovery on real af-desk-server");
+        assert!(!recovery.origin.is_empty());
+        assert!(!recovery.marker_state.is_empty());
+        assert!(recovery.settings_readable);
+        if recovery.blocked_code.as_deref() == Some("install_origin_already_confirmed") {
+            let confirm_err = client
+                .confirm_install_origin_recovery(Some(recovery.settings_generation))
+                .await
+                .expect_err("already confirmed origin must reject confirm");
+            assert_eq!(
+                classify_install_origin_recovery_error(&confirm_err),
+                InstallOriginRecoveryErrorKind::AlreadyConfirmed
+            );
+        }
         (bot, done, failed, progress)
     });
     println!("REAL_SERVER_READY|url={}|bot_id={}", server.url, bot.bot_id);

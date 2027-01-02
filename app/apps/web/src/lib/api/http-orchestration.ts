@@ -695,8 +695,18 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
     },
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
-    deleteSession: (id) =>
-      http.call("DELETE", `/sessions/${enc(id)}`, undefined, (v) => DeleteSessionResponse.parse(v)),
+    deleteSession: (id, opts) =>
+      http.call(
+        "DELETE",
+        `/sessions/${enc(id)}`,
+        opts?.cascadeSchedules
+          ? {
+              cascadeSchedules: true,
+              expectedSchedulesRevision: opts.expectedSchedulesRevision,
+            }
+          : undefined,
+        (v) => DeleteSessionResponse.parse(v),
+      ),
     getSessionWorktreeRemoval: (id) =>
       http.get(`/sessions/${enc(id)}/worktree-removal`, (v) => WorktreeRemovalTarget.parse(v)),
     removeSessionWorktree: (id, request) =>

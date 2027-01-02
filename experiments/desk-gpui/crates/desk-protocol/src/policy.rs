@@ -201,6 +201,127 @@ impl PolicyEvaluateResponse {
     }
 }
 
+pub const INSTALL_ORIGIN_UNKNOWN_CODE: &str = "install_origin_unknown";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryCounts {
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub pending_limit_resumes: u64,
+    #[serde(default)]
+    pub pending_limit_notifications: u64,
+    #[serde(default)]
+    pub pending_restart_continues: u64,
+    #[serde(default)]
+    pub pending_bot_restart_continues: u64,
+    #[serde(default)]
+    pub enabled_automations: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryInspection {
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub marker_state: String,
+    #[serde(default)]
+    pub rollback_state: String,
+    #[serde(default)]
+    pub settings_readable: bool,
+    #[serde(default)]
+    pub allowlist_key_absent: bool,
+    #[serde(default)]
+    pub current_limit_resume_mode: Option<String>,
+    #[serde(default)]
+    pub effective_limit_resume_mode: Option<String>,
+    #[serde(default)]
+    pub settings_generation: u64,
+    #[serde(default)]
+    pub counts: InstallOriginRecoveryCounts,
+    #[serde(default)]
+    pub can_confirm: bool,
+    #[serde(default)]
+    pub blocked_code: Option<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryReport {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub previous_marker_state: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub previous_limit_resume_mode: Option<String>,
+    #[serde(default)]
+    pub saved_limit_resume_mode: String,
+    #[serde(default)]
+    pub seeded_allowlist: bool,
+    #[serde(default)]
+    pub closed_resumes: usize,
+    #[serde(default)]
+    pub closed_notifications: usize,
+    #[serde(default)]
+    pub closed_restart_continues: usize,
+    #[serde(default)]
+    pub closed_bot_restart_continues: usize,
+    #[serde(default)]
+    pub settings_generation: u64,
+    #[serde(default)]
+    pub counts: InstallOriginRecoveryCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOriginRecoveryConfirmRequest {
+    pub confirm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOriginRecoveryErrorKind {
+    OwnerRequired,
+    UnsupportedServer,
+    AlreadyConfirmed,
+    RollbackReconciliationRequired,
+    GenerationConflict,
+    Other,
+}
+
+pub fn classify_install_origin_recovery_error(err: &DeskError) -> InstallOriginRecoveryErrorKind {
+    let code = err.api_error_code();
+    match (err, code.as_deref()) {
+        (DeskError::HttpStatus { status: 403, .. }, _) | (_, Some("owner_required")) => {
+            InstallOriginRecoveryErrorKind::OwnerRequired
+        }
+        (
+            DeskError::HttpStatus {
+                status: 404 | 405 | 501,
+                ..
+            },
+            _,
+        ) => InstallOriginRecoveryErrorKind::UnsupportedServer,
+        (_, Some("install_origin_already_confirmed")) => {
+            InstallOriginRecoveryErrorKind::AlreadyConfirmed
+        }
+        (_, Some("rollback_reconciliation_required")) => {
+            InstallOriginRecoveryErrorKind::RollbackReconciliationRequired
+        }
+        (DeskError::HttpStatus { status: 409, .. }, _) => {
+            InstallOriginRecoveryErrorKind::GenerationConflict
+        }
+        _ => InstallOriginRecoveryErrorKind::Other,
+    }
+}
+
 impl DeskClient {
     pub async fn evaluate_policy(
         &self,
@@ -208,6 +329,29 @@ impl DeskClient {
     ) -> Result<PolicyEvaluateResponse, DeskError> {
         let url = self.config().http_url("api/policy/evaluate")?;
         self.post_url_json(url, req).await
+    }
+
+    pub async fn inspect_install_origin_recovery(
+        &self,
+    ) -> Result<InstallOriginRecoveryInspection, DeskError> {
+        let url = self
+            .config()
+            .http_url("api/settings/install-origin/recovery")?;
+        self.get_url_json(url).await
+    }
+
+    pub async fn confirm_install_origin_recovery(
+        &self,
+        expected_generation: Option<u64>,
+    ) -> Result<InstallOriginRecoveryReport, DeskError> {
+        let url = self
+            .config()
+            .http_url("api/settings/install-origin/recovery")?;
+        let body = InstallOriginRecoveryConfirmRequest {
+            confirm: true,
+            expected_generation,
+        };
+        self.post_url_json(url, &body).await
     }
 }
 

@@ -106,7 +106,7 @@ internal fun ShellScreen(
     conversationKey: String? = null,
     navPane: (@Composable (onCloseDrawer: () -> Unit) -> Unit)? = null,
     rightPane: (@Composable () -> Unit)? = null,
-    rightPaneTitle: String = "한눈에 보기",
+    rightPaneTitle: String = "스레드",
     layoutFoldState: NaraLayoutFoldState? = null,
     onLayoutFoldStateChange: ((NaraLayoutFoldState) -> Unit)? = null,
     content: @Composable (splitProjects: Boolean) -> Unit,

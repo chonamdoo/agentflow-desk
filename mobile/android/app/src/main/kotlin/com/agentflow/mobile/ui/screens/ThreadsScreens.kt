@@ -1110,7 +1110,8 @@ private fun BotThreadMessageList(
             turnJumpBookmarkStore.clearScope(botTurnJumpScopeKey)
         }
     }
-    val canShowBotTurnJumpRail = bot != null &&
+    val canShowBotTurnJumpRail = com.agentflow.mobile.core.designsystem.components.nara.TurnJumpRailDefaults.SHOW_ON_MOBILE &&
+        bot != null &&
         bot.botId.isNotBlank() &&
         bot.botId == liveBotId &&
         !isHistoryForbidden &&
@@ -2119,7 +2120,7 @@ internal fun buildRoomWorkingItems(
         )
         WorkingCardModel(
             id = "room-${room.roomId}-${bot.botId}",
-            bot = WorkingBotSubject.fromSeed(bot.displayName, bot.botId),
+            bot = WorkingBotSubject.fromSeed(bot.displayName, bot.identitySeed),
             plain = false,
             stage = stage,
             status = status,

@@ -163,7 +163,7 @@ object AccountRecoveryClassifier {
             )
             "cli_auth_expired" -> AccountRecoveryBanner(
                 title = "${fullLabel}에 다시 로그인하세요",
-                detail = "연결된 컴퓨터의 설정 → 모델 · 계정에서 공식 CLI 로그인을 마친 뒤 다시 확인하세요.",
+                detail = "연결된 컴퓨터의 설정 → 프로바이더와 계정에서 공식 CLI 로그인을 마친 뒤 다시 확인하세요.",
                 actionLabel = "다시 확인",
             )
             "host_disconnect", "auth_check_delayed", "network_error", "os_keychain_locked" -> AccountRecoveryBanner(

@@ -3872,11 +3872,13 @@ impl BotsDb<'_> {
                     });
                     let wf_state_str = serde_json::to_string(&wf_state)?;
                     let wf_sha = sha256_lower_hex(wf_state_str.as_bytes());
+                    let wf_run_number =
+                        crate::bot_workflows::next_workflow_run_number_on_conn(tx, &wf_id)?;
                     tx.execute(
                         "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_version, \
                          definition_sha256, bot_id, status, step_count, completed_steps, current_step_index, \
-                         state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at) \
-                         VALUES (?1, ?2, 1, ?3, ?4, ?5, 1, 0, 0, 1, ?6, ?3, 0, 1, ?7, ?8, ?8)",
+                         state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number) \
+                         VALUES (?1, ?2, 1, ?3, ?4, ?5, 1, 0, 0, 1, ?6, ?3, 0, 1, ?7, ?8, ?8, ?9)",
                         params![
                             generated_wf_run_id,
                             wf_id,
@@ -3885,7 +3887,8 @@ impl BotsDb<'_> {
                             wf_status,
                             wf_state_str,
                             policy_epoch,
-                            now
+                            now,
+                            wf_run_number
                         ],
                     )?;
                     append_event_on_conn(
@@ -6469,12 +6472,14 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let wf_run_number =
+                    crate::bot_workflows::next_workflow_run_number_on_conn(tx, &wf_id)?;
                 tx.execute(
                     "INSERT INTO workflow_runs (workflow_run_id, workflow_id, definition_version, \
                      definition_sha256, bot_id, status, step_count, completed_steps, current_step_index, \
-                     state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at) \
-                     VALUES (?1, ?2, 1, ?3, ?4, 'RUNNING', ?5, 0, 0, 1, ?6, ?3, 0, 1, 1, ?7, ?7)",
-                    params![wf_run_id, wf_id, sha, bot_id, step_count, state_str, now],
+                     state_seq, state_json, state_sha256, taint, authority_ceiling, policy_epoch, created_at, updated_at, run_number) \
+                     VALUES (?1, ?2, 1, ?3, ?4, 'RUNNING', ?5, 0, 0, 1, ?6, ?3, 0, 1, 1, ?7, ?7, ?8)",
+                    params![wf_run_id, wf_id, sha, bot_id, step_count, state_str, now, wf_run_number],
                 )?;
                 append_event_on_conn(
                     tx,
@@ -6488,6 +6493,7 @@ impl BotsDb<'_> {
                     "botId": bot_id,
                     "status": "RUNNING",
                     "stepCount": step_count,
+                    "runNumber": wf_run_number,
                     "createdAt": now
                 }))
             })

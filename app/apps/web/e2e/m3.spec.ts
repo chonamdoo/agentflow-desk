@@ -271,10 +271,10 @@ test("skip the next scheduled run from Now / Next, and see PM skips live", async
   const project = await projectId(page);
   const base = env("CODEDEN_E2E_URL");
 
-  await test.step("enable the starter set from the templates gallery with local suitability", async () => {
+  await test.step("add the starter set turned off from the templates gallery with local suitability", async () => {
     await page.goto(`${base}/projects/${project}/automations?tab=templates`);
-    await page.getByRole("button", { name: "Enable starter set" }).click();
-    await expect(page.getByText(/Starter set on: \d+ automations/)).toBeVisible();
+    await page.getByTestId("add-starter-set-btn").click();
+    await expect(page.getByText(/Starter set added off:|기본 묶음/)).toBeVisible();
   });
 
   const list = await api<{ automations: Item[] }>(page, "GET", `/automations?projectId=${project}`);

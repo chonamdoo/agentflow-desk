@@ -2342,6 +2342,10 @@ pub(crate) fn session_status_label(status: &str) -> &'static str {
     session_status_spec(status).label
 }
 
+pub(crate) fn session_status_tone(status: &str) -> StatusTone {
+    session_status_spec(status).tone
+}
+
 fn session_status_spec(status: &str) -> StatusBadgeSpec {
     match status.trim().to_ascii_lowercase().as_str() {
         "active" | "working" | "running" | "busy" => StatusBadgeSpec {
@@ -4129,7 +4133,12 @@ impl TaskListPane {
                     let label = if pinned {
                         lang.text("고정 해제", "Unpin")
                     } else {
-                        lang.text("고정하기", "Pin")
+                        lang.text("고정", "Pin")
+                    };
+                    let shortcut = if cfg!(target_os = "macos") {
+                        Some("⇧⌘P")
+                    } else {
+                        Some("Ctrl+Shift+P")
                     };
                     let pane_pin = cx.weak_entity();
                     let action: std::rc::Rc<dyn Fn(&mut Window, &mut App)> =
@@ -4143,7 +4152,7 @@ impl TaskListPane {
                     let item = crate::selectable_text::context_menu_item_styled(
                         "sidebar-session-context-pin",
                         label,
-                        None,
+                        shortcut,
                         true,
                         false,
                         palette,

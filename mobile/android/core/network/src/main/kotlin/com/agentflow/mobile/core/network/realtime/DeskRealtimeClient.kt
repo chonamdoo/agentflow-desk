@@ -380,6 +380,14 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "session_schedules" -> DeskRealtimeEvent.SessionSchedulesUpdated(
+                projectId = payload.optionalString("projectId"),
+                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId,
+                action = payload.optionalString("action").orEmpty(),
+                revision = payload.optionalString("revision"),
+                timestampEpochMs = timestampMs,
+            )
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),

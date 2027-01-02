@@ -1880,119 +1880,130 @@ impl LiveSurfacePanel {
         });
 
         let toolbar = div()
-            .id("live-surface-toolbar")
+            .id("live-surface-toolbar-wrap")
             .w_full()
             .flex_shrink_0()
-            .px(px(space::S2U))
-            .py(px(space::S1_5U))
-            .border_t_1()
-            .border_color(rgb(palette.border_subtle))
+            .px(px(space::S3U))
+            .py(px(space::S2_5U))
             .bg(rgb(palette.s1))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(space::S1U))
-            .when(show_back, |row| {
-                row.child(
-                    icon_button("live-surface-key-back", IconName::ArrowLeft, palette).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.send_key(LiveSurfaceKey::Back, cx);
-                        }),
-                    ),
-                )
-            })
-            .when(show_home, |row| {
-                row.child(
-                    icon_button("live-surface-key-home", IconName::Home, palette).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.send_key(LiveSurfaceKey::Home, cx);
-                        }),
-                    ),
-                )
-            })
-            .when(has_nav_group && has_tool_group, |row| {
-                row.child(
-                    div()
-                        .mx(px(space::S1U))
-                        .w(px(border::HAIRLINE))
-                        .h(px(space::S4U))
-                        .bg(rgb(palette.border_subtle)),
-                )
-            })
-            .when(show_text, |row| {
-                row.child(
-                    icon_button("live-surface-text-toggle", IconName::Keyboard, palette)
-                        .when(self.text_field_open, |el| el.bg(rgba(palette.sel)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            if this.text_field_open {
-                                this.text_field_open = false;
-                                this.pending_control_action = None;
-                                this.state.text_notice = None;
-                            } else if this.state.can_send_input() {
-                                this.text_field_open = true;
-                                this.state.text_notice = None;
-                            } else if this.state.can_claim_control() {
-                                this.pending_control_action =
-                                    Some(PendingMirrorAction::OpenTextInput);
-                                this.claim_control_if_needed(cx);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(show_capture, |row| {
-                row.child(
-                    icon_button("live-surface-capture", IconName::Camera, palette)
-                        .tooltip(crate::ui_components::build_room_hint_tooltip(
-                            lang.text("화면 캡처", "Capture screen"),
-                            palette,
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu_open = false;
-                            this.capture_active_frame(cx);
-                        })),
-                )
-            })
-            .when(has_nav_group || has_tool_group, |row| {
-                row.child(
-                    div()
-                        .mx(px(space::S1U))
-                        .w(px(border::HAIRLINE))
-                        .h(px(space::S4U))
-                        .bg(rgb(palette.border_subtle)),
-                )
-            })
-            .when(can_expand, |row| {
-                row.child(
-                    icon_button(
-                        "live-surface-expand",
-                        if is_expanded {
-                            IconName::Minimize
-                        } else {
-                            IconName::Maximize
-                        },
-                        palette,
-                    )
-                    .when(is_expanded, |el| el.bg(rgba(palette.sel)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        this.switch_menu_open = false;
-                        this.state.toggle_expanded();
-                        cx.notify();
-                    })),
-                )
-            })
             .child(
-                icon_button("live-surface-more", IconName::Dots, palette)
-                    .when(self.menu_open, |el| el.bg(rgba(palette.sel)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.switch_menu_open = false;
-                        this.menu_open = !this.menu_open;
-                        cx.notify();
-                    })),
+                div()
+                    .id("live-surface-toolbar")
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::XL))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .bg(rgb(palette.surface_card))
+                    .shadow(palette.lift_1())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S1U))
+                    .when(show_back, |row| {
+                        row.child(
+                            icon_button("live-surface-key-back", IconName::ArrowLeft, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_open = false;
+                                    this.send_key(LiveSurfaceKey::Back, cx);
+                                })),
+                        )
+                    })
+                    .when(show_home, |row| {
+                        row.child(
+                            icon_button("live-surface-key-home", IconName::Home, palette).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.menu_open = false;
+                                    this.send_key(LiveSurfaceKey::Home, cx);
+                                }),
+                            ),
+                        )
+                    })
+                    .when(has_nav_group && has_tool_group, |row| {
+                        row.child(
+                            div()
+                                .mx(px(space::S1U))
+                                .w(px(border::HAIRLINE))
+                                .h(px(space::S4U))
+                                .bg(rgba(palette.line)),
+                        )
+                    })
+                    .when(show_text, |row| {
+                        row.child(
+                            icon_button("live-surface-text-toggle", IconName::Keyboard, palette)
+                                .when(self.text_field_open, |el| el.bg(rgba(palette.sel)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_open = false;
+                                    if this.text_field_open {
+                                        this.text_field_open = false;
+                                        this.pending_control_action = None;
+                                        this.state.text_notice = None;
+                                    } else if this.state.can_send_input() {
+                                        this.text_field_open = true;
+                                        this.state.text_notice = None;
+                                    } else if this.state.can_claim_control() {
+                                        this.pending_control_action =
+                                            Some(PendingMirrorAction::OpenTextInput);
+                                        this.claim_control_if_needed(cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(show_capture, |row| {
+                        row.child(
+                            icon_button("live-surface-capture", IconName::Camera, palette)
+                                .tooltip(crate::ui_components::build_room_hint_tooltip(
+                                    lang.text("화면 캡처", "Capture screen"),
+                                    palette,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_open = false;
+                                    this.capture_active_frame(cx);
+                                })),
+                        )
+                    })
+                    .when(has_nav_group || has_tool_group, |row| {
+                        row.child(
+                            div()
+                                .mx(px(space::S1U))
+                                .w(px(border::HAIRLINE))
+                                .h(px(space::S4U))
+                                .bg(rgba(palette.line)),
+                        )
+                    })
+                    .when(can_expand, |row| {
+                        row.child(
+                            icon_button(
+                                "live-surface-expand",
+                                if is_expanded {
+                                    IconName::Minimize
+                                } else {
+                                    IconName::Maximize
+                                },
+                                palette,
+                            )
+                            .when(is_expanded, |el| el.bg(rgba(palette.sel)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                this.switch_menu_open = false;
+                                this.state.toggle_expanded();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        icon_button("live-surface-more", IconName::Dots, palette)
+                            .when(self.menu_open, |el| el.bg(rgba(palette.sel)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_menu_open = false;
+                                this.menu_open = !this.menu_open;
+                                cx.notify();
+                            })),
+                    ),
             );
 
         let more_menu = self.menu_open.then(|| {
@@ -2578,18 +2589,16 @@ fn finish_surface_delete_outcome(
 fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(border::HAIRLINE + space::S5U))
+        .size(px(space::S7U))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .border_1()
-        .border_color(rgb(palette.border_subtle))
-        .bg(rgb(palette.surface_card))
+        .hover(|s| s.bg(rgba(palette.hov)))
         .child(icon_svg(
             icon,
-            space::S3U,
+            space::S3_5U,
             rgb(palette.text_secondary).into(),
         ))
 }

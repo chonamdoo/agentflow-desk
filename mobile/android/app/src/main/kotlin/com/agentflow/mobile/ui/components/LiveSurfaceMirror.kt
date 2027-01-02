@@ -313,10 +313,10 @@ internal fun LiveSurfaceMirrorContent(
         deviceLocked -> "잠김"
         isStarting -> "여는 중"
         state.controlBlocked || !active.canControl -> "보기 전용"
-        isLocalOwner -> "내가 다루는 중"
+        isLocalOwner -> "내가 제어 중"
         active.controlOwner == LiveSurfaceControlOwner.USER -> "다른 기기"
         active.controlOwner == LiveSurfaceControlOwner.AGENT ->
-            "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 다루는 중"
+            "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 제어 중"
         else -> "대기 중"
     }
     val statusDotColor = when {
@@ -782,16 +782,24 @@ internal fun LiveSurfaceMirrorContent(
                     )
                 }
 
-                HorizontalDivider(color = tokens.line)
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(tokens.bg)
-                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
-                        .testTag("live-surface-toolbar"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+                    contentAlignment = Alignment.Center,
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .shadow(elevation = AgentFlowSpacing.s1u, shape = barShape, clip = false)
+                            .clip(barShape)
+                            .background(tokens.s1, barShape)
+                            .border(AgentFlowBorder.hairline, tokens.line, barShape)
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
+                            .testTag("live-surface-toolbar"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+                    ) {
                     if (showBack) {
                         NaraHeadIconButton(
                             icon = DsIcons.Back,
@@ -992,6 +1000,7 @@ internal fun LiveSurfaceMirrorContent(
                             }
                         }
                     }
+                }
                 }
             }
         }

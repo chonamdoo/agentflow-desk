@@ -115,3 +115,100 @@ test("an open automations page follows what another window creates, changes and 
     await server.stop();
   }
 });
+
+test("starter set adds new automations off, preserves enabled ones, and bot templates distinguish real schedules", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const api = async (method: string, path: string, data?: unknown) => {
+      const response = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        data,
+        headers: { authorization: `Bearer ${server.token}` },
+      });
+      expect(response.ok(), `${method} ${path}: ${await response.text()}`).toBe(true);
+      return response.json();
+    };
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    await api("POST", "/setup/complete", {});
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${project.id}/automations?tab=templates`);
+    const addStarterBtn = page.getByTestId("add-starter-set-btn");
+    await expect(addStarterBtn).toBeVisible();
+    await addStarterBtn.click();
+    await expect(page.getByText(/기본 묶음 \d+개를 꺼진 상태로 추가했어요/)).toBeVisible();
+
+    const afterFirst = (await api("GET", `/automations?projectId=${project.id}`)) as {
+      automations: Array<{
+        automation: { id: string; templateId: string | null; enabled: boolean };
+      }>;
+    };
+    const templateIds = afterFirst.automations.map((entry) => entry.automation.templateId);
+    expect(templateIds).toContain("security-audit");
+    expect(templateIds).toContain("dependency-updates");
+    expect(templateIds).not.toContain("test-coverage");
+    for (const entry of afterFirst.automations) {
+      expect(entry.automation.enabled).toBe(false);
+    }
+
+    const audit = afterFirst.automations.find(
+      (entry) => entry.automation.templateId === "security-audit",
+    );
+    if (!audit) throw new Error("security-audit automation must exist");
+    await api("POST", `/automations/${audit.automation.id}/enable`, {});
+
+    await addStarterBtn.click();
+    const afterReadd = (await api("GET", `/automations?projectId=${project.id}`)) as {
+      automations: Array<{
+        automation: { id: string; templateId: string | null; enabled: boolean };
+      }>;
+    };
+    const auditAfter = afterReadd.automations.find(
+      (entry) => entry.automation.templateId === "security-audit",
+    );
+    const depsAfter = afterReadd.automations.find(
+      (entry) => entry.automation.templateId === "dependency-updates",
+    );
+    expect(auditAfter?.automation.enabled).toBe(true);
+    expect(depsAfter?.automation.enabled).toBe(false);
+
+    await page.goto(`${server.url}/bots`);
+    const openTemplates = page.getByTestId("open-templates-gallery-btn");
+    await expect(openTemplates).toBeVisible();
+    await openTemplates.click();
+    await expect(page.getByTestId("bot-templates-modal")).toBeVisible();
+
+    await page.getByTestId("template-list-item-codebase_gardener").click();
+    await expect(page.getByTestId("template-scheduled-trigger-badge")).toContainText(
+      "매주 월요일 오전 9시",
+    );
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.screenshot({ path: testInfo.outputPath("bot-templates-1280-dark.png") });
+
+    await page.getByTestId("template-list-item-pr_review").click();
+    await expect(page.getByTestId("template-no-schedule-badge")).toBeVisible();
+    await expect(page.getByTestId("template-scheduled-trigger-badge")).toHaveCount(0);
+
+    await api("PATCH", "/settings", { appearance: { language: "ko", theme: "light" } });
+    await page.goto(`${server.url}/settings/providers`);
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await expect(page.getByTestId("provider-accounts-index")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("accounts-1280-light.png") });
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.screenshot({ path: testInfo.outputPath("accounts-320-light.png") });
+
+    await page.goto(`${server.url}/usage`);
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.screenshot({ path: testInfo.outputPath("usage-1280-light.png") });
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.screenshot({ path: testInfo.outputPath("usage-320-light.png") });
+  } finally {
+    await server.stop();
+  }
+});

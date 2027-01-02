@@ -1,6 +1,6 @@
 import {
-  isSideChatSession,
   type ItemOf,
+  isSideChatSession,
   type MaterialRef,
   type RuntimeResponse,
   type Session,
@@ -19,10 +19,10 @@ import {
   AgentsSheet,
   beginQuestionOutcomeCheck,
   beginQuestionSubmission,
+  CompactionStatusBar,
   classifyRespondError,
   clearQuestionExpressRetryId,
   clearQuestionOutcome,
-  CompactionStatusBar,
   decisionBlockKey,
   endQuestionOutcomeCheck,
   endQuestionSubmission,
@@ -55,6 +55,7 @@ import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/s
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { resolveProviderDisplayName } from "@/components/usage/format";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
@@ -73,6 +74,7 @@ import {
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import {
   snapshotKey,
+  useCachedProviders,
   useEarlierTurns,
   useProjectArchived,
   useSessionLookup,
@@ -81,7 +83,6 @@ import {
 } from "@/lib/queries";
 import { isShowingSideChatParent, useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { measureElementBounds } from "@/lib/toast-placement";
-import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
@@ -92,12 +93,15 @@ import {
   resolveEffectiveCompactionStatus,
   useCompactionStatusStore,
 } from "@/stores/compaction-status";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useLayoutStore } from "@/stores/layout";
 import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
+import { ContextHandoffLine, deriveSessionHandoffSteps } from "./context-handoff-line";
 import { FailoverTimelineLine } from "./failover-timeline-line";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
@@ -669,6 +673,33 @@ export function ThreadView({
   const archived = useProjectArchived(session?.projectId);
   const sessionArchived = Boolean(session?.archivedAt);
   const failover = useSessionFailover(sessionId, sessionArchived || session === undefined);
+  const allSessions = useSnapshotData((s) => s.sessions, []);
+  const cachedProviders = useCachedProviders();
+  const handoffSteps = useMemo(
+    () => (session ? deriveSessionHandoffSteps(session, allSessions, cachedProviders) : []),
+    [session, allSessions, cachedProviders],
+  );
+  const failedHandoff = useFailoverNoticesStore((s) => s.failedHandoffs[sessionId] ?? null);
+  const retryFailedHandoff = useMutation({
+    mutationFn: (req: import("@codeden/contracts").HandoffSessionRequest) =>
+      client.handoffSession(sessionId, req),
+    onMutate: () => ({ toastId: toast.loading("Writing the handoff brief…") }),
+    onSuccess: ({ sessionId: nextSessionId }, req, context) => {
+      useFailoverNoticesStore.getState().clearFailedHandoff(sessionId);
+      const name = cachedProviders?.find((p) => p.id === req.provider)?.displayName ?? req.provider;
+      toast.success(`Continued in a new ${name} session`, {
+        id: context?.toastId,
+        description:
+          "It has this session's code and a brief of the work. This session is unchanged.",
+      });
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: nextSessionId } });
+    },
+    onError: (err, req, context) => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      useFailoverNoticesStore.getState().setFailedHandoff(sessionId, req, errMsg);
+      toast.error(errMsg, { id: context?.toastId });
+    },
+  });
 
   const activeRespondQuestion =
     pendingQuestion && !closedRequestIds.has(pendingQuestion.requestId) ? pendingQuestion : null;
@@ -1102,270 +1133,346 @@ export function ThreadView({
         inert={desktopMirrorExpanded || undefined}
         className="flex min-h-0 flex-1 flex-col"
       >
-      {belowHeader}
-      <McpNotice session={session} />
-      <WorktreeConflictNotice
-        projectId={session.projectId}
-        sessionId={session.id}
-        className="border-b border-[var(--line)]"
-      />
-      {history && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
-          <span>Earlier turn</span>
-          <Button variant="ghost" size="sm" onClick={showLatest}>
-            Back to latest
-          </Button>
-        </div>
-      )}
-      {error ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
-          <EmptyState
-            icon={<Sparkles />}
-            title="Couldn't load this session"
-            className="my-auto shrink-0"
+        {belowHeader}
+        {handoffSteps.length >= 2 && (
+          <div className="mx-auto w-full max-w-[680px] shrink-0 px-6 pt-2 max-md:px-4">
+            <ContextHandoffLine sources={handoffSteps} />
+          </div>
+        )}
+        {failedHandoff && !history && (
+          <div
+            data-testid="direct-handoff-failed-notice"
+            className="mx-auto w-full max-w-[680px] shrink-0 px-6 pt-2 max-md:px-4"
           >
-            {error.message}
-          </EmptyState>
-        </div>
-      ) : hasItems && visibleTranscript && threadId ? (
-        <Transcript
-          key={history ? focusItemId : "live"}
-          transcript={visibleTranscript}
-          threadId={threadId}
-          sessionId={sessionId}
-          focusItemId={focusItemId}
-          inlineNotice={
-            failover && !history
-              ? {
-                  afterItemId: failover.afterItemId,
-                  node: <FailoverTimelineLine payload={failover.payload} />,
+            <ContextHandoffLine
+              sources={[
+                {
+                  provider: session.provider,
+                  label:
+                    session.model?.trim() ||
+                    resolveProviderDisplayName(session.provider, cachedProviders),
+                  accountBadge:
+                    session.accountId?.trim() && session.accountId.trim() !== "default"
+                      ? session.accountId.trim()
+                      : null,
+                },
+              ]}
+              target={{
+                provider: failedHandoff.req.provider,
+                label:
+                  failedHandoff.req.model?.trim() ||
+                  resolveProviderDisplayName(failedHandoff.req.provider, cachedProviders),
+                accountBadge: null,
+              }}
+              failed
+              failureDetail={failedHandoff.errorMessage}
+              onCancel={() => useFailoverNoticesStore.getState().clearFailedHandoff(sessionId)}
+              onRetry={() => {
+                if (!retryFailedHandoff.isPending) {
+                  retryFailedHandoff.mutate(failedHandoff.req);
                 }
-              : undefined
-          }
-          earlier={history ? undefined : earlier}
-          hideTurnRail={Boolean(history)}
-          preserveScroll={!history && (session.role === "pm" || isWorkTaskSession(session))}
-          showTimestamps={session.role === "pm" || session.role === "orchestrator"}
-          scrollToBottomSignal={history ? undefined : scrollSignal}
-          hideScrollToEnd={
-            !history &&
-            !isArchivedRole(session) &&
-            Boolean((dockedPayload && questionExpanded) || suppressFollowups)
-          }
-          onAwayFromEndChange={
-            !history && !isArchivedRole(session)
-              ? (away) =>
-                  setAwayState((prev) =>
-                    prev.sessionId === sessionId && prev.away === away ? prev : { sessionId, away },
-                  )
-              : undefined
-          }
-          onHasNewResponseChange={
-            !history && !isArchivedRole(session)
-              ? (hasNew) =>
-                  setNewResponseState((prev) =>
-                    prev.sessionId === sessionId && prev.hasNew === hasNew
-                      ? prev
-                      : { sessionId, hasNew },
-                  )
-              : undefined
-          }
-          scrollToEndRef={!history && !isArchivedRole(session) ? scrollToEndRef : undefined}
-          dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
-          closedQuestionRequestIds={closedRequestIds}
-          hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
-          footer={requestCards}
+              }}
+            />
+          </div>
+        )}
+        <McpNotice session={session} />
+        <WorktreeConflictNotice
+          projectId={session.projectId}
+          sessionId={session.id}
+          className="border-b border-[var(--line)]"
         />
-      ) : firstMessage ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
-          <FirstMessage input={firstMessage} status={session.status} />
-          {requestCards && (
-            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>
-          )}
-        </div>
-      ) : isLoading || !transcript || !threadId ? (
-        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
-          <TranscriptSkeleton />
-        </div>
-      ) : (
-        <div
-          data-thread-empty-scroll="true"
-          className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
-        >
-          {empty}
-          {requestCards && (
-            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>
-          )}
-        </div>
-      )}
-      {!history &&
-        (isArchivedRole(session) ? (
-          <>
-            <QueuedMessages session={session} running={running} onlyWhenHeld />
-            <ArchivedRoleNotice session={session} />
-          </>
+        {history && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
+            <span>Earlier turn</span>
+            <Button variant="ghost" size="sm" onClick={showLatest}>
+              Back to latest
+            </Button>
+          </div>
+        )}
+        {error ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+            <EmptyState
+              icon={<Sparkles />}
+              title="Couldn't load this session"
+              className="my-auto shrink-0"
+            >
+              {error.message}
+            </EmptyState>
+          </div>
+        ) : hasItems && visibleTranscript && threadId ? (
+          <Transcript
+            key={history ? focusItemId : "live"}
+            transcript={visibleTranscript}
+            threadId={threadId}
+            sessionId={sessionId}
+            focusItemId={focusItemId}
+            inlineNotice={
+              failover && !history
+                ? {
+                    afterItemId: failover.afterItemId,
+                    node: (
+                      <FailoverTimelineLine
+                        payload={failover.payload}
+                        history={failover.history}
+                        onCancel={failover.payload.to === null ? failover.dismiss : undefined}
+                        onRetry={
+                          failover.payload.to === null
+                            ? () => useUiStore.getState().setHandoff({ sessionId, provider: null })
+                            : undefined
+                        }
+                      />
+                    ),
+                  }
+                : undefined
+            }
+            earlier={history ? undefined : earlier}
+            hideTurnRail={Boolean(history)}
+            preserveScroll={!history && (session.role === "pm" || isWorkTaskSession(session))}
+            showTimestamps={session.role === "pm" || session.role === "orchestrator"}
+            scrollToBottomSignal={history ? undefined : scrollSignal}
+            hideScrollToEnd={
+              !history &&
+              !isArchivedRole(session) &&
+              Boolean((dockedPayload && questionExpanded) || suppressFollowups)
+            }
+            onAwayFromEndChange={
+              !history && !isArchivedRole(session)
+                ? (away) =>
+                    setAwayState((prev) =>
+                      prev.sessionId === sessionId && prev.away === away
+                        ? prev
+                        : { sessionId, away },
+                    )
+                : undefined
+            }
+            onHasNewResponseChange={
+              !history && !isArchivedRole(session)
+                ? (hasNew) =>
+                    setNewResponseState((prev) =>
+                      prev.sessionId === sessionId && prev.hasNew === hasNew
+                        ? prev
+                        : { sessionId, hasNew },
+                    )
+                : undefined
+            }
+            scrollToEndRef={!history && !isArchivedRole(session) ? scrollToEndRef : undefined}
+            dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
+            closedQuestionRequestIds={closedRequestIds}
+            hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
+            footer={requestCards}
+          />
+        ) : firstMessage ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+            <FirstMessage input={firstMessage} status={session.status} />
+            {requestCards && (
+              <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
+                {requestCards}
+              </div>
+            )}
+          </div>
+        ) : isLoading || !transcript || !threadId ? (
+          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+            <TranscriptSkeleton />
+          </div>
         ) : (
-          <>
-            <QueuedMessages session={session} running={running} />
-            <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
-              {aboveComposer}
-              {!archived && !sessionArchived && (
-                <RestartResume session={session} running={running} />
-              )}
-              <LiveActivityPill
-                devicesCount={liveSurfaces.surfaces.length}
-                activeDeviceName={liveSurfaces.chipSurface?.displayName}
-                activeDeviceKind={liveSurfaces.chipSurface?.kind}
-                activeDeviceState={liveSurfaces.chipSurface?.state}
-                activeAgentsCount={runningSubagents.length}
-                totalAgentsCount={allSubagents.length}
-                onOpenDevices={liveSurfaces.openDefault}
-                onOpenAgents={() => setAgentsSheetOpen(true)}
-                showScrollToBottom={Boolean(
-                  !error &&
-                    hasItems &&
-                    visibleTranscript &&
-                    threadId &&
-                    awayFromEnd &&
-                    !suppressFollowups,
+          <div
+            data-thread-empty-scroll="true"
+            className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+          >
+            {empty}
+            {requestCards && (
+              <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
+                {requestCards}
+              </div>
+            )}
+          </div>
+        )}
+        {!history &&
+          (isArchivedRole(session) ? (
+            <>
+              <QueuedMessages session={session} running={running} onlyWhenHeld />
+              <ArchivedRoleNotice session={session} />
+            </>
+          ) : (
+            <>
+              <QueuedMessages session={session} running={running} />
+              <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
+                {aboveComposer}
+                {!archived && !sessionArchived && (
+                  <RestartResume session={session} running={running} />
                 )}
-                hasNewResponse={hasNewResponse}
-                onScrollToBottom={() => scrollToEndRef.current?.()}
-                hidden={Boolean(dockedPayload && questionExpanded)}
-              />
-              {!(dockedPayload && questionExpanded) && (
-                <SessionCompactionStatusDock
-                  session={session}
-                  phase={compactionStatus.phase}
-                  error={compactionStatus.error}
-                  focus={compactionStatus.focus}
-                  offline={offline}
-                  viewOnly={viewOnly}
-                  readOnlyReason={readOnlyReason}
+                <LiveActivityPill
+                  devicesCount={liveSurfaces.surfaces.length}
+                  activeDeviceName={liveSurfaces.chipSurface?.displayName}
+                  activeDeviceKind={liveSurfaces.chipSurface?.kind}
+                  activeDeviceState={liveSurfaces.chipSurface?.state}
+                  activeAgentsCount={runningSubagents.length}
+                  totalAgentsCount={allSubagents.length}
+                  onOpenDevices={liveSurfaces.openDefault}
+                  onOpenAgents={() => setAgentsSheetOpen(true)}
+                  showScrollToBottom={Boolean(
+                    !error &&
+                      hasItems &&
+                      visibleTranscript &&
+                      threadId &&
+                      awayFromEnd &&
+                      !suppressFollowups,
+                  )}
+                  hasNewResponse={hasNewResponse}
+                  onScrollToBottom={() => scrollToEndRef.current?.()}
+                  hidden={Boolean(dockedPayload && questionExpanded)}
                 />
-              )}
-              <AgentsSheet
-                open={agentsSheetOpen}
-                sessionId={sessionId}
-                subagents={allSubagents}
-                startedAtById={subagentStartedAtById}
-                providerLabel={session.provider}
-                onSelectSubagent={(childThreadId) =>
-                  useLayoutStore.getState().openChildThread(sessionId, childThreadId)
-                }
-                onClose={() => setAgentsSheetOpen(false)}
-              />
-              {showClosedNotice && (
-                <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
-                  <NaraQuestionClosedNotice />
-                </div>
-              )}
-              {dockedPayload ? (
-                <>
-                  <div ref={bindQuestionFootRef} className="nara-question-foot">
-                    <NaraQuestionDock
-                      key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
-                      payload={dockedPayload}
-                      initialSelections={activeExpressQuestion?.initialSelections}
-                      pending={
-                        activeSubmissionPending ||
-                        (stopMutation.isPending &&
-                          stopMutation.variables?.targetSessionId === sessionId &&
-                          stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
-                      }
-                      offline={offline}
-                      disabledReason={readOnlyReason}
-                      errorText={activeQuestionError}
-                      unknownOutcome={isDockUncertain}
-                      checkFirstState={activeCheckFirstState}
-                      checkFirstMessage={activeCheckFirstMessage}
-                      onCheckFirst={() => void handleCheckFirstQuestion()}
-                      onExpandedChange={(expanded) =>
-                        setCollapsedDockKey(expanded ? null : activeDockKey)
-                      }
-                      onStepChange={(index) =>
-                        setActiveQuestionStep({
-                          key: activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`,
-                          index,
-                        })
-                      }
-                      onCancel={
-                        activeRespondQuestion?.mcpServer && activeScopeKey
-                          ? () => {
-                              if (isDockUncertain || !beginQuestionSubmission(activeScopeKey)) {
-                                return;
-                              }
-                              respondMutation.mutate({
-                                targetSessionId: sessionId,
-                                targetScopeKey: activeScopeKey,
-                                requestId: activeRespondQuestion.requestId,
-                                response: { kind: "cancel" },
-                              });
-                            }
-                          : undefined
-                      }
-                      onStop={
-                        activeRespondQuestion
-                          ? () => {
-                              if (isDockUncertain) return;
-                              stopMutation.mutate({
-                                targetSessionId: sessionId,
-                                requestId: activeRespondQuestion.requestId,
-                              });
-                            }
-                          : undefined
-                      }
-                      onSubmit={(answers) => {
-                        if (!activeScopeKey || isDockUncertain) return;
-                        if (activeRespondQuestion) {
-                          if (!beginQuestionSubmission(activeScopeKey)) return;
-                          respondMutation.mutate({
-                            targetSessionId: sessionId,
-                            targetScopeKey: activeScopeKey,
-                            requestId: activeRespondQuestion.requestId,
-                            response: { kind: "answer", answers },
-                          });
-                          return;
-                        }
-                        if (activeExpressQuestion) {
-                          const text = formatA2UiMessagesReply(
-                            activeExpressQuestion.payload,
-                            answers,
-                          );
-                          if (!text.trim()) return;
-                          if (!beginQuestionSubmission(activeScopeKey)) return;
-                          const prev = getQuestionExpressRetryId(activeScopeKey);
-                          const clientMessageId =
-                            prev && prev.text === text
-                              ? prev.clientMessageId
-                              : createClientMessageId();
-                          setQuestionExpressRetryId(activeScopeKey, { text, clientMessageId });
-                          expressReplyMutation.mutate({
-                            targetSessionId: sessionId,
-                            targetScopeKey: activeScopeKey,
-                            dockKey: activeExpressQuestion.dockKey,
-                            messageId: activeExpressQuestion.messageId,
-                            blockId: activeExpressQuestion.blockId,
-                            text,
-                            clientMessageId,
-                          });
-                        }
-                      }}
-                    />
-                  </div>
-                  <QuestionFollowUpComposer
+                {!(dockedPayload && questionExpanded) && (
+                  <SessionCompactionStatusDock
                     session={session}
-                    payload={dockedPayload}
-                    activeStepIndex={
-                      activeQuestionStep?.key ===
-                      (activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`)
-                        ? activeQuestionStep.index
-                        : 0
-                    }
+                    phase={compactionStatus.phase}
+                    error={compactionStatus.error}
+                    focus={compactionStatus.focus}
+                    offline={offline}
+                    viewOnly={viewOnly}
+                    readOnlyReason={readOnlyReason}
+                  />
+                )}
+                <AgentsSheet
+                  open={agentsSheetOpen}
+                  sessionId={sessionId}
+                  subagents={allSubagents}
+                  startedAtById={subagentStartedAtById}
+                  providerLabel={session.provider}
+                  onSelectSubagent={(childThreadId) =>
+                    useLayoutStore.getState().openChildThread(sessionId, childThreadId)
+                  }
+                  onClose={() => setAgentsSheetOpen(false)}
+                />
+                {showClosedNotice && (
+                  <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
+                    <NaraQuestionClosedNotice />
+                  </div>
+                )}
+                {dockedPayload ? (
+                  <>
+                    <div ref={bindQuestionFootRef} className="nara-question-foot">
+                      <NaraQuestionDock
+                        key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
+                        payload={dockedPayload}
+                        initialSelections={activeExpressQuestion?.initialSelections}
+                        pending={
+                          activeSubmissionPending ||
+                          (stopMutation.isPending &&
+                            stopMutation.variables?.targetSessionId === sessionId &&
+                            stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
+                        }
+                        offline={offline}
+                        disabledReason={readOnlyReason}
+                        errorText={activeQuestionError}
+                        unknownOutcome={isDockUncertain}
+                        checkFirstState={activeCheckFirstState}
+                        checkFirstMessage={activeCheckFirstMessage}
+                        onCheckFirst={() => void handleCheckFirstQuestion()}
+                        onExpandedChange={(expanded) =>
+                          setCollapsedDockKey(expanded ? null : activeDockKey)
+                        }
+                        onStepChange={(index) =>
+                          setActiveQuestionStep({
+                            key: activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`,
+                            index,
+                          })
+                        }
+                        onCancel={
+                          activeRespondQuestion?.mcpServer && activeScopeKey
+                            ? () => {
+                                if (isDockUncertain || !beginQuestionSubmission(activeScopeKey)) {
+                                  return;
+                                }
+                                respondMutation.mutate({
+                                  targetSessionId: sessionId,
+                                  targetScopeKey: activeScopeKey,
+                                  requestId: activeRespondQuestion.requestId,
+                                  response: { kind: "cancel" },
+                                });
+                              }
+                            : undefined
+                        }
+                        onStop={
+                          activeRespondQuestion
+                            ? () => {
+                                if (isDockUncertain) return;
+                                stopMutation.mutate({
+                                  targetSessionId: sessionId,
+                                  requestId: activeRespondQuestion.requestId,
+                                });
+                              }
+                            : undefined
+                        }
+                        onSubmit={(answers) => {
+                          if (!activeScopeKey || isDockUncertain) return;
+                          if (activeRespondQuestion) {
+                            if (!beginQuestionSubmission(activeScopeKey)) return;
+                            respondMutation.mutate({
+                              targetSessionId: sessionId,
+                              targetScopeKey: activeScopeKey,
+                              requestId: activeRespondQuestion.requestId,
+                              response: { kind: "answer", answers },
+                            });
+                            return;
+                          }
+                          if (activeExpressQuestion) {
+                            const text = formatA2UiMessagesReply(
+                              activeExpressQuestion.payload,
+                              answers,
+                            );
+                            if (!text.trim()) return;
+                            if (!beginQuestionSubmission(activeScopeKey)) return;
+                            const prev = getQuestionExpressRetryId(activeScopeKey);
+                            const clientMessageId =
+                              prev && prev.text === text
+                                ? prev.clientMessageId
+                                : createClientMessageId();
+                            setQuestionExpressRetryId(activeScopeKey, { text, clientMessageId });
+                            expressReplyMutation.mutate({
+                              targetSessionId: sessionId,
+                              targetScopeKey: activeScopeKey,
+                              dockKey: activeExpressQuestion.dockKey,
+                              messageId: activeExpressQuestion.messageId,
+                              blockId: activeExpressQuestion.blockId,
+                              text,
+                              clientMessageId,
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                    <QuestionFollowUpComposer
+                      session={session}
+                      payload={dockedPayload}
+                      activeStepIndex={
+                        activeQuestionStep?.key ===
+                        (activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`)
+                          ? activeQuestionStep.index
+                          : 0
+                      }
+                      running={running}
+                      checking={checking}
+                      archived={archived}
+                      sessionArchived={sessionArchived}
+                      extraOptions={composerExtraOptions}
+                      beforeSend={beforeSend}
+                      onSendSuccess={onSendSuccess}
+                      onSendError={onSendError}
+                      materialRef={materialRef}
+                      checkInterceptSend={checkInterceptSend}
+                      onInterceptBlocked={onInterceptBlocked}
+                      onInterceptSend={onInterceptSend}
+                      interceptSending={interceptSending}
+                      deferClearOnIntercept={deferClearOnIntercept}
+                      pinnedBanner={pinnedBanner}
+                    />
+                  </>
+                ) : (
+                  <SessionComposer
+                    session={session}
                     running={running}
                     checking={checking}
-                    archived={archived}
-                    sessionArchived={sessionArchived}
                     extraOptions={composerExtraOptions}
                     beforeSend={beforeSend}
                     onSendSuccess={onSendSuccess}
@@ -1376,48 +1483,30 @@ export function ThreadView({
                     onInterceptSend={onInterceptSend}
                     interceptSending={interceptSending}
                     deferClearOnIntercept={deferClearOnIntercept}
+                    readOnlyNotice={composerReadOnlyNotice}
+                    placeholderOverride={composerPlaceholder}
+                    onMessageSent={() => setScrollSignal((n) => n + 1)}
+                    followup={
+                      followups &&
+                      !running &&
+                      !archived &&
+                      !sessionArchived &&
+                      !hasPendingApproval &&
+                      !suppressFollowups
+                        ? {
+                            suggestions: followups,
+                            sendOnClick: followupsSendOnClick,
+                            busy: followupSender.busy,
+                            onSend: followupSender.sendPrompt,
+                          }
+                        : undefined
+                    }
                     pinnedBanner={pinnedBanner}
                   />
-                </>
-              ) : (
-                <SessionComposer
-                  session={session}
-                  running={running}
-                  checking={checking}
-                  extraOptions={composerExtraOptions}
-                  beforeSend={beforeSend}
-                  onSendSuccess={onSendSuccess}
-                  onSendError={onSendError}
-                  materialRef={materialRef}
-                  checkInterceptSend={checkInterceptSend}
-                  onInterceptBlocked={onInterceptBlocked}
-                  onInterceptSend={onInterceptSend}
-                  interceptSending={interceptSending}
-                  deferClearOnIntercept={deferClearOnIntercept}
-                  readOnlyNotice={composerReadOnlyNotice}
-                  placeholderOverride={composerPlaceholder}
-                  onMessageSent={() => setScrollSignal((n) => n + 1)}
-                  followup={
-                    followups &&
-                    !running &&
-                    !archived &&
-                    !sessionArchived &&
-                    !hasPendingApproval &&
-                    !suppressFollowups
-                      ? {
-                          suggestions: followups,
-                          sendOnClick: followupsSendOnClick,
-                          busy: followupSender.busy,
-                          onSend: followupSender.sendPrompt,
-                        }
-                      : undefined
-                  }
-                  pinnedBanner={pinnedBanner}
-                />
-              )}
-            </div>
-          </>
-        ))}
+                )}
+              </div>
+            </>
+          ))}
       </div>
     </div>
   );

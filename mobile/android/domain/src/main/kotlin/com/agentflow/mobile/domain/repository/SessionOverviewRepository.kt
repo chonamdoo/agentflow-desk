@@ -5,13 +5,24 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionOverviewData
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionScheduleMutationResult
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
 
 interface SessionOverviewRepository {
     suspend fun loadOverview(
         host: HostProfile,
         sessionId: String,
         previous: SessionOverviewData? = null,
+        includeSchedules: Boolean = true,
     ): Result<SessionOverviewData>
+
+    suspend fun loadSchedules(
+        host: HostProfile,
+        sessionId: String,
+    ): Result<SessionSchedulesSnapshot> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
 
     suspend fun loadArtifactPreview(
         host: HostProfile,
@@ -26,4 +37,46 @@ interface SessionOverviewRepository {
         itemId: String,
     ): Result<ArtifactHtmlPreview> =
         Result.failure(UnsupportedOperationException("HTML 미리 보기를 지원하지 않아요."))
+
+    suspend fun confirmScheduleDraft(
+        host: HostProfile,
+        sessionId: String,
+        draft: SessionScheduleDraft,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun cancelScheduleDraft(
+        host: HostProfile,
+        sessionId: String,
+        draft: SessionScheduleDraft,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun pauseSchedule(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun resumeSchedule(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun runScheduleNow(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
+
+    suspend fun deleteSchedule(
+        host: HostProfile,
+        sessionId: String,
+        schedule: SessionScheduleItem,
+    ): Result<SessionScheduleMutationResult> =
+        Result.failure(UnsupportedOperationException("스레드 자동화를 지원하지 않아요."))
 }

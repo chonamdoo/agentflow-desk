@@ -104,7 +104,7 @@ internal enum class SettingsPage(
     ALERTS(SettingsArea.PERSONAL, "알림 · 말하기", "승인 알림, 음성 읽기와 조용한 시간", listOf("알림 · 음성", "음성")),
     PRIVACY(SettingsArea.PERSONAL, "개인정보 · 기기 권한", "권한 상태, 진단 미리보기, 검색 범위와 사용 통계", listOf("개인정보", "진단", "권한", "검색 범위", "사용 통계")),
     KEYS(SettingsArea.PERSONAL, "단축키", "외부 키보드로 화면 이동"),
-    MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델", listOf("업데이트")),
+    MODELS(SettingsArea.WORKSPACE, "프로바이더와 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델", listOf("모델 · 계정", "모델", "계정", "프로바이더", "업데이트")),
     ACCESS(SettingsArea.WORKSPACE, "권한과 안전", "권한 범위, 확인 기준과 프로젝트 환경", listOf("권한 · 프로젝트", "권한")),
     BOTS(SettingsArea.WORKSPACE, "봇 관리", "봇 프로필, 색상, 스킬과 자동화"),
     FLOW(SettingsArea.WORKSPACE, "작업", "작업과 PR, 예약 작업, 운영 점검", listOf("작업 흐름 · 에이전트", "작업 흐름", "에이전트")),

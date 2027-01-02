@@ -178,6 +178,7 @@ fun BoardScreen(
     val shownCards = remember(snapshot?.boardCards, feed, countsAvailable) {
         snapshot?.let { visibleBoardCards(it.boardCards, it.confirmedApprovalIds(countsAvailable)) }
     }
+    val botsById = remember(snapshot?.bots) { snapshot?.bots.orEmpty().associateBy { it.botId } }
     val hidesStaleApprovals = !countsAvailable && snapshot?.boardCards?.any { it.approvalId != null } == true
     val view = shownCards?.let { BoardProjection.project(it, state.filter) }
     var filterSheetOpen by remember { mutableStateOf(false) }
@@ -352,7 +353,7 @@ fun BoardScreen(
             }
         }
         items(view.attention.size, key = { view.attention[it].id }) { index ->
-            BoardCardRow(view.attention[index], nowMs, onClick = { onOpenCard(view.attention[index]) })
+            BoardCardRow(view.attention[index], botsById, nowMs, onClick = { onOpenCard(view.attention[index]) })
         }
         if (view.notFailures.isNotEmpty()) {
             item(key = "board-section-backoff") {
@@ -362,7 +363,7 @@ fun BoardScreen(
                 )
             }
             items(view.notFailures.size, key = { "bo-" + view.notFailures[it].id }) { index ->
-                BoardCardRow(view.notFailures[index], nowMs, onClick = { onOpenCard(view.notFailures[index]) })
+                BoardCardRow(view.notFailures[index], botsById, nowMs, onClick = { onOpenCard(view.notFailures[index]) })
             }
         }
     }
@@ -413,7 +414,12 @@ fun BoardScreen(
 }
 
 @Composable
-private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
+private fun BoardCardRow(
+    card: BoardCard,
+    botsById: Map<String, com.agentflow.mobile.core.model.BotSummary>,
+    nowMs: Long,
+    onClick: () -> Unit,
+) {
     val tokens = AgentFlowTokens.colors
     val clickable = card.approvalId != null || card.runId != null || card.sessionId != null || card.id.startsWith("inbox:")
     val trailing = card.retryAtEpochMs?.let { UiFormat.clock(it) }
@@ -425,7 +431,7 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
             trailingIsWaitingCount = card.waitingKind == WaitingKind.HUMAN,
             leading = {
                 BotAvatar(
-                    seed = card.avatarSeed,
+                    seed = botsById[card.avatarSeed]?.identitySeed ?: card.avatarSeed,
                     state = DeskMappers.mapCharacterState(card.cardState, estopped = false),
                     size = 20.dp,
                 )

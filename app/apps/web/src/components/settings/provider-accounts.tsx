@@ -568,6 +568,7 @@ export function ProviderAccountsSettings({
     "providers.multi_account_login",
   );
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [focusedProviderId, setFocusedProviderId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [addProvider, setAddProvider] = useState<ProviderKind | undefined>(undefined);
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
@@ -1289,361 +1290,416 @@ export function ProviderAccountsSettings({
               ) : accounts.length === 0 && providerIdsOrdered.length === 0 ? (
                 <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
               ) : (
-                <div className="space-y-[var(--s4u)]" data-testid="provider-accounts-list">
-                  {providerIdsOrdered.map((providerId) => {
-                    const group = accountsByProvider(providerId);
-                    const descriptor = descriptorFor(providerId);
-                    const registeredMeta = registeredDescriptors?.find(
-                      (entry) => normalizeAccountFailoverProvider(entry.id) === providerId,
-                    );
-                    const contract = findProviderContract(providerContracts, providerId);
-                    const authSupport = resolveProviderAuthSupport(contract, descriptor);
-                    const authBadges = [
-                      authSupport.allowsCliLogin ? "공식 CLI" : null,
-                      authSupport.allowsApiKey ? "API 키" : null,
-                      authSupport.allowsLocalNone ? "로컬" : null,
-                    ].filter((item): item is string => item !== null);
-                    const perAccountUsageSource =
-                      registeredMeta?.capabilities?.perAccountUsageSource ??
-                      descriptor?.capabilities.perAccountUsageSource;
-                    const minUsageIntervalSecs = registeredMeta?.minUsageIntervalSecs;
-                    const optInAutoUpdate =
-                      registeredMeta?.capabilities?.optInAutoUpdate ??
-                      descriptor?.capabilities.optInAutoUpdate;
-                    const multiSupported =
-                      descriptor === undefined
-                        ? true
-                        : supportsProviderMultiAccount(descriptor.capabilities);
-                    const disabled = disabledProviders?.has(providerId) === true;
-                    return (
-                      <section
-                        key={providerId}
-                        data-testid={`provider-account-group-${providerId}`}
-                        className="rounded-lg border border-border bg-card/40"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-b border-border px-[var(--s3u)] py-[var(--s2_5u)]">
-                          <div className="flex items-center gap-[var(--s2u)]">
-                            <ProviderMark provider={providerId} className="size-5 shrink-0" />
-                            <div>
-                              <div className="flex items-center gap-[var(--s1_5u)]">
-                                <strong className="text-sm font-medium text-foreground">
-                                  {providerLabel(providerId)}
-                                </strong>
-                                <span className="rounded bg-muted px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs text-muted-foreground">
-                                  {group.length}
-                                </span>
-                                {disabled && (
-                                  <span className="rounded bg-muted px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs text-muted-foreground">
-                                    꺼짐
+                <div className="grid grid-cols-1 gap-[var(--s4u)] lg:grid-cols-[220px_minmax(0,1fr)] lg:items-start">
+                  <nav
+                    aria-label="프로바이더 목록"
+                    data-testid="provider-accounts-index"
+                    className="hidden lg:sticky lg:top-0 lg:flex lg:flex-col lg:gap-1 lg:rounded-[var(--r-lg)] lg:border lg:border-border lg:bg-[var(--s1)] lg:p-2"
+                  >
+                    {providerIdsOrdered.map((providerId) => {
+                      const group = accountsByProvider(providerId);
+                      const isActive = (focusedProviderId ?? providerIdsOrdered[0]) === providerId;
+                      const readyCount = group.filter((entry) => entry.account.enabled).length;
+                      return (
+                        <button
+                          key={providerId}
+                          type="button"
+                          data-testid={`provider-index-item-${providerId}`}
+                          aria-current={isActive ? "true" : undefined}
+                          onClick={() => {
+                            setFocusedProviderId(providerId);
+                            document
+                              .querySelector(`[data-testid="provider-account-group-${providerId}"]`)
+                              ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                          }}
+                          className={cn(
+                            "nara-focus-inset flex min-h-10 w-full items-center gap-2.5 rounded-[var(--r-md)] px-2.5 py-2 text-left text-xs transition-colors",
+                            isActive
+                              ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
+                              : "text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+                          )}
+                        >
+                          <ProviderMark provider={providerId} className="size-5 shrink-0" />
+                          <span className="min-w-0 flex-1 truncate">
+                            {providerLabel(providerId)}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                            {readyCount > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 rounded-full bg-[var(--done)]"
+                              />
+                            )}
+                            <span>{group.length}개</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </nav>
+                  <div
+                    className="min-w-0 space-y-[var(--s4u)]"
+                    data-testid="provider-accounts-list"
+                  >
+                    {providerIdsOrdered.map((providerId) => {
+                      const group = accountsByProvider(providerId);
+                      const descriptor = descriptorFor(providerId);
+                      const registeredMeta = registeredDescriptors?.find(
+                        (entry) => normalizeAccountFailoverProvider(entry.id) === providerId,
+                      );
+                      const contract = findProviderContract(providerContracts, providerId);
+                      const authSupport = resolveProviderAuthSupport(contract, descriptor);
+                      const authBadges = [
+                        authSupport.allowsCliLogin ? "공식 CLI" : null,
+                        authSupport.allowsApiKey ? "API 키" : null,
+                        authSupport.allowsLocalNone ? "로컬" : null,
+                      ].filter((item): item is string => item !== null);
+                      const perAccountUsageSource =
+                        registeredMeta?.capabilities?.perAccountUsageSource ??
+                        descriptor?.capabilities.perAccountUsageSource;
+                      const minUsageIntervalSecs = registeredMeta?.minUsageIntervalSecs;
+                      const optInAutoUpdate =
+                        registeredMeta?.capabilities?.optInAutoUpdate ??
+                        descriptor?.capabilities.optInAutoUpdate;
+                      const multiSupported =
+                        descriptor === undefined
+                          ? true
+                          : supportsProviderMultiAccount(descriptor.capabilities);
+                      const disabled = disabledProviders?.has(providerId) === true;
+                      return (
+                        <section
+                          key={providerId}
+                          data-testid={`provider-account-group-${providerId}`}
+                          className="rounded-lg border border-border bg-card/40"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-b border-border px-[var(--s3u)] py-[var(--s2_5u)]">
+                            <div className="flex items-center gap-[var(--s2u)]">
+                              <ProviderMark provider={providerId} className="size-5 shrink-0" />
+                              <div>
+                                <div className="flex items-center gap-[var(--s1_5u)]">
+                                  <strong className="text-sm font-medium text-foreground">
+                                    {providerLabel(providerId)}
+                                  </strong>
+                                  <span className="rounded bg-muted px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs text-muted-foreground">
+                                    {group.length}
                                   </span>
+                                  {disabled && (
+                                    <span className="rounded bg-muted px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs text-muted-foreground">
+                                      꺼짐
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="mt-[var(--s0_5u)] flex flex-wrap items-center gap-[var(--s1_5u)] text-2xs text-muted-foreground"
+                                  data-testid={`provider-catalog-meta-${providerId}`}
+                                >
+                                  {authBadges.length > 0 && (
+                                    <span>인증: {authBadges.join(" · ")}</span>
+                                  )}
+                                  {perAccountUsageSource !== undefined && (
+                                    <span
+                                      data-testid={`provider-usage-source-support-${providerId}`}
+                                    >
+                                      {perAccountUsageSource
+                                        ? "계정별 사용량"
+                                        : "계정별 사용량 미지원"}
+                                    </span>
+                                  )}
+                                  {minUsageIntervalSecs !== undefined &&
+                                    minUsageIntervalSecs > 0 && (
+                                      <span
+                                        data-testid={`provider-check-interval-${providerId}`}
+                                        className="tabular-nums"
+                                      >
+                                        확인 간격 최소 {minUsageIntervalSecs}초
+                                      </span>
+                                    )}
+                                  {optInAutoUpdate === false && (
+                                    <span data-testid={`provider-update-support-${providerId}`}>
+                                      수동 업데이트
+                                    </span>
+                                  )}
+                                </div>
+                                {!multiSupported && (
+                                  <p className="text-xs text-muted-foreground">
+                                    이 호스트에서 단일 공식 로그인만 확인됨
+                                  </p>
                                 )}
                               </div>
-                              <div
-                                className="mt-[var(--s0_5u)] flex flex-wrap items-center gap-[var(--s1_5u)] text-2xs text-muted-foreground"
-                                data-testid={`provider-catalog-meta-${providerId}`}
-                              >
-                                {authBadges.length > 0 && (
-                                  <span>인증: {authBadges.join(" · ")}</span>
-                                )}
-                                {perAccountUsageSource !== undefined && (
-                                  <span data-testid={`provider-usage-source-support-${providerId}`}>
-                                    {perAccountUsageSource
-                                      ? "계정별 사용량"
-                                      : "계정별 사용량 미지원"}
-                                  </span>
-                                )}
-                                {minUsageIntervalSecs !== undefined && minUsageIntervalSecs > 0 && (
-                                  <span
-                                    data-testid={`provider-check-interval-${providerId}`}
-                                    className="tabular-nums"
-                                  >
-                                    확인 간격 최소 {minUsageIntervalSecs}초
-                                  </span>
-                                )}
-                                {optInAutoUpdate === false && (
-                                  <span data-testid={`provider-update-support-${providerId}`}>
-                                    수동 업데이트
-                                  </span>
-                                )}
-                              </div>
-                              {!multiSupported && (
-                                <p className="text-xs text-muted-foreground">
-                                  이 호스트에서 단일 공식 로그인만 확인됨
-                                </p>
-                              )}
                             </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              data-testid={`add-account-provider-${providerId}`}
+                              onClick={() => {
+                                setAddProvider(providerId as ProviderKind);
+                                setAddOpen(true);
+                              }}
+                            >
+                              {multiSupported ? "＋ 추가" : "연결 확인"}
+                            </Button>
                           </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            data-testid={`add-account-provider-${providerId}`}
-                            onClick={() => {
-                              setAddProvider(providerId as ProviderKind);
-                              setAddOpen(true);
-                            }}
-                          >
-                            {multiSupported ? "＋ 추가" : "연결 확인"}
-                          </Button>
-                        </div>
 
-                        {!isBOff && (
-                          <NoUsableAccountNote
-                            provider={providerId}
-                            providerName={providerLabel(providerId)}
-                            items={group}
-                          />
-                        )}
-                        {!isBOff &&
-                          supportsAutoRotate(data?.accountCapabilitiesByProvider, providerId) && (
-                            <OwnerAutoRotateCard
+                          {!isBOff && (
+                            <NoUsableAccountNote
                               provider={providerId}
                               providerName={providerLabel(providerId)}
-                              accountCount={group.length}
+                              items={group}
                             />
                           )}
+                          {!isBOff &&
+                            supportsAutoRotate(data?.accountCapabilitiesByProvider, providerId) && (
+                              <OwnerAutoRotateCard
+                                provider={providerId}
+                                providerName={providerLabel(providerId)}
+                                accountCount={group.length}
+                              />
+                            )}
 
-                        {group.length === 0 ? (
-                          <p className="px-[var(--s3u)] py-[var(--s3u)] text-xs text-muted-foreground">
-                            등록된 계정이 없습니다.
-                          </p>
-                        ) : (
-                          <ul className="divide-y divide-[var(--line-subtle)]">
-                            {group.map((item, index) => {
-                              const { account, status } = item;
-                              const displayName = effectiveAccountDisplayName(item, group);
-                              const quota = isBOff ? null : accountQuotaSummary(item);
-                              const recovery = classifyAccountRecovery(
-                                item,
-                                providerLabel(providerId),
-                                group,
-                              );
-                              const isDefault = isProjectDefault(item);
-                              const billing = isBillingInactive(item)
-                                ? billingInactiveState(
-                                    autoRotates(providerId),
-                                    group,
-                                    failoverPolicy(providerId).backupAccountIds,
-                                  )
-                                : null;
-                              const measuredTime = formatClockTime(quota?.limitingUsedPercentAt);
-                              const fetchedTime = formatClockTime(status.usage?.fetchedAt);
-                              const identityCheckedTime = formatClockTime(status.lastCheckedAt);
-                              const resetTime = formatClockTime(quota?.limitingResetsAt);
-                              const periodLabel = quota?.limitingWindowId
-                                ? quotaWindowPeriod(quota.limitingWindowId, "ko")
-                                : null;
-                              return (
-                                <li
-                                  key={account.id}
-                                  data-testid={`provider-account-row-${account.id}`}
-                                  className="flex flex-wrap items-center justify-between gap-[var(--s3u)] px-[var(--s3u)] py-[var(--s2_5u)]"
-                                >
-                                  <button
-                                    type="button"
-                                    data-testid={`provider-account-detail-btn-${account.id}`}
-                                    onClick={() => setDetailAccountId(account.id)}
-                                    className="flex min-w-0 grow basis-1/2 items-center justify-between gap-[var(--s3u)] text-left"
+                          {group.length === 0 ? (
+                            <p className="px-[var(--s3u)] py-[var(--s3u)] text-xs text-muted-foreground">
+                              등록된 계정이 없습니다.
+                            </p>
+                          ) : (
+                            <ul className="divide-y divide-[var(--line-subtle)]">
+                              {group.map((item, index) => {
+                                const { account, status } = item;
+                                const displayName = effectiveAccountDisplayName(item, group);
+                                const quota = isBOff ? null : accountQuotaSummary(item);
+                                const recovery = classifyAccountRecovery(
+                                  item,
+                                  providerLabel(providerId),
+                                  group,
+                                );
+                                const isDefault = isProjectDefault(item);
+                                const billing = isBillingInactive(item)
+                                  ? billingInactiveState(
+                                      autoRotates(providerId),
+                                      group,
+                                      failoverPolicy(providerId).backupAccountIds,
+                                    )
+                                  : null;
+                                const measuredTime = formatClockTime(quota?.limitingUsedPercentAt);
+                                const fetchedTime = formatClockTime(status.usage?.fetchedAt);
+                                const identityCheckedTime = formatClockTime(status.lastCheckedAt);
+                                const resetTime = formatClockTime(quota?.limitingResetsAt);
+                                const periodLabel = quota?.limitingWindowId
+                                  ? quotaWindowPeriod(quota.limitingWindowId, "ko")
+                                  : null;
+                                return (
+                                  <li
+                                    key={account.id}
+                                    data-testid={`provider-account-row-${account.id}`}
+                                    className="flex flex-wrap items-center justify-between gap-[var(--s3u)] px-[var(--s3u)] py-[var(--s2_5u)]"
                                   >
-                                    <div className="min-w-0 space-y-[var(--s0_5u)]">
-                                      <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-                                        <span className="truncate text-sm font-medium text-foreground">
-                                          {displayName}
-                                        </span>
-                                        {isDefault && (
-                                          <span className="rounded bg-[var(--action)]/15 px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs font-medium text-[var(--action)]">
-                                            기본
+                                    <button
+                                      type="button"
+                                      data-testid={`provider-account-detail-btn-${account.id}`}
+                                      onClick={() => setDetailAccountId(account.id)}
+                                      className="flex min-w-0 grow basis-1/2 items-center justify-between gap-[var(--s3u)] text-left"
+                                    >
+                                      <div className="min-w-0 space-y-[var(--s0_5u)]">
+                                        <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
+                                          <span className="truncate text-sm font-medium text-foreground">
+                                            {displayName}
                                           </span>
-                                        )}
-                                        <span className="rounded border border-border px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs text-muted-foreground">
-                                          {authModeLabel(account.authMode)}
-                                        </span>
-                                        {billing ? (
-                                          <span
-                                            data-testid={`billing-inactive-badge-${account.id}`}
-                                            className={cn(
-                                              "rounded-[var(--r-sm)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s0_5u)] text-2xs",
-                                              hasNoUsableAccount(group)
-                                                ? "text-[var(--failed)]"
-                                                : "text-[var(--fg2)]",
-                                            )}
-                                          >
-                                            {t("settings.autoRotate.billingBadge")}
-                                          </span>
-                                        ) : (
-                                          <span
-                                            className="rounded px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs"
-                                            style={{
-                                              background: `color-mix(in oklch, ${verificationToneVar(item)} 14%, transparent)`,
-                                              color: verificationToneVar(item),
-                                            }}
-                                          >
-                                            {verificationStatusLabel(item)}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex flex-wrap items-center gap-[var(--s2_5u)] text-xs text-muted-foreground">
-                                        {billing ? (
-                                          <span>{t(BILLING_COPY[billing])}</span>
-                                        ) : account.authMode === "api_key" ? (
-                                          <span>API 키 방식 (구독 한도 별도)</span>
-                                        ) : recovery ? (
-                                          <span className="text-[var(--needs)]">
-                                            {recovery.title}
-                                          </span>
-                                        ) : quota?.isStaleOrExpired ? (
-                                          <span>
-                                            사용량 정보가 오래되었습니다
-                                            {measuredTime ? ` · 마지막 측정 ${measuredTime}` : ""}
-                                          </span>
-                                        ) : quota?.isLimited ? (
-                                          <span className="text-[var(--failed)]">
-                                            {quota.remainingPercent === 0
-                                              ? "한도 도달 (0%)"
-                                              : quota.isRestricted
-                                                ? "사용 제한 중 · 남은 사용량 미확인"
-                                                : "한도 도달 · 남은 사용량 미확인"}
-                                          </span>
-                                        ) : quota && quota.remainingPercent !== null ? (
-                                          <span className="tabular-nums">
-                                            남은 사용량 {quota.remainingPercent}%
-                                          </span>
-                                        ) : (
-                                          <span>정보 미제공</span>
-                                        )}
-                                        {account.authMode !== "api_key" &&
-                                          !recovery &&
-                                          quota?.hasPairedLimitingSummary &&
-                                          !quota.isStaleOrExpired &&
-                                          (quota.remainingPercent !== null || quota.isLimited) && (
-                                            <span>
-                                              {[
-                                                periodLabel ? `${periodLabel} 한도` : null,
-                                                resetTime
-                                                  ? `${resetTime} 초기화`
-                                                  : "초기화 시각 미제공",
-                                              ]
-                                                .filter(Boolean)
-                                                .join(" · ")}
+                                          {isDefault && (
+                                            <span className="rounded bg-[var(--action)]/15 px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs font-medium text-[var(--action)]">
+                                              기본
                                             </span>
                                           )}
-                                        {measuredTime ? (
-                                          !quota?.isStaleOrExpired && (
-                                            <span>{measuredTime} 측정</span>
-                                          )
-                                        ) : fetchedTime ? (
-                                          <span>{fetchedTime} 조회</span>
-                                        ) : identityCheckedTime ? (
-                                          <span>{identityCheckedTime} 신원 확인</span>
-                                        ) : null}
+                                          <span className="rounded border border-border px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs text-muted-foreground">
+                                            {authModeLabel(account.authMode)}
+                                          </span>
+                                          {billing ? (
+                                            <span
+                                              data-testid={`billing-inactive-badge-${account.id}`}
+                                              className={cn(
+                                                "rounded-[var(--r-sm)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s0_5u)] text-2xs",
+                                                hasNoUsableAccount(group)
+                                                  ? "text-[var(--failed)]"
+                                                  : "text-[var(--fg2)]",
+                                              )}
+                                            >
+                                              {t("settings.autoRotate.billingBadge")}
+                                            </span>
+                                          ) : (
+                                            <span
+                                              className="rounded px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs"
+                                              style={{
+                                                background: `color-mix(in oklch, ${verificationToneVar(item)} 14%, transparent)`,
+                                                color: verificationToneVar(item),
+                                              }}
+                                            >
+                                              {verificationStatusLabel(item)}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-[var(--s2_5u)] text-xs text-muted-foreground">
+                                          {billing ? (
+                                            <span>{t(BILLING_COPY[billing])}</span>
+                                          ) : account.authMode === "api_key" ? (
+                                            <span>API 키 방식 (구독 한도 별도)</span>
+                                          ) : recovery ? (
+                                            <span className="text-[var(--needs)]">
+                                              {recovery.title}
+                                            </span>
+                                          ) : quota?.isStaleOrExpired ? (
+                                            <span>
+                                              사용량 정보가 오래되었습니다
+                                              {measuredTime ? ` · 마지막 측정 ${measuredTime}` : ""}
+                                            </span>
+                                          ) : quota?.isLimited ? (
+                                            <span className="text-[var(--failed)]">
+                                              {quota.remainingPercent === 0
+                                                ? "한도 도달 (0%)"
+                                                : quota.isRestricted
+                                                  ? "사용 제한 중 · 남은 사용량 미확인"
+                                                  : "한도 도달 · 남은 사용량 미확인"}
+                                            </span>
+                                          ) : quota && quota.remainingPercent !== null ? (
+                                            <span className="tabular-nums">
+                                              남은 사용량 {quota.remainingPercent}%
+                                            </span>
+                                          ) : (
+                                            <span>정보 미제공</span>
+                                          )}
+                                          {account.authMode !== "api_key" &&
+                                            !recovery &&
+                                            quota?.hasPairedLimitingSummary &&
+                                            !quota.isStaleOrExpired &&
+                                            (quota.remainingPercent !== null ||
+                                              quota.isLimited) && (
+                                              <span>
+                                                {[
+                                                  periodLabel ? `${periodLabel} 한도` : null,
+                                                  resetTime
+                                                    ? `${resetTime} 초기화`
+                                                    : "초기화 시각 미제공",
+                                                ]
+                                                  .filter(Boolean)
+                                                  .join(" · ")}
+                                              </span>
+                                            )}
+                                          {measuredTime ? (
+                                            !quota?.isStaleOrExpired && (
+                                              <span>{measuredTime} 측정</span>
+                                            )
+                                          ) : fetchedTime ? (
+                                            <span>{fetchedTime} 조회</span>
+                                          ) : identityCheckedTime ? (
+                                            <span>{identityCheckedTime} 신원 확인</span>
+                                          ) : null}
+                                        </div>
                                       </div>
-                                    </div>
-                                    <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
-                                  </button>
-                                  <div className="ml-auto flex flex-wrap items-center justify-end gap-[var(--s1_5u)]">
-                                    {group.length > 1 && (
-                                      <>
-                                        <Button
-                                          type="button"
-                                          variant="ghost"
-                                          size="icon"
-                                          className="size-7"
-                                          disabled={index === 0 || reorderMutation.isPending}
-                                          aria-label={t("providers.moveAccountUp", {
-                                            name: displayName,
-                                          })}
-                                          onClick={() => moveAccount(group, index, -1)}
-                                        >
-                                          <ArrowUp className="size-3.5" />
-                                        </Button>
-                                        <Button
-                                          type="button"
-                                          variant="ghost"
-                                          size="icon"
-                                          className="size-7"
-                                          disabled={
-                                            index === group.length - 1 || reorderMutation.isPending
-                                          }
-                                          aria-label={t("providers.moveAccountDown", {
-                                            name: displayName,
-                                          })}
-                                          onClick={() => moveAccount(group, index, 1)}
-                                        >
-                                          <ArrowDown className="size-3.5" />
-                                        </Button>
-                                      </>
-                                    )}
-                                    {multiAccountLoginAvailable &&
-                                      activeProject &&
-                                      isAccountVerifiedForDefault(item) &&
-                                      !isProjectDefault(item) && (
+                                      <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                                    </button>
+                                    <div className="ml-auto flex flex-wrap items-center justify-end gap-[var(--s1_5u)]">
+                                      {group.length > 1 && (
+                                        <>
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon"
+                                            className="size-7"
+                                            disabled={index === 0 || reorderMutation.isPending}
+                                            aria-label={t("providers.moveAccountUp", {
+                                              name: displayName,
+                                            })}
+                                            onClick={() => moveAccount(group, index, -1)}
+                                          >
+                                            <ArrowUp className="size-3.5" />
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="icon"
+                                            className="size-7"
+                                            disabled={
+                                              index === group.length - 1 ||
+                                              reorderMutation.isPending
+                                            }
+                                            aria-label={t("providers.moveAccountDown", {
+                                              name: displayName,
+                                            })}
+                                            onClick={() => moveAccount(group, index, 1)}
+                                          >
+                                            <ArrowDown className="size-3.5" />
+                                          </Button>
+                                        </>
+                                      )}
+                                      {multiAccountLoginAvailable &&
+                                        activeProject &&
+                                        isAccountVerifiedForDefault(item) &&
+                                        !isProjectDefault(item) && (
+                                          <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            data-testid={`provider-account-set-default-btn-${account.id}`}
+                                            aria-label={t("providers.setDefaultManualAria", {
+                                              name: displayName,
+                                              project: activeProject.name,
+                                            })}
+                                            onClick={() =>
+                                              void handleSetProjectDefault(activeProject, item)
+                                            }
+                                          >
+                                            {t("providers.setDefaultManualFor", {
+                                              project: activeProject.name,
+                                            })}
+                                          </Button>
+                                        )}
+                                      {account.authMode === "subscription_cli" && (
                                         <Button
                                           type="button"
                                           variant="outline"
                                           size="sm"
-                                          data-testid={`provider-account-set-default-btn-${account.id}`}
-                                          aria-label={t("providers.setDefaultManualAria", {
-                                            name: displayName,
-                                            project: activeProject.name,
-                                          })}
-                                          onClick={() =>
-                                            void handleSetProjectDefault(activeProject, item)
-                                          }
+                                          data-testid={`provider-account-login-btn-${account.id}`}
+                                          onClick={() => handleLoginCommand(account.id)}
                                         >
-                                          {t("providers.setDefaultManualFor", {
-                                            project: activeProject.name,
-                                          })}
+                                          <Terminal className="mr-[var(--s1u)] size-3.5" />
+                                          로그인
                                         </Button>
                                       )}
-                                    {account.authMode === "subscription_cli" && (
+                                      {account.authMode === "api_key" && (
+                                        <span
+                                          className="inline-flex items-center px-[var(--s1_5u)] text-xs text-muted-foreground"
+                                          title="소유자 전용(0600) 시크릿 저장소에 보관"
+                                        >
+                                          <KeyRound className="size-3.5" />
+                                        </span>
+                                      )}
                                       <Button
                                         type="button"
-                                        variant="outline"
-                                        size="sm"
-                                        data-testid={`provider-account-login-btn-${account.id}`}
-                                        onClick={() => handleLoginCommand(account.id)}
+                                        variant="ghost"
+                                        size="icon"
+                                        className="size-7"
+                                        disabled={probingId === account.id}
+                                        aria-label={`상태 확인: ${displayName}`}
+                                        onClick={() => void handleProbe(account.id)}
                                       >
-                                        <Terminal className="mr-[var(--s1u)] size-3.5" />
-                                        로그인
+                                        <RefreshCw
+                                          className={`size-3.5 ${probingId === account.id ? "animate-spin" : ""}`}
+                                        />
                                       </Button>
-                                    )}
-                                    {account.authMode === "api_key" && (
-                                      <span
-                                        className="inline-flex items-center px-[var(--s1_5u)] text-xs text-muted-foreground"
-                                        title="소유자 전용(0600) 시크릿 저장소에 보관"
-                                      >
-                                        <KeyRound className="size-3.5" />
-                                      </span>
-                                    )}
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="icon"
-                                      className="size-7"
-                                      disabled={probingId === account.id}
-                                      aria-label={`상태 확인: ${displayName}`}
-                                      onClick={() => void handleProbe(account.id)}
-                                    >
-                                      <RefreshCw
-                                        className={`size-3.5 ${probingId === account.id ? "animate-spin" : ""}`}
+                                      <Switch
+                                        checked={account.enabled}
+                                        onCheckedChange={(checked) =>
+                                          void handleToggle(item, checked)
+                                        }
+                                        aria-label={`계정 활성화: ${displayName}`}
                                       />
-                                    </Button>
-                                    <Switch
-                                      checked={account.enabled}
-                                      onCheckedChange={(checked) =>
-                                        void handleToggle(item, checked)
-                                      }
-                                      aria-label={`계정 활성화: ${displayName}`}
-                                    />
-                                  </div>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </section>
-                    );
-                  })}
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
               <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-border pt-[var(--s3u)] text-xs text-muted-foreground">

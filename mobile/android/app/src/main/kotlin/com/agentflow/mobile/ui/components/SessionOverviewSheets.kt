@@ -3,8 +3,14 @@ package com.agentflow.mobile.ui.components
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -22,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
@@ -31,7 +38,10 @@ import kotlinx.coroutines.withContext
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFlowStep
@@ -40,7 +50,9 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraOut
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -52,6 +64,13 @@ import com.agentflow.mobile.core.model.SessionFlowStep
 import com.agentflow.mobile.core.model.SessionFlowStepState
 import com.agentflow.mobile.core.model.SessionGithubLinks
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionScheduleDraft
+import com.agentflow.mobile.core.model.SessionScheduleItem
+import com.agentflow.mobile.core.model.SessionSchedulesSnapshot
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 internal fun SessionFlowStepState.toNaraLoadState(): NaraLoadState = when (this) {
     SessionFlowStepState.PENDING -> NaraLoadState.READY
@@ -434,6 +453,383 @@ fun SessionGithubSheet(
                 )
             }
         }
+    }
+}
+
+private val scheduleRunFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("M월 d일 HH:mm", Locale.KOREA)
+
+private fun formatScheduleRunTime(epochMs: Long, timezone: String): String =
+    runCatching {
+        val zone = timezone.takeIf { it.isNotBlank() }?.let { ZoneId.of(it) } ?: ZoneId.systemDefault()
+        Instant.ofEpochMilli(epochMs).atZone(zone).format(scheduleRunFormatter)
+    }.getOrDefault("")
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SessionSchedulesSheet(
+    snapshot: SessionSchedulesSnapshot,
+    busyId: String?,
+    errorMessage: String?,
+    onConfirmDraft: (SessionScheduleDraft) -> Unit,
+    onCancelDraft: (SessionScheduleDraft) -> Unit,
+    onPauseSchedule: (SessionScheduleItem) -> Unit,
+    onResumeSchedule: (SessionScheduleItem) -> Unit,
+    onRunScheduleNow: (SessionScheduleItem) -> Unit,
+    onDeleteSchedule: (SessionScheduleItem) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    errorTitle: String? = null,
+    isLoading: Boolean = false,
+    loadError: String? = null,
+    reloadFailedAfterWrite: Boolean = false,
+    onRetryLoad: (() -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+    NaraSheet(
+        title = "스레드 자동화",
+        sheetId = "overview-schedules-sheet",
+        onDismiss = onDismiss,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = AgentFlowSpacing.s2u)
+                .testTag("overview-schedules-sheet"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+        ) {
+            if (!loadError.isNullOrBlank()) {
+                val showWriteSucceededReloadHint = reloadFailedAfterWrite && errorMessage.isNullOrBlank()
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                ) {
+                    NaraNote(
+                        title = if (showWriteSucceededReloadHint) {
+                            "요청은 반영됐지만 목록을 새로고침하지 못했어요"
+                        } else {
+                            "스레드 자동화를 불러오지 못했어요"
+                        },
+                        reason = loadError,
+                        isError = !showWriteSucceededReloadHint,
+                        modifier = Modifier.testTag("overview-schedules-load-error"),
+                    )
+                    if (onRetryLoad != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            ScheduleInlineAction(
+                                label = "다시 시도",
+                                color = tokens.running,
+                                enabled = !isLoading && busyId == null,
+                                onClick = onRetryLoad,
+                                modifier = Modifier.testTag("overview-schedules-retry"),
+                            )
+                        }
+                    }
+                }
+            }
+            if (!errorMessage.isNullOrBlank()) {
+                NaraNote(
+                    title = errorTitle?.takeIf { it.isNotBlank() } ?: "자동화 요청을 처리하지 못했어요",
+                    reason = errorMessage,
+                    isError = true,
+                    modifier = Modifier.testTag("overview-schedules-error"),
+                )
+            }
+            val canStopOrDeleteOnly = !snapshot.canManage && snapshot.schedules.any { item ->
+                "pause" in item.allowedActions || "delete" in item.allowedActions
+            }
+            if (!snapshot.automationsEnabled) {
+                NaraNote(
+                    title = "자동화가 잠시 멈춰 있어요",
+                    reason = "전체 자동화가 일시중지 상태라 새 예약 실행이 보류돼요.",
+                    isError = false,
+                )
+            } else if (canStopOrDeleteOnly) {
+                NaraNote(
+                    title = "일시정지·삭제만 가능해요",
+                    reason = "이 대화에서는 새 예약을 켤 수 없고, 기존 예약의 일시정지나 삭제만 할 수 있어요.",
+                    isError = false,
+                )
+            } else if (!snapshot.canManage && snapshot.totalCount > 0) {
+                NaraNote(
+                    title = "읽기 전용 상태예요",
+                    reason = "현재 권한에서는 예약 상태를 확인만 할 수 있어요.",
+                    isError = false,
+                )
+            }
+            snapshot.drafts.forEach { draft ->
+                val isBusy = busyId != null
+                val autonomyDisplay = SessionOverviewFormatter.formatScheduleAutonomy(draft.autonomy)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(tokens.s1, cardShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+                        .padding(AgentFlowSpacing.s3u)
+                        .testTag("schedule-draft-${draft.id}"),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = draft.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = tokens.fg,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (draft.state == "needs_input") "정보 필요" else "확인 전",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    if (draft.promptMd.isNotBlank()) {
+                        Text(
+                            text = draft.promptMd,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg2,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val timingLine = listOfNotNull(
+                        draft.cadenceSummary.takeIf { it.isNotBlank() },
+                        draft.timezone.takeIf { it.isNotBlank() },
+                    ).joinToString(" · ")
+                    if (timingLine.isNotEmpty()) {
+                        Text(
+                            text = timingLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg2,
+                        )
+                    }
+                    Text(
+                        text = if (autonomyDisplay != null) "권한 · $autonomyDisplay" else "권한 · 확인 안 됨",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg2,
+                        modifier = Modifier.testTag("schedule-draft-autonomy-${draft.id}"),
+                    )
+                    if (draft.state == "needs_input" || draft.questions.isNotEmpty()) {
+                        val questionLines = if (draft.questions.isNotEmpty()) {
+                            draft.questions.map { SessionOverviewFormatter.formatScheduleQuestionReason(it.reason) }.distinct()
+                        } else {
+                            listOf("언제 반복할지 대화에서 다시 알려 주세요.")
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AgentFlowRadius.md))
+                                .background(tokens.s2)
+                                .padding(AgentFlowSpacing.s2u)
+                                .testTag("schedule-draft-questions-${draft.id}"),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            questionLines.forEach { line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.fg,
+                                )
+                            }
+                        }
+                    }
+                    if (draft.nextRunsMs.isNotEmpty() && SessionOverviewFormatter.isValidTimezone(draft.timezone)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            draft.nextRunsMs.take(3).forEach { runMs ->
+                                val formatted = formatScheduleRunTime(runMs, draft.timezone)
+                                if (formatted.isNotEmpty()) {
+                                    Text(
+                                        text = formatted,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.fg2,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(AgentFlowRadius.sm))
+                                            .background(tokens.s2)
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s0_5u),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (snapshot.canManage && draft.revision.isNotBlank()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            ScheduleInlineAction(
+                                label = "취소",
+                                color = tokens.fg2,
+                                enabled = !isBusy,
+                                onClick = { onCancelDraft(draft) },
+                                modifier = Modifier.testTag("schedule-draft-cancel-${draft.id}"),
+                            )
+                            if (draft.isReady) {
+                                ScheduleInlineAction(
+                                    label = if (busyId == draft.id) "처리 중…" else "확인 후 켜기",
+                                    color = tokens.running,
+                                    enabled = !isBusy,
+                                    onClick = { onConfirmDraft(draft) },
+                                    modifier = Modifier.testTag("schedule-draft-confirm-${draft.id}"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            snapshot.schedules.forEach { item ->
+                val isBusy = busyId != null
+                val nextRunText = item.nextRunsMs.firstOrNull()?.let { formatScheduleRunTime(it, item.timezone) }.orEmpty()
+                val summaryLine = buildList {
+                    if (item.cadenceSummary.isNotBlank()) add(item.cadenceSummary)
+                    if (item.isPaused) add("꺼짐") else if (nextRunText.isNotEmpty()) add("다음 $nextRunText")
+                }.joinToString(" · ")
+                val autonomyDisplay = SessionOverviewFormatter.formatScheduleAutonomy(item.autonomy)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(tokens.s1, cardShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+                        .padding(AgentFlowSpacing.s3u)
+                        .testTag("schedule-item-${item.id}"),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = tokens.fg,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (item.isPaused) "일시정지" else "활성",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (item.isPaused) tokens.fg3 else tokens.running,
+                        )
+                    }
+                    if (summaryLine.isNotEmpty()) {
+                        Text(
+                            text = summaryLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    if (autonomyDisplay != null) {
+                        Text(
+                            text = "권한 · $autonomyDisplay",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                    val canRun = "run" in item.allowedActions
+                    val canPause = "pause" in item.allowedActions
+                    val canResume = "resume" in item.allowedActions
+                    val canDelete = "delete" in item.allowedActions
+                    if ((canRun || canPause || canResume || canDelete) && item.revision.isNotBlank()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            if (canRun) {
+                                ScheduleInlineAction(
+                                    label = "지금 실행",
+                                    color = tokens.running,
+                                    enabled = !isBusy,
+                                    onClick = { onRunScheduleNow(item) },
+                                    modifier = Modifier.testTag("schedule-run-${item.id}"),
+                                )
+                            }
+                            if (canPause) {
+                                ScheduleInlineAction(
+                                    label = "일시정지",
+                                    color = tokens.fg2,
+                                    enabled = !isBusy,
+                                    onClick = { onPauseSchedule(item) },
+                                    modifier = Modifier.testTag("schedule-pause-${item.id}"),
+                                )
+                            } else if (canResume) {
+                                ScheduleInlineAction(
+                                    label = "다시 켜기",
+                                    color = tokens.fg2,
+                                    enabled = !isBusy,
+                                    onClick = { onResumeSchedule(item) },
+                                    modifier = Modifier.testTag("schedule-resume-${item.id}"),
+                                )
+                            }
+                            if (canDelete) {
+                                ScheduleInlineAction(
+                                    label = "삭제",
+                                    color = tokens.failed,
+                                    enabled = !isBusy,
+                                    onClick = { onDeleteSchedule(item) },
+                                    modifier = Modifier.testTag("schedule-delete-${item.id}"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (isLoading && snapshot.drafts.isEmpty() && snapshot.schedules.isEmpty() && loadError.isNullOrBlank()) {
+                NaraRow(
+                    title = "스레드 자동화를 불러오는 중…",
+                    state = NaraLoadState.RUNNING,
+                    modifier = Modifier.testTag("overview-schedules-loading"),
+                )
+            } else if (snapshot.drafts.isEmpty() && snapshot.schedules.isEmpty() && loadError.isNullOrBlank()) {
+                NaraRow(
+                    title = "이 스레드에 예약된 자동화가 없어요.",
+                    state = NaraLoadState.EMPTY,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScheduleInlineAction(
+    label: String,
+    color: androidx.compose.ui.graphics.Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    Box(
+        modifier = modifier
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .clip(RoundedCornerShape(AgentFlowRadius.md))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = AgentFlowSpacing.s1_5u),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+            color = if (enabled) color else tokens.fg4,
+        )
     }
 }
 

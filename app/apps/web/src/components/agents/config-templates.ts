@@ -29,6 +29,30 @@ export function supportsNewConfig(
   );
 }
 
+export function unsupportedNewConfigReason(
+  kind: NewConfigKind,
+  descriptor: NewConfigProviderDescriptor | undefined,
+  scope: Exclude<AgentConfigScope, "local">,
+  displayName: string,
+  lang: "ko" | "en",
+): string | null {
+  if (supportsNewConfig(kind, descriptor, scope)) return null;
+  if (kind === "skill") {
+    if (lang === "ko") {
+      return scope === "project"
+        ? `${displayName}: 이 범위(프로젝트)의 스킬 폴더를 지원하지 않아요.`
+        : `${displayName}: 사용자 스킬 폴더를 지원하지 않아요.`;
+    }
+    return scope === "project"
+      ? `${displayName}: doesn't declare a project skills folder.`
+      : `${displayName}: doesn't declare a user skills folder.`;
+  }
+  if (lang === "ko") {
+    return `${displayName}: 서브에이전트 파일 형식을 지원하지 않아요.`;
+  }
+  return `${displayName}: doesn't support subagent config files.`;
+}
+
 export function newConfigLocation(
   kind: NewConfigKind,
   descriptor: NewConfigProviderDescriptor | undefined,

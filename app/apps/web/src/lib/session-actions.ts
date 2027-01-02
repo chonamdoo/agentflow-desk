@@ -11,6 +11,7 @@ import { useRef } from "react";
 import { toast } from "sonner";
 import { usageKeys } from "@/components/usage/api";
 import { useConnectionStore } from "@/stores/connection";
+import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { useUiStore } from "@/stores/ui";
@@ -85,6 +86,7 @@ export function useHandoffSession(session: Session) {
     mutationFn: (req: HandoffSessionRequest) => client.handoffSession(session.id, req),
     onMutate: () => ({ toastId: toast.loading("Writing the handoff brief…") }),
     onSuccess: ({ sessionId }, req, context) => {
+      useFailoverNoticesStore.getState().clearFailedHandoff(session.id);
       const name = providers.find((p) => p.id === req.provider)?.displayName ?? req.provider;
       toast.success(`Continued in a new ${name} session`, {
         id: context?.toastId,
@@ -93,7 +95,11 @@ export function useHandoffSession(session: Session) {
       });
       void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
     },
-    onError: (error, _vars, context) => toast.error(message(error), { id: context?.toastId }),
+    onError: (error, req, context) => {
+      const errMsg = message(error);
+      useFailoverNoticesStore.getState().setFailedHandoff(session.id, req, errMsg);
+      toast.error(errMsg, { id: context?.toastId });
+    },
   });
 }
 
@@ -808,14 +814,14 @@ export function useSessionActions(session: Session) {
   const deleteMutation = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: () => {
+    mutationFn: (opts?: { cascadeSchedules?: boolean; expectedSchedulesRevision?: string }) => {
       if (useConnectionStore.getState().viewOnly) {
         return Promise.reject(new Error(VIEW_ONLY_CHANGE_REASON));
       }
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError());
       }
-      return client.deleteSession(session.id);
+      return client.deleteSession(session.id, opts);
     },
     onSuccess: (deleted) => {
       const snapshotSession = queryClient
@@ -1113,15 +1119,27 @@ export function useSessionActions(session: Session) {
             ? t("sessionMenu.deleting")
             : null,
     deleting: deleteMutation.isPending,
-    deleteSession: (): Promise<string | null> => {
+    deleteSession: (opts?: {
+      cascadeSchedules?: boolean;
+      expectedSchedulesRevision?: string;
+    }): Promise<string | null> => {
       if (deletePromiseRef.current) return deletePromiseRef.current;
       if (useConnectionStore.getState().viewOnly) return Promise.resolve(VIEW_ONLY_CHANGE_REASON);
       if (isClientDisconnected()) return Promise.resolve(offlineActionErrorMessage());
       if (isActive(session.status)) return Promise.resolve(t("sessionMenu.deleteBusy"));
       deletingSessionIds.add(session.id);
-      const pending = deleteMutation.mutateAsync().then(
+      const pending = deleteMutation.mutateAsync(opts).then(
         () => null,
-        (error) => message(error),
+        (error) => {
+          if (
+            error instanceof ApiRequestError &&
+            (error.code === "session_has_active_schedules" ||
+              error.code === "schedule_revision_conflict")
+          ) {
+            return `${error.code}:${message(error)}`;
+          }
+          return message(error);
+        },
       );
       deletePromiseRef.current = pending;
       void pending.finally(() => {

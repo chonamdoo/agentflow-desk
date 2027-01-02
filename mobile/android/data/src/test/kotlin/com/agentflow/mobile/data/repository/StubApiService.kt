@@ -11,6 +11,9 @@ import org.junit.rules.TemporaryFolder
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
 import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleActionRequestDto
+import com.agentflow.mobile.core.network.dto.SessionScheduleConfirmDraftRequestDto
+import com.agentflow.mobile.core.network.dto.SessionSchedulesResponseDto
 import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
@@ -296,6 +299,46 @@ open class StubApiService : AgentFlowApiService {
         view: String,
         sessionId: String,
         itemId: String,
+    ): Response<JsonObject> = unused()
+    override suspend fun getSessionSchedules(
+        host: HostBinding,
+        sessionId: String,
+    ): Response<SessionSchedulesResponseDto> = unused()
+    override suspend fun confirmSessionScheduleDraft(
+        host: HostBinding,
+        sessionId: String,
+        draftId: String,
+        request: SessionScheduleConfirmDraftRequestDto,
+    ): Response<JsonObject> = unused()
+    override suspend fun cancelSessionScheduleDraft(
+        host: HostBinding,
+        sessionId: String,
+        draftId: String,
+        request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject> = unused()
+    override suspend fun pauseSessionSchedule(
+        host: HostBinding,
+        sessionId: String,
+        scheduleId: String,
+        request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject> = unused()
+    override suspend fun resumeSessionSchedule(
+        host: HostBinding,
+        sessionId: String,
+        scheduleId: String,
+        request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject> = unused()
+    override suspend fun runSessionScheduleNow(
+        host: HostBinding,
+        sessionId: String,
+        scheduleId: String,
+        request: SessionScheduleActionRequestDto,
+    ): Response<JsonObject> = unused()
+    override suspend fun deleteSessionSchedule(
+        host: HostBinding,
+        sessionId: String,
+        scheduleId: String,
+        request: SessionScheduleActionRequestDto,
     ): Response<JsonObject> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")

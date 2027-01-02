@@ -84,7 +84,7 @@ internal fun ComposerPickerChip(
                 .background(if (focused && enabled) tokens.liftControl else background)
                 .indication(interactions, LocalIndication.current)
                 .testTag("composer-picker-pill")
-                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s1_5u),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {

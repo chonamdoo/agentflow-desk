@@ -1,7 +1,9 @@
 import { type AgentConfigFile, agentConfigFeatures } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { listQueryFailed } from "@/components/common/query-error-alert";
+import { UnsupportedCapabilityReason } from "@/components/common/unsupported-capability";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 import { fileKey, type RowAddon, useAgentConfigAuthScope } from "./config-files-view";
@@ -16,6 +18,7 @@ export function isForbiddenError(error: unknown): boolean {
 }
 
 export function useSkillSwitches(projectId: string | null) {
+  const { lang } = useI18n();
   const client = useClient();
   const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const { unauthorized: authUnauthorized, authScope, checking } = useAgentConfigAuthScope();
@@ -44,14 +47,34 @@ export function useSkillSwitches(projectId: string | null) {
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
     const skill = byFile.get(fileKey(f));
-    if (!skill) return undefined;
-    const descriptor = providers.find((p) => p.id === skill.provider);
+    const providerId = skill?.provider ?? f.provider;
+    if (providerId === "all") return undefined;
+    const descriptor = providers.find((p) => p.id === providerId);
     const descriptorFlag = descriptor?.capabilities?.skillSwitches;
     const supported =
       typeof descriptorFlag === "boolean"
         ? descriptorFlag
-        : agentConfigFeatures[skill.provider]?.skillSwitches;
-    if (!supported) return undefined;
+        : agentConfigFeatures[providerId]?.skillSwitches;
+    if (!supported) {
+      if (f.kind !== "skill" && !skill) return undefined;
+      const reason =
+        lang === "ko"
+          ? "이 제공자는 스킬 켜기·끄기 상태를 지원하지 않아요"
+          : "This provider doesn't support toggling skills";
+      const chipText = lang === "ko" ? "상태 제어 미지원" : "Toggle unsupported";
+      return {
+        muted: false,
+        chip: (
+          <UnsupportedCapabilityReason
+            variant="chip"
+            testId={`skill-switch-unsupported-${providerId}`}
+            reason={chipText}
+            title={reason}
+          />
+        ),
+      };
+    }
+    if (!skill) return undefined;
     const label = skillStateLabel(skill);
     const title = skillStateTitle(skill);
     return {

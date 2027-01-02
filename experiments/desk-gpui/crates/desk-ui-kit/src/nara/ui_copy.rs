@@ -151,7 +151,7 @@ define_ui_copy_keys!(
     SettingsLinkMediaDetail => ("settings.link.media.detail", "알림음, 받아쓰기, 음성 읽기와 이미지 생성", "Sounds, dictation, speech output, and image generation"),
     SettingsLinkShortcutsTitle => ("settings.link.shortcuts.title", "단축키", "Shortcuts"),
     SettingsLinkShortcutsDetail => ("settings.link.shortcuts.detail", "화면 이동, 패널과 작성기 키보드 조작", "Navigation, panels, and composer keyboard shortcuts"),
-    SettingsLinkModelsTitle => ("settings.link.models.title", "모델 · 계정", "Models & Accounts"),
+    SettingsLinkModelsTitle => ("settings.link.models.title", "프로바이더와 계정", "Providers & Accounts"),
     SettingsLinkModelsDetail => ("settings.link.models.detail", "기본 모델, 보조 모델, 프로바이더와 계정 추가", "Default models, helpers, providers, and accounts"),
     SettingsLinkCodeReviewTitle => ("settings.link.code_review.title", "코드 리뷰", "Code Review"),
     SettingsLinkCodeReviewDetail => ("settings.link.code_review.detail", "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드", "Parallel review, reviewer slots, fallbacks, and rounds"),

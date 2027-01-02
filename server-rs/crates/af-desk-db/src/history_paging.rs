@@ -995,6 +995,43 @@ impl DeskDb {
             Ok(Some((status, code.filter(|_| !kept))))
         })
     }
+
+    pub fn has_unrecovered_inline_media_budget_failure(
+        &self,
+        session_id: &str,
+        exclude_turn_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1
+                     FROM turns f
+                     WHERE f.session_id = ?1
+                       AND f.id != ?2
+                       AND f.status = 'failed'
+                       AND json_valid(f.error)
+                       AND json_extract(f.error, '$.code') = 'inline_media_budget_exceeded'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM turns c
+                           WHERE c.session_id = ?1
+                             AND c.id != ?2
+                             AND c.status = 'completed'
+                             AND (
+                                 COALESCE(c.completed_at, c.started_at) > COALESCE(f.completed_at, f.started_at)
+                                 OR (
+                                     COALESCE(c.completed_at, c.started_at) = COALESCE(f.completed_at, f.started_at)
+                                     AND c.rowid > f.rowid
+                                 )
+                             )
+                       )
+                     LIMIT 1",
+                    params![session_id, exclude_turn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
 }
 
 fn spill_tool_event_object_fields(

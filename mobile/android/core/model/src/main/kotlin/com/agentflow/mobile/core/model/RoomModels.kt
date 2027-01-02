@@ -511,6 +511,15 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class SessionSchedulesUpdated(
+        val projectId: String?,
+        val sessionId: String?,
+        val action: String,
+        val revision: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class BotChatProgress(
         val botId: String,
         val conversationId: String,

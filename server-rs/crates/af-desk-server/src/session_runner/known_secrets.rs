@@ -54,6 +54,49 @@ impl KnownSecrets {
         known
     }
 
+    pub(crate) async fn for_bot_turn(
+        state: &crate::bot_runtime_state::BotRuntimeState,
+        data_dir: &Path,
+        transport: &TurnTransport,
+    ) -> Self {
+        let mut known = Self {
+            static_values: Vec::new(),
+            live_values: Some(state.env.runtime_secrets_handle()),
+        };
+        for (name, value) in std::env::vars_os() {
+            if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
+                known.add_env(name, value);
+            }
+        }
+        for value in read_vault_secret_keys(data_dir).values() {
+            known.add_fields(value, true);
+        }
+        if let Ok(guard) = state.env.vault.lock()
+            && let Some(vault) = guard.as_ref()
+        {
+            for entry in vault.list_entries() {
+                if let Some(stored) = vault.get_secret(&entry.key) {
+                    known.add_stored(&stored);
+                }
+            }
+        }
+        let keys = direct_api_keys(
+            data_dir,
+            state.direct_api.keystore(),
+            state.direct_api.keychain_read_lock(),
+            KEYCHAIN_WAIT,
+        );
+        for key in keys.await {
+            known.add(&key);
+        }
+        let (TurnTransport::OneShotCli { spawn, .. } | TurnTransport::AcpSession { spawn, .. }) =
+            transport;
+        for (name, value) in &spawn.env {
+            known.add_env(name, value);
+        }
+        known
+    }
+
     pub(super) async fn stored(state: &SessionRuntimeState, data_dir: &Path) -> Self {
         let mut known = Self {
             static_values: Vec::new(),

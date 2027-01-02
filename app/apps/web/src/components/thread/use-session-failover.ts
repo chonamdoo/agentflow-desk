@@ -6,7 +6,9 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 
 export interface SessionFailoverNotice {
   readonly payload: ProviderFailoverPayload;
+  readonly history: readonly ProviderFailoverPayload[];
   readonly afterItemId: string | null;
+  readonly dismiss: () => void;
 }
 
 interface ReceivedNotice extends SessionFailoverNotice {
@@ -26,10 +28,17 @@ function latestItemId(sessionId: string): string | null {
 
 function createSessionNotices(sessionId: string, archived: boolean) {
   let current: ReceivedNotice | null = null;
+  let listener: (() => void) | null = null;
+  const dismiss = () => {
+    if (current === null) return;
+    current = null;
+    listener?.();
+  };
   return {
     current: () => current,
     subscribe: (changed: () => void) => {
       if (archived) return () => {};
+      listener = changed;
       const show = (next: ReceivedNotice | null) => {
         current = next;
         changed();
@@ -37,10 +46,19 @@ function createSessionNotices(sessionId: string, archived: boolean) {
       const stop = onLiveEvent((env) => {
         if (env.type === "provider.failover") {
           if (env.payload.scope !== "session" || env.payload.targetId !== sessionId) return;
+          const epoch = useFailoverNoticesStore.getState().epoch;
+          const afterItemId = latestItemId(sessionId);
+          const prev = current;
+          const history =
+            prev !== null && prev.epoch === epoch && prev.afterItemId === afterItemId
+              ? [...prev.history, env.payload]
+              : [env.payload];
           show({
-            epoch: useFailoverNoticesStore.getState().epoch,
+            epoch,
             payload: env.payload,
-            afterItemId: latestItemId(sessionId),
+            history,
+            afterItemId,
+            dismiss,
           });
         } else if (env.type === "session.deleted" && env.payload.sessionId === sessionId) {
           show(null);
@@ -54,6 +72,7 @@ function createSessionNotices(sessionId: string, archived: boolean) {
       });
       return () => {
         stop();
+        listener = null;
         current = null;
       };
     },

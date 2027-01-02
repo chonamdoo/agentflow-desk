@@ -692,7 +692,14 @@ export function UtilitySettings() {
         >
           <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
             <ModelPicker
-              providers={capable}
+              providers={providers}
+              providerDisabledReason={(candidate) =>
+                candidate.capabilities.oneShot === true
+                  ? null
+                  : t("settings.utility.oneShotProviderUnsupported", {
+                      provider: candidate.displayName,
+                    })
+              }
               align="end"
               effort={false}
               placeholder={t("settings.utility.autoPlaceholder")}

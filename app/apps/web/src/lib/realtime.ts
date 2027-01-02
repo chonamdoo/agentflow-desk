@@ -49,6 +49,7 @@ import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
+import { useSnapshotDiagnosticsStore } from "@/stores/snapshot-diagnostics";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { rereadAccountFailover } from "./account-rotation";
@@ -1007,6 +1008,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         env.payload.type === "turn.interrupted"
       ) {
         void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.sessionId) });
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules", env.sessionId] });
       }
     } else {
       const targetSessionId =
@@ -1015,6 +1017,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           : env.type === "session.deleted"
             ? env.payload.sessionId
             : undefined;
+      if (targetSessionId) {
+        void queryClient.invalidateQueries({ queryKey: ["session-schedules", targetSessionId] });
+      }
       const prevSession = targetSessionId
         ? queryClient
             .getQueryData<Snapshot>(snapshotKey)
@@ -1324,6 +1329,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     useSessionLimitsStore.getState().clear();
+    useSnapshotDiagnosticsStore.getState().reset();
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -1560,11 +1566,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             void queryClient.invalidateQueries({ queryKey: ["session"] });
             void queryClient.invalidateQueries({ queryKey: ["host", "status"] });
             void queryClient.invalidateQueries({ queryKey: ["pm-work-tasks"] });
+            void queryClient.invalidateQueries({ queryKey: ["session-schedules"] });
           }
           break;
         }
         case "runner":
           conn().setRunner(msg.runner, msg.runners);
+          useSnapshotDiagnosticsStore
+            .getState()
+            .syncRunnerProviders(msg.runner.providers.map((p) => p.id));
           // Pickers read providers and their models from the snapshot: keep it current.
           queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
             s ? { ...s, runner: msg.runner, runners: msg.runners ?? s.runners } : s,
@@ -1592,6 +1602,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (!cached || cached.revision !== msg.revision) {
             void queryClient.invalidateQueries({ queryKey: pmWorkTasksKeys.all(msg.sessionId) });
           }
+          break;
+        }
+        case "session_schedules": {
+          void queryClient.invalidateQueries({ queryKey: ["session-schedules", msg.sessionId] });
           break;
         }
         case "events":

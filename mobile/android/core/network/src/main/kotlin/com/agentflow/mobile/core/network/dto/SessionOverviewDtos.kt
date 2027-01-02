@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.network.dto
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 @Serializable
 data class SessionFlowStepDto(
@@ -61,4 +62,74 @@ data class SessionGithubPrDto(
 data class SessionGithubResponseDto(
     val issue: SessionGithubIssueDto? = null,
     val pr: SessionGithubPrDto? = null,
+)
+
+@Serializable
+data class SessionSchedulesAccessDto(
+    val canManage: Boolean = false,
+    val reason: String? = null,
+)
+
+@Serializable
+data class SessionScheduleQuestionDto(
+    val field: String = "",
+    val reason: String = "",
+)
+
+@Serializable
+data class SessionScheduleDraftDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val sourceMessageId: String? = null,
+    val proposedBy: String = "",
+    val revision: String = "",
+    val state: String = "",
+    val title: String = "",
+    val promptMd: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val schedule: JsonElement? = null,
+    val questions: List<SessionScheduleQuestionDto> = emptyList(),
+    val autonomy: String? = null,
+    val scheduleId: String? = null,
+)
+
+@Serializable
+data class SessionScheduleItemDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val revision: String = "",
+    val state: String = "",
+    val pauseReason: String? = null,
+    val title: String = "",
+    val promptMd: String = "",
+    val schedule: JsonElement? = null,
+    val autonomy: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
+    val allowedActions: List<String> = emptyList(),
+)
+
+@Serializable
+data class SessionSchedulesResponseDto(
+    val schema: String = "",
+    val sessionId: String = "",
+    val revision: String = "",
+    val schedulesRevision: String = "",
+    val automationsEnabled: Boolean = true,
+    val access: SessionSchedulesAccessDto = SessionSchedulesAccessDto(),
+    val drafts: List<SessionScheduleDraftDto> = emptyList(),
+    val schedules: List<SessionScheduleItemDto> = emptyList(),
+)
+
+@Serializable
+data class SessionScheduleConfirmDraftRequestDto(
+    val requestId: String,
+    val expectedRevision: String,
+    val confirmedNextRunsMs: List<Long>,
+    val confirmedAutonomy: String,
+)
+
+@Serializable
+data class SessionScheduleActionRequestDto(
+    val requestId: String,
+    val expectedRevision: String,
 )

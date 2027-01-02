@@ -9323,3 +9323,649 @@ async fn workflow_schedule_http_rejects_unknown_timezone_and_preserves_on_rename
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn workflow_definition_versions_immutable_replay_behavior_hash_and_scope() {
+    let h = TestHarness::start("u18-pr2-replay", HostMode::Normal).await;
+    let bot_id = "bot-u18-pr2";
+    let (st, _) = h
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": "U18 PR2 Bot",
+                "role": "ops",
+                "autonomyLevel": 2
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let db_seed = h.open_db();
+    db_seed
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, 'proj-u18-a', ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                af_desk_db::rusqlite::params![format!("bot_project_id:{bot_id}"), now_millis()],
+            )?;
+            Ok(())
+        })
+        .expect("assign bot project");
+    drop(db_seed);
+
+    let v1_steps = json!([
+        {
+            "stepName": "v1-check",
+            "kind": "check",
+            "predicate": { "stateKey": "count", "op": "gte", "expected": 1 },
+            "outputKey": "ok0"
+        }
+    ]);
+    let wf_id = "wf-u18-pr2";
+    let (st, created) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "workflowId": wf_id,
+                "name": "U18 V1",
+                "description": "initial",
+                "enabled": true,
+                "trigger": { "type": "manual" },
+                "skillIds": ["skill-b", "skill-a"],
+                "steps": v1_steps
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    assert_eq!(created["workflow"]["version"], 1);
+    let bsha_v1 = created["workflow"]["behaviorSha256"]
+        .as_str()
+        .expect("bsha v1")
+        .to_string();
+
+    let (st, v2) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "skillIds": ["skill-a", "skill-b"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v2}");
+    assert_eq!(v2["workflow"]["version"], 2);
+    assert_eq!(v2["workflow"]["behaviorSha256"], bsha_v1);
+
+    let (st, v3) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "skillIds": ["skill-a"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v3}");
+    assert_eq!(v3["workflow"]["version"], 3);
+    assert_ne!(v3["workflow"]["behaviorSha256"], bsha_v1);
+
+    let v4_steps = json!([
+        {
+            "stepName": "v4-check-input",
+            "kind": "check",
+            "predicate": { "stateKey": "count", "op": "gte", "expected": 5 },
+            "outputKey": "check0"
+        },
+        {
+            "stepName": "v4-branch",
+            "kind": "decide_rule",
+            "predicate": { "stateKey": "count", "op": "gte", "expected": 10 },
+            "thenNextIndex": 3,
+            "elseNextIndex": 2
+        },
+        {
+            "stepName": "v4-skipped-step",
+            "kind": "file",
+            "mode": "read",
+            "relPath": "notes/skip.txt",
+            "outputKey": "skip0"
+        },
+        {
+            "stepName": "v4-fail-gate",
+            "kind": "check",
+            "predicate": { "stateKey": "count", "op": "gte", "expected": 100 },
+            "outputKey": "gate0"
+        },
+        {
+            "stepName": "v4-trailing-not-run",
+            "kind": "ask_owner",
+            "question": "Approve after gate?",
+            "outputKey": "approval0"
+        }
+    ]);
+    let (st, v4) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "steps": v4_steps })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v4}");
+    assert_eq!(v4["workflow"]["version"], 4);
+    let v4a_sha = v4["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("v4a sha")
+        .to_string();
+    let v4_bsha = v4["workflow"]["behaviorSha256"]
+        .as_str()
+        .expect("v4 bsha")
+        .to_string();
+    assert_ne!(v4_bsha, bsha_v1);
+
+    let (st, r1) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "initialState": { "count": 10 } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r1}");
+    let run1_id = r1["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run1 id")
+        .to_string();
+    assert_eq!(r1["workflowRun"]["runNumber"], 1);
+    assert_eq!(r1["workflowRun"]["definitionVersion"], 4);
+    assert_eq!(r1["workflowRun"]["status"], "FAILED");
+
+    let (st, v4_meta) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({
+                "name": "U18 V4 Renamed",
+                "description": "meta change only",
+                "enabled": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v4_meta}");
+    assert_eq!(v4_meta["workflow"]["version"], 4);
+    assert_ne!(v4_meta["workflow"]["definitionSha256"], v4a_sha);
+    assert_eq!(v4_meta["workflow"]["behaviorSha256"], v4_bsha);
+
+    let (st, v4_reenabled) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v4_reenabled}");
+    assert_eq!(v4_reenabled["workflow"]["version"], 4);
+    assert_eq!(v4_reenabled["workflow"]["behaviorSha256"], v4_bsha);
+
+    let (st, r2) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}/run"),
+            Some(json!({ "initialState": { "count": 20 } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r2}");
+    let run2_id = r2["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("run2 id")
+        .to_string();
+    assert_eq!(r2["workflowRun"]["runNumber"], 2);
+    assert_eq!(r2["workflowRun"]["definitionVersion"], 4);
+
+    let (st, run1_pre) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run1_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{run1_pre}");
+    let (st, run2_pre) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run2_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{run2_pre}");
+    assert_eq!(
+        run1_pre["steps"][0]["outputSha256"],
+        run2_pre["steps"][0]["outputSha256"]
+    );
+    assert_ne!(
+        run1_pre["steps"][0]["inputSha256"],
+        run1_pre["steps"][0]["outputSha256"]
+    );
+    assert_ne!(
+        run1_pre["steps"][0]["inputSha256"],
+        run2_pre["steps"][0]["inputSha256"]
+    );
+
+    let secret_val = "sk-proj-fakeSecretValue1234567890abcdef";
+    let approval_wf_id = "wf-u18-approval";
+    let (st, app_wf) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows"),
+            Some(json!({
+                "workflowId": approval_wf_id,
+                "name": "Approval Secret Test",
+                "enabled": true,
+                "steps": [
+                    {
+                        "stepName": "await-owner",
+                        "kind": "ask_owner",
+                        "question": "Approve payload?",
+                        "outputKey": "decision"
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{app_wf}");
+    let app_wf_sha = app_wf["workflow"]["definitionSha256"]
+        .as_str()
+        .expect("app wf sha")
+        .to_string();
+    let (st, app_run) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{approval_wf_id}/run"),
+            Some(json!({ "initialState": { "apiKey": secret_val } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{app_run}");
+    let app_run_id = app_run["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("app run id")
+        .to_string();
+
+    let v5_steps = json!([
+        {
+            "stepName": "v5-renamed-only",
+            "kind": "check",
+            "predicate": { "stateKey": "other", "op": "gte", "expected": 99 },
+            "outputKey": "v5out"
+        },
+        {
+            "stepName": "v5-renamed-second",
+            "kind": "check",
+            "predicate": { "stateKey": "other", "op": "gte", "expected": 100 },
+            "outputKey": "v5out2"
+        }
+    ]);
+    let (st, v5) = h
+        .req(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}/workflows/{wf_id}"),
+            Some(json!({ "steps": v5_steps })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v5}");
+    assert_eq!(v5["workflow"]["version"], 5);
+    assert_ne!(v5["workflow"]["behaviorSha256"], v4_bsha);
+
+    let legacy_wf_id = "wf-u18-legacy";
+    let legacy_def = json!({
+        "workflowId": legacy_wf_id,
+        "version": 1,
+        "botId": bot_id,
+        "name": "Legacy",
+        "description": "",
+        "enabled": true,
+        "trigger": { "type": "manual" },
+        "skillIds": [],
+        "steps": v1_steps
+    });
+    let legacy_ds = serde_json::to_string(&legacy_def).expect("legacy json");
+    let legacy_sha = sha256_lower_hex(legacy_ds.as_bytes());
+    let db_leg = h.open_db();
+    db_leg
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO workflow_definitions (workflow_id,bot_id,version,definition_sha256,name,description,enabled,trigger_json,skill_ids_json,definition_json,created_at,updated_at) VALUES (?1,?2,1,?3,'Legacy','',1,'{\"type\":\"manual\"}','[]',?4,1,1)",
+                af_desk_db::rusqlite::params![legacy_wf_id, bot_id, legacy_sha, legacy_ds],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES ('wfr-u18-legacy',?1,1,?2,?3,'PENDING',1,0,0,0,'{}',?4,0,3,1,1,1,0)",
+                af_desk_db::rusqlite::params![legacy_wf_id, legacy_sha, bot_id, sha256_lower_hex(b"{}")],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy row");
+    drop(db_leg);
+
+    let root = h.root.clone();
+    let lock_home = h.lock_home.clone();
+    let data_dir = h.data_dir.clone();
+    let discovery_home = h.discovery_home.clone();
+    let discovery_bin = h.discovery_bin.clone();
+    h.server.shutdown().await;
+
+    let h = TestHarness::start_in_dirs(
+        root,
+        lock_home,
+        data_dir,
+        discovery_home,
+        discovery_bin,
+        HostMode::Normal,
+    )
+    .await;
+
+    let db_check = h.open_db();
+    let legacy_ver_count: i64 = db_check
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_definition_versions WHERE workflow_id = ?1 AND definition_sha256 = ?2",
+                af_desk_db::rusqlite::params![legacy_wf_id, legacy_sha],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("legacy version count");
+    assert_eq!(legacy_ver_count, 1);
+    drop(db_check);
+
+    let (st, list_body) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows?botId={bot_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{list_body}");
+    let listed_run1 = list_body["workflows"]
+        .as_array()
+        .expect("workflows array")
+        .iter()
+        .find(|w| w["workflowRunId"] == run1_id)
+        .expect("run1 listed");
+    assert_eq!(listed_run1["runNumber"], 1);
+    assert_eq!(listed_run1["definitionVersion"], 4);
+    let listed_run2 = list_body["workflows"]
+        .as_array()
+        .expect("workflows array")
+        .iter()
+        .find(|w| w["workflowRunId"] == run2_id)
+        .expect("run2 listed");
+    assert_eq!(listed_run2["runNumber"], 2);
+    assert_eq!(listed_run2["definitionVersion"], 4);
+
+    let (st, replay) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{run1_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{replay}");
+    let snap = &replay["snapshot"];
+    assert_eq!(snap["version"], 4);
+    assert_eq!(snap["definitionSha256"], v4a_sha);
+    assert_eq!(snap["behaviorSha256"], v4_bsha);
+    let nodes = snap["nodes"].as_array().expect("snapshot nodes");
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[0]["stepName"], "v4-check-input");
+    assert_eq!(nodes[0]["displayState"], "succeeded");
+    assert_eq!(nodes[0]["nodeId"], "step-0");
+    assert_eq!(nodes[1]["stepName"], "v4-branch");
+    assert_eq!(nodes[1]["displayState"], "succeeded");
+    assert_eq!(nodes[1]["branchCount"], 2);
+    assert_eq!(nodes[1]["thenNextIndex"], 3);
+    assert_eq!(nodes[1]["elseNextIndex"], 2);
+    assert_eq!(nodes[2]["stepName"], "v4-skipped-step");
+    assert_eq!(nodes[2]["displayState"], "skipped");
+    assert_eq!(nodes[3]["stepName"], "v4-fail-gate");
+    assert_eq!(nodes[3]["displayState"], "failed");
+    assert_eq!(nodes[4]["stepName"], "v4-trailing-not-run");
+    assert_eq!(nodes[4]["displayState"], "not_run");
+    assert!(!replay.to_string().contains("v5-renamed"));
+
+    let attempts = replay["steps"].as_array().expect("attempts");
+    assert_eq!(attempts[0]["nodeId"], "step-0");
+    assert_eq!(attempts[0]["displayState"], "succeeded");
+    assert!(
+        attempts[0]["inputSummary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        attempts[0]["outputSummary"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(attempts[1]["branchCount"], 2);
+    assert_eq!(attempts[2]["displayState"], "skipped");
+    assert_eq!(attempts[2]["reasonCode"], "skipped");
+    assert_eq!(attempts[3]["displayState"], "failed");
+    assert_eq!(attempts[3]["reasonCode"], "E_WORKFLOW_CHECK_FAILED");
+
+    let (st, app_replay) = h
+        .req(
+            Method::GET,
+            &format!("/api/bots/workflows/{app_run_id}/steps"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{app_replay}");
+    assert_eq!(
+        app_replay["snapshot"]["nodes"][0]["displayState"],
+        "awaiting_approval"
+    );
+    assert_eq!(app_replay["steps"][0]["displayState"], "awaiting_approval");
+    let app_in_sum = app_replay["steps"][0]["inputSummary"]
+        .as_str()
+        .unwrap_or("");
+    let app_out_sum = app_replay["steps"][0]["outputSummary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !app_in_sum.contains(secret_val),
+        "secret leaked in inputSummary"
+    );
+    assert!(
+        !app_out_sum.contains(secret_val),
+        "secret leaked in outputSummary"
+    );
+
+    let app_hid = app_replay["handoffs"][0]["handoffId"]
+        .as_str()
+        .expect("app handoff id")
+        .to_string();
+    let app_wait_input_sha = app_replay["steps"][0]["inputSha256"]
+        .as_str()
+        .expect("app wait input sha")
+        .to_string();
+    let (st, app_done) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{app_run_id}/handoffs/{app_hid}/complete"),
+            Some(json!({ "output": { "approved": true, "note": "yes" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{app_done}");
+    assert_eq!(app_done["workflowRun"]["status"], "SUCCEEDED");
+    assert_eq!(app_done["steps"][0]["displayState"], "succeeded");
+    assert_eq!(app_done["steps"][1]["displayState"], "succeeded");
+    assert_eq!(
+        app_done["snapshot"]["nodes"][0]["displayState"],
+        "succeeded"
+    );
+    assert_eq!(app_done["steps"][1]["inputSha256"], app_wait_input_sha);
+
+    let (st, app_run_rej) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/workflows/{approval_wf_id}/run"),
+            Some(json!({ "initialState": { "apiKey": secret_val } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{app_run_rej}");
+    let app_rej_id = app_run_rej["workflowRun"]["workflowRunId"]
+        .as_str()
+        .expect("app rej id")
+        .to_string();
+    let app_rej_hid = app_run_rej["outcome"]["pendingHandoff"]["handoffId"]
+        .as_str()
+        .expect("app rej hid")
+        .to_string();
+    let (st, app_rej_done) = h
+        .req(
+            Method::POST,
+            &format!("/api/bots/workflows/{app_rej_id}/handoffs/{app_rej_hid}/complete"),
+            Some(json!({ "output": { "approved": false, "note": "no" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{app_rej_done}");
+    assert_eq!(app_rej_done["workflowRun"]["status"], "CANCELLED");
+    assert_eq!(app_rej_done["steps"][0]["displayState"], "cancelled");
+    assert_eq!(app_rej_done["steps"][1]["displayState"], "cancelled");
+    assert_eq!(
+        app_rej_done["snapshot"]["nodes"][0]["displayState"],
+        "cancelled"
+    );
+    assert_eq!(
+        app_rej_done["steps"][1]["inputSha256"], app_wait_input_sha,
+        "handoff inputSha256 must not depend on approval result"
+    );
+
+    let db_edge = h.open_db();
+    db_edge
+        .with_conn(|conn| {
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES ('wfr-u18-del-cancel',?1,1,?2,?3,'CANCELLED',1,0,0,1,'{}',?4,0,3,1,?5,?5,99)",
+                af_desk_db::rusqlite::params![approval_wf_id, app_wf_sha, bot_id, sha256_lower_hex(b"{}"), now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_handoffs (handoff_id,workflow_run_id,step_index,generation,kind,token_sha256,goal_json,deadline_at,state,escalation_card_id,result_json,created_at,updated_at) VALUES ('hoff-u18-del-cancel','wfr-u18-del-cancel',0,1,'delegate_af',?1,'{\"kind\":\"delegate_af\"}',?2,'consumed',NULL,NULL,?3,?3)",
+                af_desk_db::rusqlite::params![sha256_lower_hex(b"tok"), now + 60_000, now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_step_executions (workflow_run_id,step_index,attempt,kind,status,input_sha256,output_sha256,output_json,llm_calls,started_at,ended_at) VALUES ('wfr-u18-del-cancel',0,1,'delegate_af','waiting_handoff',?1,?2,'{}',0,?3,?3)",
+                af_desk_db::rusqlite::params![sha256_lower_hex(b"in"), sha256_lower_hex(b"out"), now],
+            )?;
+            conn.execute(
+                "INSERT INTO workflow_runs (workflow_run_id,workflow_id,definition_version,definition_sha256,bot_id,status,step_count,completed_steps,current_step_index,state_seq,state_json,state_sha256,taint,authority_ceiling,policy_epoch,created_at,updated_at,run_number) VALUES ('wfr-u18-empty-fail',?1,1,?2,?3,'FAILED',1,0,0,1,'{}',?4,0,3,1,?5,?5,100)",
+                af_desk_db::rusqlite::params![approval_wf_id, app_wf_sha, bot_id, sha256_lower_hex(b"{}"), now],
+            )?;
+            Ok(())
+        })
+        .expect("seed terminal edge runs");
+    drop(db_edge);
+
+    let (st, del_cancel_replay) = h
+        .req(
+            Method::GET,
+            "/api/bots/workflows/wfr-u18-del-cancel/steps",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del_cancel_replay}");
+    assert_eq!(del_cancel_replay["steps"][0]["displayState"], "cancelled");
+    assert_eq!(
+        del_cancel_replay["snapshot"]["nodes"][0]["displayState"],
+        "cancelled"
+    );
+
+    let (st, empty_fail_replay) = h
+        .req(
+            Method::GET,
+            "/api/bots/workflows/wfr-u18-empty-fail/steps",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{empty_fail_replay}");
+    assert_eq!(empty_fail_replay["steps"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        empty_fail_replay["snapshot"]["nodes"][0]["displayState"],
+        "failed"
+    );
+
+    for (scope, dev_id) in [
+        ("mobile:standard", "dev-u18-std"),
+        ("mobile:readonly", "dev-u18-ro"),
+    ] {
+        let (st, pair) = h
+            .req(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({
+                    "allowLoopback": true,
+                    "scope": scope,
+                    "projectIds": ["proj-u18-other"]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pair}");
+        let (st, auth) = h
+            .req_with_token(
+                Method::POST,
+                "/api/auth/pair/exchange",
+                None,
+                Some(json!({
+                    "code": pair["code"],
+                    "env": pair["environmentId"],
+                    "deviceId": dev_id,
+                    "deviceName": dev_id,
+                    "platform": "ios",
+                    "projectIds": ["proj-u18-other"]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{auth}");
+        let tok = auth["sessionToken"]
+            .as_str()
+            .or_else(|| auth["accessToken"].as_str())
+            .or_else(|| auth["token"].as_str())
+            .expect("mobile token");
+        let (st, denied_steps) = h
+            .req_with_token(
+                Method::GET,
+                &format!("/api/bots/workflows/{run1_id}/steps"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{scope}: {denied_steps}");
+        let (st, filtered_list) = h
+            .req_with_token(
+                Method::GET,
+                &format!("/api/bots/workflows?botId={bot_id}"),
+                Some(tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{scope}: {filtered_list}");
+        assert_eq!(filtered_list["workflows"].as_array().map(Vec::len), Some(0));
+    }
+
+    let (st, del) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/bots/{bot_id}/workflows/{legacy_wf_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{del}");
+    let db_after_del = h.open_db();
+    let after_del_count: i64 = db_after_del
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM workflow_definition_versions WHERE workflow_id = ?1",
+                [legacy_wf_id],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("cascade count");
+    assert_eq!(after_del_count, 0);
+
+    h.shutdown().await;
+}

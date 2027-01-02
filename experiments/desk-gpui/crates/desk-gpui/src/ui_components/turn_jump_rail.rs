@@ -1895,10 +1895,19 @@ pub fn render_turn_jump_rail(
         move |bounds, _, window, _| {
             let bx: f32 = bounds.origin.x.into();
             let by: f32 = bounds.origin.y.into();
+            let bookmark_color = Hsla::from(rgb(palette.running));
             for slot in &slots_for_paint {
                 let tick_y = by + (slot.center_y - paint_top) - slot.thickness * 0.5;
-                let mut color = rail_tick_color;
-                color.a = slot.opacity;
+                let mut color = if slot.has_bookmark && !slot.is_active {
+                    bookmark_color
+                } else {
+                    rail_tick_color
+                };
+                color.a = if slot.has_bookmark && !slot.is_active {
+                    turn_rail::TICK_FULL_OPACITY
+                } else {
+                    slot.opacity
+                };
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(bx + turn_rail::TICK_OFFSET_X), px(tick_y)),
@@ -1920,7 +1929,7 @@ pub fn render_turn_jump_rail(
                                 px(turn_rail::BOOKMARK_MARKER_HEIGHT),
                             ),
                         ),
-                        rail_tick_color,
+                        bookmark_color,
                     ));
                 }
                 if slot.has_streaming {
