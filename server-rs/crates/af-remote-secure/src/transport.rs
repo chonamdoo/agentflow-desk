@@ -752,10 +752,7 @@ impl SecureTransport {
                 scratch.zeroize();
             }
             let target_cap = min_capacity.max(SCRATCH_FIXED_CAPACITY);
-            let additional = target_cap.saturating_sub(scratch.capacity());
-            if additional > 0 {
-                scratch.reserve_exact(additional);
-            }
+            scratch.reserve_exact(target_cap);
         }
     }
 

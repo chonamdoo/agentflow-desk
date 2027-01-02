@@ -76,6 +76,7 @@ struct ClientSlot {
 struct QueuedOutbound {
     envelope: RelayEnvelope,
     is_control: bool,
+    counts_as_bulk: bool,
 }
 
 struct OutboundQueueState {
@@ -117,12 +118,6 @@ impl OutboundQueueState {
             return;
         }
         while let Some(item) = queue.pop_front() {
-            if !item.is_control {
-                self.bulk_data_len = self.bulk_data_len.saturating_sub(1);
-                self.bulk_data_bytes = self
-                    .bulk_data_bytes
-                    .saturating_sub(item.envelope.payload.len());
-            }
             self.fast_queue.push_back(item);
         }
         *self.fast_route_counts.entry(route_id).or_insert(0) += moved;
@@ -161,12 +156,6 @@ impl OutboundQueueState {
             } else {
                 self.bulk_routes.push_back(route_id);
             }
-            if !item.is_control {
-                self.bulk_data_len = self.bulk_data_len.saturating_sub(1);
-                self.bulk_data_bytes = self
-                    .bulk_data_bytes
-                    .saturating_sub(item.envelope.payload.len());
-            }
             return Some(item);
         }
         None
@@ -197,6 +186,10 @@ impl OutboundQueueState {
             let payload_len = item.envelope.payload.len();
             self.data_len = self.data_len.saturating_sub(1);
             self.data_bytes = self.data_bytes.saturating_sub(payload_len);
+            if item.counts_as_bulk {
+                self.bulk_data_len = self.bulk_data_len.saturating_sub(1);
+                self.bulk_data_bytes = self.bulk_data_bytes.saturating_sub(payload_len);
+            }
             if let Some(route_count) = self.route_data_len.get_mut(&route_id) {
                 *route_count = route_count.saturating_sub(1);
                 if *route_count == 0 {
@@ -221,6 +214,7 @@ impl OutboundQueueState {
             queue.push_back(QueuedOutbound {
                 envelope,
                 is_control,
+                counts_as_bulk: !is_control,
             });
             if !is_control {
                 self.bulk_data_len = self.bulk_data_len.saturating_add(1);
@@ -231,6 +225,7 @@ impl OutboundQueueState {
             queue.push_back(QueuedOutbound {
                 envelope,
                 is_control,
+                counts_as_bulk: true,
             });
             self.bulk_queues.insert(route_id, queue);
             self.bulk_routes.push_back(route_id);
@@ -240,6 +235,7 @@ impl OutboundQueueState {
             self.fast_queue.push_back(QueuedOutbound {
                 envelope,
                 is_control,
+                counts_as_bulk: false,
             });
             *self.fast_route_counts.entry(route_id).or_insert(0) += 1;
         }
@@ -498,12 +494,49 @@ struct HostSlot {
     session_routes: HashMap<String, RouteId>,
     pending_handovers: HashMap<String, RouteId>,
     recent_sessions: HashMap<String, (Instant, u64)>,
-    recent_detached_routes: HashMap<String, RouteId>,
+    recent_detached_routes: HashMap<String, (RouteId, u64)>,
+    recent_detached_order: VecDeque<(String, u64)>,
+    next_detached_generation: u64,
     recent_order: VecDeque<(String, Instant, u64)>,
     next_recent_generation: u64,
 }
 
 impl HostSlot {
+    fn record_detached_route(
+        &mut self,
+        session_slot: String,
+        route_id: RouteId,
+        max_entries: usize,
+    ) {
+        if !self.recent_detached_routes.contains_key(&session_slot) {
+            while self.recent_detached_routes.len() >= max_entries {
+                if let Some((oldest, generation)) = self.recent_detached_order.pop_front() {
+                    if self
+                        .recent_detached_routes
+                        .get(&oldest)
+                        .is_some_and(|(_, g)| *g == generation)
+                    {
+                        self.recent_detached_routes.remove(&oldest);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        let generation = self.next_detached_generation;
+        self.next_detached_generation = self.next_detached_generation.wrapping_add(1);
+        self.recent_detached_routes
+            .insert(session_slot.clone(), (route_id, generation));
+        self.recent_detached_order
+            .push_back((session_slot, generation));
+        let threshold = max_entries.saturating_mul(4).max(64);
+        if self.recent_detached_order.len() > threshold {
+            let detached = &self.recent_detached_routes;
+            self.recent_detached_order
+                .retain(|(k, g)| detached.get(k).is_some_and(|(_, cur)| cur == g));
+        }
+    }
+
     fn record_recent_session(&mut self, session_slot: String, now: Instant, max_entries: usize) {
         self.prune_recent_sessions(now);
         if !self.recent_sessions.contains_key(&session_slot) {
@@ -511,7 +544,6 @@ impl HostSlot {
                 if let Some((oldest, ts, generation)) = self.recent_order.pop_front() {
                     if self.recent_sessions.get(&oldest).copied() == Some((ts, generation)) {
                         self.recent_sessions.remove(&oldest);
-                        self.recent_detached_routes.remove(&oldest);
                     }
                 } else {
                     break;
@@ -538,7 +570,6 @@ impl HostSlot {
                     self.recent_order.pop_front().expect("checked front");
                 if self.recent_sessions.get(&key).copied() == Some((recorded_ts, generation)) {
                     self.recent_sessions.remove(&key);
-                    self.recent_detached_routes.remove(&key);
                 }
             } else {
                 break;
@@ -744,6 +775,8 @@ impl RelayHub {
                     pending_handovers: HashMap::new(),
                     recent_sessions: HashMap::new(),
                     recent_detached_routes: HashMap::new(),
+                    recent_detached_order: VecDeque::new(),
+                    next_detached_generation: 1,
                     recent_order: VecDeque::new(),
                     next_recent_generation: 1,
                 },
@@ -893,7 +926,10 @@ impl RelayHub {
                 false
             };
 
-            let prev_detached_route = host.recent_detached_routes.get(&session_slot).copied();
+            let prev_detached_route = host
+                .recent_detached_routes
+                .get(&session_slot)
+                .map(|(route_id, _)| *route_id);
             let displaced = if let Some((prev_id, env)) = superseded_env {
                 if !host.outbound.try_send_control_pair_after_route(
                     prev_detached_route,
@@ -1110,13 +1146,13 @@ impl RelayHub {
                 if host.pending_handovers.get(&client.session_slot).copied() == Some(route_id) {
                     host.pending_handovers.remove(&client.session_slot);
                 }
+                host.record_detached_route(client.session_slot.clone(), route_id, max_recent);
             } else {
                 if host.session_routes.get(&client.session_slot).copied() == Some(route_id) {
                     host.session_routes.remove(&client.session_slot);
                 }
                 host.record_recent_session(client.session_slot.clone(), Instant::now(), max_recent);
-                host.recent_detached_routes
-                    .insert(client.session_slot.clone(), route_id);
+                host.record_detached_route(client.session_slot.clone(), route_id, max_recent);
             }
             self.total_clients.fetch_sub(1, Ordering::AcqRel);
             self.metrics.sub_active_clients(1);
@@ -1288,14 +1324,22 @@ impl RelayHub {
                     {
                         host.pending_handovers.remove(&c.session_slot);
                     }
+                    host.record_detached_route(
+                        c.session_slot.clone(),
+                        envelope.route_id,
+                        max_recent,
+                    );
                 } else {
                     if host.session_routes.get(&c.session_slot).copied() == Some(envelope.route_id)
                     {
                         host.session_routes.remove(&c.session_slot);
                     }
                     host.record_recent_session(c.session_slot.clone(), now, max_recent);
-                    host.recent_detached_routes
-                        .insert(c.session_slot.clone(), envelope.route_id);
+                    host.record_detached_route(
+                        c.session_slot.clone(),
+                        envelope.route_id,
+                        max_recent,
+                    );
                 }
                 self.total_clients.fetch_sub(1, Ordering::AcqRel);
                 self.metrics.sub_active_clients(1);
@@ -1347,6 +1391,8 @@ mod tests {
             pending_handovers: HashMap::new(),
             recent_sessions: HashMap::new(),
             recent_detached_routes: HashMap::new(),
+            recent_detached_order: VecDeque::new(),
+            next_detached_generation: 1,
             recent_order: VecDeque::new(),
             next_recent_generation: 1,
         };
@@ -1978,6 +2024,7 @@ mod tests {
 
         let chunk = Bytes::from(vec![0x7Au8; 16 * 1024]);
         let mut bulk_rejected = false;
+        let mut bulk_a_sent = 0usize;
         for _ in 0..256 {
             match hub.forward_client_to_host(
                 "host-1",
@@ -1985,7 +2032,7 @@ mod tests {
                 bulk.route_id,
                 chunk.clone(),
             ) {
-                Ok(()) => {}
+                Ok(()) => bulk_a_sent += 1,
                 Err(ForwardError::Backpressure) => {
                     bulk_rejected = true;
                     break;
@@ -1994,6 +2041,30 @@ mod tests {
             }
         }
         assert!(bulk_rejected);
+
+        hub.detach_client("host-1", host.generation, bulk.route_id, "closed");
+        let bulk_reattached = hub
+            .attach_client("host-1", "s-bulk".to_string(), "c-bulk-2".to_string())
+            .unwrap();
+        let mut bulk_b_sent = 0usize;
+        let mut bulk_b_rejected = false;
+        for _ in 0..256 {
+            match hub.forward_client_to_host(
+                "host-1",
+                host.generation,
+                bulk_reattached.route_id,
+                chunk.clone(),
+            ) {
+                Ok(()) => bulk_b_sent += 1,
+                Err(ForwardError::Backpressure) => {
+                    bulk_b_rejected = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected reattached bulk error: {other:?}"),
+            }
+        }
+        assert!(bulk_b_rejected);
+        assert!(bulk_a_sent + bulk_b_sent <= 240);
 
         for _ in 0..16 {
             hub.forward_client_to_host(
@@ -2157,5 +2228,38 @@ mod tests {
             }
         }
         assert!(saw_c1_detach && saw_c4_attach);
+
+        let c5 = hub
+            .attach_client("host-1", "s1".to_string(), "c5-pending".to_string())
+            .unwrap();
+        let _ = host.outbound.next().await.unwrap();
+        for _ in 0..4 {
+            hub.forward_client_to_host("host-1", host.generation, c5.route_id, bulk_chunk.clone())
+                .unwrap();
+        }
+        hub.detach_client("host-1", host.generation, c5.route_id, "closed");
+        let c6 = hub
+            .attach_client("host-1", "s1".to_string(), "c6-pending-next".to_string())
+            .unwrap();
+
+        let mut saw_c5_data = 0usize;
+        let mut saw_c5_detach = false;
+        let mut saw_c6_attach = false;
+        for _ in 0..6 {
+            let env = host.outbound.next().await.unwrap();
+            if env.route_id == c5.route_id && env.kind == EnvelopeKind::Data {
+                assert!(!saw_c5_detach && !saw_c6_attach);
+                saw_c5_data += 1;
+            } else if env.route_id == c5.route_id && env.kind == EnvelopeKind::ClientDetached {
+                assert_eq!(saw_c5_data, 4);
+                assert!(!saw_c6_attach);
+                saw_c5_detach = true;
+            } else if env.route_id == c6.route_id && env.kind == EnvelopeKind::ClientAttached {
+                assert!(saw_c5_detach);
+                saw_c6_attach = true;
+            }
+        }
+        assert!(saw_c5_detach && saw_c6_attach);
+        let _ = c4;
     }
 }
