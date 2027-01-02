@@ -399,9 +399,9 @@ impl UnauthenticatedTransport {
         Ok(inner)
     }
 
-    pub fn complete_resume(
+    pub fn complete_resume_payload(
         mut self,
-        ciphertext: &[u8],
+        payload: RemoteResumePayload,
         expected_host_id: &str,
         expected_host_key_epoch: u64,
         peer_device: &PairedDeviceRecord,
@@ -422,18 +422,6 @@ impl UnauthenticatedTransport {
             self.close();
             return Err(SecureError::AuthBindingMismatch("role"));
         }
-        let frame = self.decrypt_control_frame(ciphertext)?;
-        if frame.header.kind != RemoteFrameKind::Resume {
-            self.close();
-            return Err(SecureError::FrameTypeMismatch);
-        }
-        let payload = match RemoteResumePayload::decode_and_validate(&frame.payload) {
-            Ok(payload) => payload,
-            Err(err) => {
-                self.close();
-                return Err(SecureError::Wire(err));
-            }
-        };
         if let Err(err) = verify_resume_signature(
             &payload,
             expected_host_id,
@@ -500,6 +488,51 @@ impl UnauthenticatedTransport {
         self.handshake_hash.zeroize();
         let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
         Ok((inner, payload, ticket))
+    }
+
+    pub fn complete_resume(
+        mut self,
+        ciphertext: &[u8],
+        expected_host_id: &str,
+        expected_host_key_epoch: u64,
+        peer_device: &PairedDeviceRecord,
+        issuer: &mut ResumptionTicketIssuer,
+        now_ms: u64,
+    ) -> Result<
+        (
+            SecureTransport,
+            RemoteResumePayload,
+            VerifiedResumptionTicket,
+        ),
+        SecureError,
+    > {
+        if self.inner.is_closed() {
+            return Err(SecureError::SessionClosed);
+        }
+        if self.inner.is_initiator {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("role"));
+        }
+        let frame = self.decrypt_control_frame(ciphertext)?;
+        if frame.header.kind != RemoteFrameKind::Resume {
+            self.close();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let payload = match RemoteResumePayload::decode_and_validate(&frame.payload) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.close();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        self.complete_resume_payload(
+            payload,
+            expected_host_id,
+            expected_host_key_epoch,
+            peer_device,
+            issuer,
+            now_ms,
+        )
     }
 
     pub fn complete_initiator_auth_ok(
