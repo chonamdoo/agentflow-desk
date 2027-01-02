@@ -9,6 +9,8 @@
     <string name="voice_start">Start</string>
     <string name="voice_input_label">Voice input</string>
     <string name="voice_input_settings_hint">Voice input starts from the microphone button in the chat composer. You can change microphone permission in device settings.</string>
+    <string name="voice_speech_service_available">Device speech recognition service detected (check device voice settings for Korean support).</string>
+    <string name="voice_speech_service_unavailable">No speech recognition service found on this device (check device voice settings).</string>
     <string name="privacy_permission_granted">Allowed</string>
     <string name="privacy_permission_unverifiable">Unverifiable</string>
     <string name="privacy_permission_not_granted_or_prompt">Not granted or not yet requested</string>

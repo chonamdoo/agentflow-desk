@@ -7,6 +7,7 @@ import java.lang.ref.WeakReference
 data class DroppedModelEntry(
     val id: String = "",
     val provider: String? = null,
+    val accountId: String? = null,
     val reason: String? = null,
 )
 
@@ -20,13 +21,14 @@ data class DroppedModelsSummary(
     val isEmpty: Boolean
         get() = count <= 0
 
+    val unattributedCount: Int
+        get() = (count - byProvider.values.sum()).coerceAtLeast(0)
+
     fun countForProvider(providerKey: String?): Int {
         if (count <= 0) return 0
         val normalized = providerKey?.trim()?.lowercase().orEmpty()
         if (normalized.isEmpty()) return count
-        val attributed = byProvider.values.sum()
-        val unattributed = (count - attributed).coerceAtLeast(0)
-        return (byProvider[normalized] ?: 0) + unattributed
+        return byProvider[normalized] ?: 0
     }
 
     fun reasonForProvider(providerKey: String?): String {
@@ -63,25 +65,18 @@ data class DroppedModelsSummary(
 object ChatModelDroppedRegistry {
     private data class Record(
         val listRef: WeakReference<List<ChatModelOption>>,
-        val signature: List<String>,
         val summary: DroppedModelsSummary,
     )
 
     private val lock = Any()
     private val records = ArrayDeque<Record>()
-    private var latest: Record? = null
-
-    private fun signatureOf(models: List<ChatModelOption>): List<String> =
-        models.map { "${it.provider.trim().lowercase()}:${it.accountId.trim()}:${it.model.trim()}" }
 
     fun record(models: List<ChatModelOption>, summary: DroppedModelsSummary) {
         val rec = Record(
             listRef = WeakReference(models),
-            signature = signatureOf(models),
             summary = summary,
         )
         synchronized(lock) {
-            latest = rec
             val iter = records.iterator()
             while (iter.hasNext()) {
                 val existing = iter.next().listRef.get()
@@ -109,21 +104,13 @@ object ChatModelDroppedRegistry {
                     matchedByIdentity = entry.summary
                 }
             }
-            if (matchedByIdentity != null) {
-                return matchedByIdentity
-            }
-            val last = latest ?: return DroppedModelsSummary.EMPTY
-            if (last.signature == signatureOf(models)) {
-                return last.summary
-            }
-            return DroppedModelsSummary.EMPTY
+            return matchedByIdentity ?: DroppedModelsSummary.EMPTY
         }
     }
 
     fun clear() {
         synchronized(lock) {
             records.clear()
-            latest = null
         }
     }
 }

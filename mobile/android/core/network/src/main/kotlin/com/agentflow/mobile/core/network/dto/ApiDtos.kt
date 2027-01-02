@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.DroppedModelsSummary
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -1123,34 +1124,37 @@ object ChatModelsResponseDtoSerializer : KSerializer<ChatModelsResponseDto> {
             ChatModelDroppedRegistry.record(list, DroppedModelsSummary.EMPTY)
             return ChatModelsResponseDto(models = list)
         }
-        val root = jsonDecoder.decodeJsonElement() as? JsonObject ?: run {
-            val empty = ArrayList<ChatModelOption>()
-            ChatModelDroppedRegistry.record(empty, DroppedModelsSummary.EMPTY)
-            return ChatModelsResponseDto(models = empty)
-        }
+        val root = jsonDecoder.decodeJsonElement() as? JsonObject
+            ?: throw SerializationException("Expected JSON object for ChatModelsResponseDto")
+        val modelsArray = root["models"] as? JsonArray
+            ?: throw SerializationException("Expected 'models' JSON array in ChatModelsResponseDto")
         val validModels = ArrayList<ChatModelOption>()
         val droppedEntries = ArrayList<DroppedModelEntry>()
         val seenDroppedKeys = HashSet<String>()
 
-        fun addDropped(id: String, provider: String?, reason: String?) {
-            val cleanId = id.trim()
+        fun addDropped(accountId: String?, provider: String?, model: String?) {
+            val cleanAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
             val cleanProvider = provider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            val cleanReason = reason?.trim()?.takeIf { it.isNotEmpty() }
-            val dedupeKey = if (cleanId.isNotEmpty()) "${cleanProvider.orEmpty()}:$cleanId" else ""
+            val cleanModel = model?.trim().orEmpty()
+            val dedupeKey = if (cleanModel.isNotEmpty()) {
+                "${cleanAccountId.orEmpty()}:${cleanProvider.orEmpty()}:$cleanModel"
+            } else {
+                ""
+            }
             if (dedupeKey.isNotEmpty() && !seenDroppedKeys.add(dedupeKey)) {
                 return
             }
             droppedEntries.add(
                 DroppedModelEntry(
-                    id = cleanId,
+                    id = cleanModel,
                     provider = cleanProvider,
-                    reason = cleanReason,
+                    accountId = cleanAccountId,
+                    reason = DroppedModelsSummary.UNREADABLE_REASON_KO,
                 ),
             )
         }
 
-        val modelsArray = root["models"] as? JsonArray
-        modelsArray?.forEach { element ->
+        modelsArray.forEach { element ->
             val decoded = runCatching {
                 jsonDecoder.json.decodeFromJsonElement(ChatModelOption.serializer(), element)
             }.getOrNull()
@@ -1159,10 +1163,9 @@ object ChatModelsResponseDtoSerializer : KSerializer<ChatModelsResponseDto> {
             } else {
                 val obj = element as? JsonObject
                 addDropped(
-                    id = firstString(obj, "model", "id", "modelId").orEmpty(),
-                    provider = firstString(obj, "provider", "providerId"),
-                    reason = firstString(obj, "reason", "error", "message")
-                        ?: DroppedModelsSummary.UNREADABLE_REASON_KO,
+                    accountId = stringField(obj, "accountId"),
+                    provider = stringField(obj, "provider"),
+                    model = stringField(obj, "model"),
                 )
             }
         }
@@ -1178,7 +1181,7 @@ object ChatModelsResponseDtoSerializer : KSerializer<ChatModelsResponseDto> {
                 count = totalCount,
                 entries = droppedEntries.toList(),
                 byProvider = byProvider.toMap(),
-                fallbackReason = null,
+                fallbackReason = DroppedModelsSummary.UNREADABLE_REASON_KO,
             )
         } else {
             DroppedModelsSummary.EMPTY
@@ -1187,13 +1190,10 @@ object ChatModelsResponseDtoSerializer : KSerializer<ChatModelsResponseDto> {
         return ChatModelsResponseDto(models = validModels, dropped = summary)
     }
 
-    private fun firstString(obj: JsonObject?, vararg keys: String): String? {
-        if (obj == null) return null
-        for (key in keys) {
-            val value = (obj[key] as? JsonPrimitive)?.contentOrNull?.trim()
-            if (!value.isNullOrEmpty()) return value
-        }
-        return null
+    private fun stringField(obj: JsonObject?, key: String): String? {
+        val primitive = obj?.get(key) as? JsonPrimitive ?: return null
+        if (!primitive.isString) return null
+        return primitive.content.trim().takeIf { it.isNotEmpty() }
     }
 }
 

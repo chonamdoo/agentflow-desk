@@ -713,7 +713,7 @@ fun ProviderCliUpdatesReadOnlySection(
                 )
             }
         }
-        if (showRefreshButton && host != null) {
+        if (showRefreshButton && !UpdateAccessPolicy.isMobileScope(effectiveScope)) {
             SecondaryActionButton(
                 label = if (updatesState.isRefreshing) "상태 확인 중" else "CLI 상태 다시 확인",
                 onClick = onRefreshUpdates,

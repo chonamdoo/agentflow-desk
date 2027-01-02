@@ -17,6 +17,7 @@ import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -241,32 +242,28 @@ internal fun createSpeechRecognizerIntent(languageTag: String): Intent =
         .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
 
-internal fun formatKoreanSpeechSupportKo(backend: AndroidSpeechBackend): String = when (backend) {
-    AndroidSpeechBackend.ON_DEVICE_SERVICE ->
-        "한국어 음성 인식 지원: 이 기기에서 온디바이스 음성 인식을 사용할 수 있어요."
+@StringRes
+internal fun speechServiceStatusRes(backend: AndroidSpeechBackend): Int = when (backend) {
+    AndroidSpeechBackend.ON_DEVICE_SERVICE,
     AndroidSpeechBackend.NETWORK_SERVICE,
     AndroidSpeechBackend.INTENT_ACTIVITY,
-    -> "한국어 음성 인식 지원: 이 기기에서 한국어 음성 인식을 사용할 수 있어요."
-    AndroidSpeechBackend.UNAVAILABLE ->
-        "한국어 음성 인식 지원: 이 기기에서 음성 인식 서비스를 찾지 못했어요."
+    -> R.string.voice_speech_service_available
+    AndroidSpeechBackend.UNAVAILABLE -> R.string.voice_speech_service_unavailable
 }
 
-internal fun resolveDeviceKoreanSpeechSupportKo(context: Context): String {
-    val backend = runCatching {
-        val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(context)
-        val isOnDeviceAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            isOnDeviceSpeechAvailableApi33(context)
-        val hasIntentActivity = createSpeechRecognizerIntent("ko-KR")
-            .resolveActivity(context.packageManager) != null
-        resolveSpeechBackend(
-            sdkInt = Build.VERSION.SDK_INT,
-            isRecognitionAvailable = isRecognitionAvailable,
-            isOnDeviceAvailable = isOnDeviceAvailable,
-            hasRecognizeIntentActivity = hasIntentActivity,
-        )
-    }.getOrDefault(AndroidSpeechBackend.UNAVAILABLE)
-    return formatKoreanSpeechSupportKo(backend)
-}
+internal fun resolveDeviceSpeechBackend(context: Context): AndroidSpeechBackend = runCatching {
+    val isRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(context)
+    val isOnDeviceAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        isOnDeviceSpeechAvailableApi33(context)
+    val hasIntentActivity = createSpeechRecognizerIntent(resolveVoiceLanguageTag())
+        .resolveActivity(context.packageManager) != null
+    resolveSpeechBackend(
+        sdkInt = Build.VERSION.SDK_INT,
+        isRecognitionAvailable = isRecognitionAvailable,
+        isOnDeviceAvailable = isOnDeviceAvailable,
+        hasRecognizeIntentActivity = hasIntentActivity,
+    )
+}.getOrDefault(AndroidSpeechBackend.UNAVAILABLE)
 
 internal data class VoiceDestination(
     val hostId: String?,
@@ -711,7 +708,6 @@ internal fun voiceInputAction(
         context.getSharedPreferences("voice_input", Context.MODE_PRIVATE)
     }
     val key = "processing_location_acknowledged_v1"
-    val koreanSupport = remember(context) { resolveDeviceKoreanSpeechSupportKo(context) }
     var pending by remember(controller, destination, enabled) { mutableStateOf(false) }
     if (pending) {
         DisposableEffect(lifecycle, destination) {
@@ -726,7 +722,7 @@ internal fun voiceInputAction(
         }
         val spec = NaraAlertSpec(
             title = stringResource(R.string.voice_input_label),
-            body = "${stringResource(R.string.voice_processing_location_android)}\n\n$koreanSupport",
+            body = stringResource(R.string.voice_processing_location_android),
             confirmLabel = stringResource(R.string.voice_start),
             cancelLabel = stringResource(android.R.string.cancel),
             onConfirm = {

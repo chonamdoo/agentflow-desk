@@ -119,6 +119,7 @@ private data class PickerRailItem(
 private fun accountTabKey(providerId: String, accountId: String): String = "acct:$providerId:$accountId"
 
 private const val FAVORITES_TAB = "favorites"
+private const val ALL_DROPPED_TAB = "all-dropped"
 private const val MODEL_PICKER_SHEET_ID = "model-picker-sheet"
 
 @Immutable
@@ -562,12 +563,33 @@ internal fun ChatModelPickerContent(
         }
         return railItems.firstOrNull { it.providerId == pKey }?.tabKey
     }
-    val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
-        ?: visibleChoices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
-        ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: activeAccount.providerKey?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.let { railTabFor(it, activeAccount.accountId) }
-        ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
-        ?: FAVORITES_TAB
+    val effectiveDropped = remember(droppedModels, result, rawChoices) {
+        when {
+            droppedModels != null -> droppedModels
+            result?.isSuccess == true -> ChatModelDroppedRegistry.resolveFor(rawChoices)
+            else -> DroppedModelsSummary.EMPTY
+        }
+    }
+    val allModelsDropped = result?.isSuccess == true && rawChoices.isEmpty() && effectiveDropped.count > 0
+    val droppedProviderTab = effectiveDropped.byProvider.keys.firstNotNullOfOrNull { railTabFor(it, null) }
+    val initialTab = if (allModelsDropped) {
+        (if (selected != null) {
+            railTabFor(selected.provider, selected.accountId)?.takeIf {
+                effectiveDropped.countForProvider(providers.keyOf(selected.provider)) > 0
+            }
+        } else {
+            null
+        })
+            ?: droppedProviderTab
+            ?: ALL_DROPPED_TAB
+    } else {
+        (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
+            ?: visibleChoices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
+            ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
+            ?: activeAccount.providerKey?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.let { railTabFor(it, activeAccount.accountId) }
+            ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
+            ?: FAVORITES_TAB
+    }
     val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
     val selectedRailItem = railItems.firstOrNull { it.tabKey == tab }
     val searching = query.isNotBlank()
@@ -612,19 +634,15 @@ internal fun ChatModelPickerContent(
         }
     }
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    val effectiveDropped = remember(droppedModels, result, rawChoices) {
-        when {
-            droppedModels != null -> droppedModels
-            result?.isSuccess == true -> ChatModelDroppedRegistry.resolveFor(rawChoices)
-            else -> DroppedModelsSummary.EMPTY
-        }
-    }
     val droppedScopeProvider = selectedRailItem?.providerId?.takeUnless { searching || tab == FAVORITES_TAB }
     val scopedDroppedNotice = remember(effectiveDropped, droppedScopeProvider) {
         effectiveDropped.noticeLineKo(droppedScopeProvider)
     }
-    val scopedAllDroppedMessage = remember(effectiveDropped, droppedScopeProvider) {
+    val scopedAllDroppedMessage = remember(effectiveDropped, droppedScopeProvider, allModelsDropped, tab) {
         effectiveDropped.allDroppedMessageKo(droppedScopeProvider)
+            ?: effectiveDropped.allDroppedMessageKo(null).takeIf {
+                allModelsDropped && (tab == ALL_DROPPED_TAB || effectiveDropped.unattributedCount > 0)
+            }
     }
 
     BoxWithConstraints(

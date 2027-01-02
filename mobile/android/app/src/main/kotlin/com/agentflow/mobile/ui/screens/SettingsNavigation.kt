@@ -581,27 +581,44 @@ internal fun ImageDialog(
             failure != null -> NaraRow(failure.orEmpty(), subtitle = "다시 시도", onClick = { retry++ })
             engines == null -> Text("이미지 모델 확인 중")
             else -> {
-                val options = buildList {
-                    add(NaraPickItem(id = "auto", title = "자동 선택"))
-                    engines.orEmpty().filter { it.available }.forEach { engine ->
-                        add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
-                    }
-                }
-                NaraPick(
-                    items = options,
-                    selectedId = selected,
-                    onSelect = { if (writable && !busy) selected = it.id },
-                    searchPlaceholder = "이미지 모델 찾기",
+                ImageEnginePickerFields(
+                    engines = engines.orEmpty(),
+                    selected = selected,
+                    writable = writable,
+                    busy = busy,
+                    onSelect = { selected = it },
                 )
-                engines.orEmpty().filterNot { it.available }.forEach { engine ->
-                    NaraUnsupportedCapabilityReason(
-                        label = engine.label,
-                        reason = "이 컴퓨터에서 사용할 수 없는 이미지 모델이에요.",
-                        style = NaraUnsupportedCapabilityStyle.ROW,
-                        testTag = "image-dialog-unsupported-${engine.id}",
-                    )
-                }
             }
         }
+    }
+}
+
+@Composable
+internal fun ImageEnginePickerFields(
+    engines: List<ImageEngine>,
+    selected: String?,
+    writable: Boolean,
+    busy: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val options = buildList {
+        add(NaraPickItem(id = "auto", title = "자동 선택"))
+        engines.filter { it.available }.forEach { engine ->
+            add(NaraPickItem(id = engine.id, title = engine.label, subtitle = if (engine.active) "사용 중" else null))
+        }
+    }
+    NaraPick(
+        items = options,
+        selectedId = selected,
+        onSelect = { if (writable && !busy) onSelect(it.id) },
+        searchPlaceholder = "이미지 모델 찾기",
+    )
+    engines.filterNot { it.available }.forEach { engine ->
+        NaraUnsupportedCapabilityReason(
+            label = engine.label,
+            reason = "이 컴퓨터에서 사용할 수 없는 이미지 모델이에요.",
+            style = NaraUnsupportedCapabilityStyle.ROW,
+            testTag = "image-dialog-unsupported-${engine.id}",
+        )
     }
 }

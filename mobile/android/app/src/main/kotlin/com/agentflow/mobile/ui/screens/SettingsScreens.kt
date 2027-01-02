@@ -111,7 +111,8 @@ import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
-import com.agentflow.mobile.ui.components.resolveDeviceKoreanSpeechSupportKo
+import com.agentflow.mobile.ui.components.resolveDeviceSpeechBackend
+import com.agentflow.mobile.ui.components.speechServiceStatusRes
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
@@ -468,7 +469,9 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                     )
-                    val koreanSpeechSupport = remember(context) { resolveDeviceKoreanSpeechSupportKo(context) }
+                    val speechServiceStatusResId = remember(context) {
+                        speechServiceStatusRes(resolveDeviceSpeechBackend(context))
+                    }
                     Text(
                         text = stringResource(R.string.voice_processing_location_android),
                         style = MaterialTheme.typography.labelMedium,
@@ -476,7 +479,7 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("settings-voice-processing-location"),
                     )
                     Text(
-                        text = koreanSpeechSupport,
+                        text = stringResource(speechServiceStatusResId),
                         style = MaterialTheme.typography.labelMedium,
                         color = tokens.fg3,
                         modifier = Modifier.testTag("settings-voice-korean-support"),
@@ -585,7 +588,7 @@ fun SettingsScreen(
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
                 onOpenCliUpdatesSettings = null,
-                isOnline = reachable,
+                isOnline = reachable && !effectiveUpdatesState.authExpired,
             )
         }
         item {
@@ -618,7 +621,7 @@ fun SettingsScreen(
                         host = host,
                         updatesState = effectiveUpdatesState,
                         onRefreshUpdates = effectiveOnRefreshUpdates,
-                        isOnline = reachable,
+                        isOnline = reachable && !effectiveUpdatesState.authExpired,
                     )
                 }
             } else {
