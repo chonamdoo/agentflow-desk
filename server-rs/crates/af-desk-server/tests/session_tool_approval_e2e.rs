@@ -3197,6 +3197,19 @@ async fn question_mcp_returns_the_choice_and_interrupt_closes_the_card() {
     fs::remove_dir_all(stage).unwrap();
 }
 
+async fn enable_read_only_sandbox(fx: &ApprovalFixture) {
+    let (st_opt_in, opt_in_resp) = send_json(
+        fx.port,
+        "PATCH",
+        "/api/settings",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "providers": { "agyReadOnlySandbox": true } })),
+    )
+    .await;
+    assert_eq!(st_opt_in, StatusCode::OK, "{opt_in_resp}");
+}
+
 async fn question_post(port: u16, path: &str, body: Value) -> Value {
     let (status, result) = send_json(port, "POST", path, None, Some(TEST_TOKEN), Some(&body)).await;
     assert!(status.is_success(), "{path} {result}");
@@ -3240,6 +3253,7 @@ async fn question_mcp_stays_closed_for_read_only_automation_and_class_b_off() {
             continue;
         }
         let fx = ApprovalFixture::start("question-policy", bin.clone(), None).await;
+        enable_read_only_sandbox(&fx).await;
         for (port, cwd, autonomy) in [
             (off.port, &off.workspace, "supervised"),
             (fx.port, &fx.workspace, "read_only"),
@@ -5272,16 +5286,7 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
             },
         ]),
     );
-    let (st_opt_in, opt_in_resp) = send_json(
-        fx.port,
-        "PATCH",
-        "/api/settings",
-        None,
-        Some(TEST_TOKEN),
-        Some(&json!({ "providers": { "agyReadOnlySandbox": true } })),
-    )
-    .await;
-    assert_eq!(st_opt_in, StatusCode::OK, "{opt_in_resp}");
+    enable_read_only_sandbox(&fx).await;
     let sid_ro = fx.create_session("agy", "read_only", None).await;
     fx.send_message(&sid_ro, "run readonly warning check").await;
     let ro_read_card = fx.wait_pending_approval(&sid_ro, "ReadOnlyWarnRead").await;
