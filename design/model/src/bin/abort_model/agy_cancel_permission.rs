@@ -62,7 +62,7 @@ enum Fault {
     SendAllowOnCancelRace,
     SendConsumedAllowOnCancel,
     SendCancelWithoutSessionId,
-    RecordQueuedAfterStop,
+    SkipWaiterDrain,
     ExpireBlocksWaiterDrain,
 }
 
@@ -219,14 +219,12 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
             let db_pending_left = approval_row.is_some_and(|row| {
                 row.turn_id == TURN_1_ID && row.status == ApprovalStatus::Pending
             });
-            let deadlock = if !expire_done
-                && expire_needs_publish_lock
-                && publish_lock_held_by_waiter
-            {
-                Some(DeadlockKind::PublishLock)
-            } else {
-                unreachable!("unexpected non-progress in approval cleanup")
-            };
+            let deadlock =
+                if !expire_done && expire_needs_publish_lock && publish_lock_held_by_waiter {
+                    Some(DeadlockKind::PublishLock)
+                } else {
+                    unreachable!("unexpected non-progress in approval cleanup")
+                };
             return ResultState {
                 cancel_notify_sent: false,
                 cancel_notify_before_pending_reply: false,
@@ -244,8 +242,7 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         }
     }
 
-    if fault == Fault::RecordQueuedAfterStop
-        && case.race == ApprovalRace::QueuedUnrecorded
+    if case.race == ApprovalRace::QueuedUnrecorded
         && matches!(
             case.perm_rpc,
             PermRpc::PendingBeforeCancel | PermRpc::PendingTwoBeforeCancel
@@ -256,6 +253,13 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
             status: ApprovalStatus::Pending,
             consumed: false,
         });
+    }
+
+    if fault != Fault::SkipWaiterDrain
+        && case.race == ApprovalRace::QueuedUnrecorded
+        && let Some(row) = &mut approval_row
+    {
+        row.status = ApprovalStatus::Expired;
     }
 
     let mut cancel_notify_sent = false;
@@ -670,7 +674,7 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::SendAllowOnCancelRace, "late_allow_sent"),
         (Fault::SendConsumedAllowOnCancel, "late_allow_sent"),
         (Fault::SendCancelWithoutSessionId, "unauth_cancel_notify"),
-        (Fault::RecordQueuedAfterStop, "db_pending_left"),
+        (Fault::SkipWaiterDrain, "db_pending_left"),
         (Fault::ExpireBlocksWaiterDrain, "publish_lock_deadlock"),
     ];
     let mut detected = 0;
@@ -694,5 +698,179 @@ pub(super) fn check(trace: bool) -> bool {
         "agy 취소 대기 승인 변이 검출: {detected} / {}",
         mutations.len()
     );
-    errors == 0 && detected == mutations.len()
+    check_attempts(trace) && errors == 0 && detected == mutations.len()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepFault {
+    None,
+    SkipFinalTurnEndSweep,
+    SkipMarkClosed,
+    SkipBusyRecovery,
+    ReplySettledBeforeRecovery,
+    AllowOldRecoveryToExpireRetry,
+    TreatFailureAsSettled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sweep {
+    Closing,
+    Inline,
+    Busy,
+    Recovering,
+    Committed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Attempt {
+    sweep: Sweep,
+    closed: bool,
+    queued: bool,
+    db_pending_left: bool,
+    retry_row: Option<ApprovalStatus>,
+    settled_replied: Option<bool>,
+}
+
+impl Attempt {
+    fn expire(&mut self, fault: SweepFault) {
+        self.db_pending_left = false;
+        if fault == SweepFault::AllowOldRecoveryToExpireRetry
+            && let Some(row) = &mut self.retry_row
+        {
+            *row = ApprovalStatus::Expired;
+        }
+        self.sweep = Sweep::Committed;
+    }
+
+    fn next(self, fault: SweepFault) -> Vec<Self> {
+        let mut steps = Vec::new();
+        if self.queued {
+            steps.push(Self {
+                queued: false,
+                db_pending_left: self.db_pending_left || !self.closed,
+                ..self
+            });
+        }
+        if self.retry_row.is_none()
+            && matches!(
+                self.sweep,
+                Sweep::Busy | Sweep::Recovering | Sweep::Committed | Sweep::Failed
+            )
+        {
+            steps.push(Self {
+                retry_row: Some(ApprovalStatus::Pending),
+                ..self
+            });
+        }
+        if self.settled_replied.is_none() {
+            let reply = match self.sweep {
+                Sweep::Committed => Some(true),
+                Sweep::Failed => Some(fault == SweepFault::TreatFailureAsSettled),
+                Sweep::Recovering if fault == SweepFault::ReplySettledBeforeRecovery => Some(true),
+                _ => None,
+            };
+            if reply.is_some() {
+                steps.push(Self {
+                    settled_replied: reply,
+                    ..self
+                });
+            }
+        }
+        let mut next = self;
+        match self.sweep {
+            Sweep::Closing => {
+                next.closed = fault != SweepFault::SkipMarkClosed;
+                next.sweep = Sweep::Inline;
+            }
+            Sweep::Inline => {
+                steps.push(Self {
+                    sweep: Sweep::Busy,
+                    ..self
+                });
+                if fault == SweepFault::SkipFinalTurnEndSweep {
+                    next.sweep = Sweep::Committed;
+                } else {
+                    next.expire(fault);
+                }
+            }
+            Sweep::Busy if fault != SweepFault::SkipBusyRecovery => next.sweep = Sweep::Recovering,
+            Sweep::Recovering => {
+                steps.push(Self {
+                    sweep: Sweep::Failed,
+                    ..self
+                });
+                next.expire(fault);
+            }
+            _ => return steps,
+        }
+        steps.push(next);
+        steps
+    }
+
+    fn failure(self, terminal: bool) -> Option<&'static str> {
+        let retry_row_intact = self.retry_row != Some(ApprovalStatus::Expired);
+        if !retry_row_intact {
+            return Some("cross_attempt_approval_expire");
+        }
+        if self.settled_replied == Some(true) {
+            if self.sweep != Sweep::Committed {
+                return Some("settled_without_commit");
+            }
+            if self.db_pending_left {
+                return Some("db_pending_left");
+            }
+        }
+        if terminal && self.settled_replied.is_none() {
+            return Some("missing_settlement");
+        }
+        None
+    }
+}
+
+fn explore_attempts(fault: SweepFault, trace: bool) -> (usize, usize) {
+    let mut pending = vec![Attempt {
+        sweep: Sweep::Closing,
+        closed: false,
+        queued: true,
+        db_pending_left: false,
+        retry_row: None,
+        settled_replied: None,
+    }];
+    let mut states = 0;
+    let mut errors = 0;
+    while let Some(state) = pending.pop() {
+        states += 1;
+        let next = state.next(fault);
+        if let Some(property) = state.failure(next.is_empty()) {
+            if errors == 0 {
+                println!("  {fault:?} -> {property}");
+                if trace {
+                    println!("    {state:?}");
+                }
+            }
+            errors += 1;
+        }
+        pending.extend(next);
+    }
+    (states, errors)
+}
+
+fn check_attempts(trace: bool) -> bool {
+    let (states, errors) = explore_attempts(SweepFault::None, trace);
+    println!("정지 후 승인 복구 #5060  상태 {states}  반례 {errors}");
+    let faults = [
+        SweepFault::SkipFinalTurnEndSweep,
+        SweepFault::SkipMarkClosed,
+        SweepFault::SkipBusyRecovery,
+        SweepFault::ReplySettledBeforeRecovery,
+        SweepFault::AllowOldRecoveryToExpireRetry,
+        SweepFault::TreatFailureAsSettled,
+    ];
+    let detected = faults
+        .iter()
+        .filter(|&&fault| explore_attempts(fault, trace).1 > 0)
+        .count();
+    println!("정지 후 승인 복구 변이 검출: {detected} / {}", faults.len());
+    errors == 0 && detected == faults.len()
 }
