@@ -5021,12 +5021,19 @@ async fn workflow_triggers_schedule_event_watch_and_pinned_skills() {
     .await
     .expect("watch dedup");
     assert!(watch_dup.is_empty());
-    let watch_run_count = db
-        .list_workflow_runs(Some(&bot_id))
-        .expect("watch runs")
-        .iter()
-        .filter(|run| run["workflowId"] == wf_watch["workflowId"])
-        .count();
+    let watch_deadline = Instant::now() + Duration::from_secs(12);
+    let watch_run_count = loop {
+        let count = db
+            .list_workflow_runs(Some(&bot_id))
+            .expect("watch runs")
+            .iter()
+            .filter(|run| run["workflowId"] == wf_watch["workflowId"])
+            .count();
+        if count > 0 || Instant::now() >= watch_deadline {
+            break count;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         watch_run_count, 1,
         "one watch change must create exactly one run"
@@ -5990,6 +5997,7 @@ if [ "$cmd" = "abort" ]; then
   exit 0
 fi
 if [ "$cmd" = "status" ]; then
+  printf '%s\n' "$*" >> "$ROOT/af-status.log"
   printf '{{"schema":"af-board/1","project":{{"id":"proj-wf-cancel-abort"}},"runs":[{{"run":"af-run-cancel-abort","desired":"live","card_state":"RUNNING","branch":"af/af-run-cancel-abort","worktree":"{root}/wt-cancel-abort"}}]}}\n'
   exit 0
 fi
@@ -6040,7 +6048,7 @@ exit 0
     assert_eq!(st, StatusCode::OK, "{approved}");
 
     let db = h.open_db();
-    let start_deadline = Instant::now() + Duration::from_secs(5);
+    let start_deadline = Instant::now() + Duration::from_secs(12);
     loop {
         let dels = db
             .list_af_delegations(Some("proj-wf-cancel-abort"), Some(&bot_id))
@@ -6049,12 +6057,13 @@ exit 0
             .first()
             .and_then(|d| d.af_run_id.as_deref())
             .is_some_and(|rid| rid == "af-run-cancel-abort")
+            && count_lines(&h.root.join("af-status.log")) > 0
         {
             break;
         }
         assert!(
             Instant::now() < start_deadline,
-            "delegate_af must record af_run_id before cancel: {dels:?}"
+            "delegate_af must record af_run_id and finish its first status poll before cancel: {dels:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
