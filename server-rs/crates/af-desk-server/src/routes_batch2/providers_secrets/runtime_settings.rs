@@ -75,16 +75,16 @@ struct HostInfoDto {
 fn current_host_info(
     data_dir: &Path,
     ctx: &Batch2Context<'_>,
-) -> Result<HostInfoDto, Response<Full<Bytes>>> {
+) -> Result<HostInfoDto, Box<Response<Full<Bytes>>>> {
     let host_kind = current_runtime_host_kind();
     let host_id = current_host_id_in(data_dir).map_err(|err| {
-        json_error_opts(
+        Box::new(json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "host_id_error",
             &err,
             ctx.csp_host,
             ctx.skip_csp,
-        )
+        ))
     })?;
     Ok(HostInfoDto {
         host_kind,
@@ -107,17 +107,17 @@ pub(super) fn account_has_running_turn(state: &Batch2State, account_id: &str) ->
     })
 }
 
-fn require_owner(ctx: &Batch2Context<'_>) -> Result<(), Response<Full<Bytes>>> {
+fn require_owner(ctx: &Batch2Context<'_>) -> Result<(), Box<Response<Full<Bytes>>>> {
     if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
         return Ok(());
     }
-    Err(json_error_opts(
+    Err(Box::new(json_error_opts(
         StatusCode::FORBIDDEN,
         "owner_required",
         "Only the Nara owner can access provider runtime settings.",
         ctx.csp_host,
         ctx.skip_csp,
-    ))
+    )))
 }
 
 fn validate_required_host_code(
@@ -179,24 +179,24 @@ fn extract_optional_host_field<'a>(
     body: &'a Value,
     key: &str,
     ctx: &Batch2Context<'_>,
-) -> Result<Option<&'a str>, Response<Full<Bytes>>> {
+) -> Result<Option<&'a str>, Box<Response<Full<Bytes>>>> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(json_error_opts(
+        Some(_) => Err(Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             &format!("{key} must be a string."),
             ctx.csp_host,
             ctx.skip_csp,
-        )),
+        ))),
     }
 }
 
 pub(super) fn validate_optional_host_body(
     body: &Value,
     ctx: &Batch2Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     let host_kind = extract_optional_host_field(body, "hostKind", ctx)?;
     let host_id = extract_optional_host_field(body, "hostId", ctx)?;
     let has_kind = host_kind.map(str::trim).is_some_and(|s| !s.is_empty());
@@ -211,10 +211,16 @@ pub(super) fn validate_optional_host_fields(
     req_host_kind: Option<&str>,
     req_host_id: Option<&str>,
     ctx: &Batch2Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     let host = current_host_info(ctx.data_dir, ctx)?;
     validate_optional_host_code(req_host_kind, req_host_id, &host).map_err(|(status, code, msg)| {
-        json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
+        Box::new(json_error_opts(
+            status,
+            code,
+            msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))
     })
 }
 
@@ -223,16 +229,22 @@ fn validate_required_host(
     req_host_id: Option<&str>,
     host: &HostInfoDto,
     ctx: &Batch2Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     validate_required_host_code(req_host_kind, req_host_id, host).map_err(|(status, code, msg)| {
-        json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
+        Box::new(json_error_opts(
+            status,
+            code,
+            msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))
     })
 }
 
 async fn resolve_project_scope(
     ctx: &Batch2Context<'_>,
     raw_project_id: Option<&str>,
-) -> Result<Option<(String, String)>, Response<Full<Bytes>>> {
+) -> Result<Option<(String, String)>, Box<Response<Full<Bytes>>>> {
     let b1 = ctx.as_batch1();
     let Some(pid) = raw_project_id
         .map(str::trim)
@@ -244,7 +256,7 @@ async fn resolve_project_scope(
     let lookup_id = pid.clone();
     match run_db(ctx.db, move |db| db.get_project(&lookup_id)).await {
         Ok(project) => Ok(Some((project.id, project.name))),
-        Err(err) => Err(db_error_response(err, &b1)),
+        Err(err) => Err(Box::new(db_error_response(err, &b1))),
     }
 }
 
@@ -317,12 +329,12 @@ async fn handle_get(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let raw_project_id = query.get("projectId").map(String::as_str);
     let project = match resolve_project_scope(ctx, raw_project_id).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
     let host = match current_host_info(ctx.data_dir, ctx) {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let file = match load_runtime_settings_file_strict(ctx.data_dir) {
         Ok(f) => f,
@@ -364,31 +376,31 @@ async fn handle_get(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
 
 fn parse_mutation_body(
     ctx: &Batch2Context<'_>,
-) -> Result<RuntimeSettingsMutationBody, Response<Full<Bytes>>> {
-    let raw = parse_json_body(ctx.body, ctx).map_err(|r| *r)?;
+) -> Result<RuntimeSettingsMutationBody, Box<Response<Full<Bytes>>>> {
+    let raw = parse_json_body(ctx.body, ctx)?;
     serde_json::from_value(raw).map_err(|err| {
-        json_error_opts(
+        Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             &format!("Invalid runtime settings payload: {err}"),
             ctx.csp_host,
             ctx.skip_csp,
-        )
+        ))
     })
 }
 
 fn resolve_provider(
     raw: &str,
     ctx: &Batch2Context<'_>,
-) -> Result<SupportedProvider, Response<Full<Bytes>>> {
+) -> Result<SupportedProvider, Box<Response<Full<Bytes>>>> {
     SupportedProvider::from_id(raw.trim()).map_err(|_| {
-        json_error_opts(
+        Box::new(json_error_opts(
             StatusCode::BAD_REQUEST,
             "unknown_provider",
             "Unknown provider",
             ctx.csp_host,
             ctx.skip_csp,
-        )
+        ))
     })
 }
 
@@ -409,15 +421,15 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let body = match parse_mutation_body(ctx) {
         Ok(b) => b,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let provider = match resolve_provider(&body.provider_id, ctx) {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let host = match current_host_info(ctx.data_dir, ctx) {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
@@ -425,11 +437,11 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         &host,
         ctx,
     ) {
-        return resp;
+        return *resp;
     }
     let project = match resolve_project_scope(ctx, body.project_id.as_deref()).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
     let file = match load_runtime_settings_file_strict(ctx.data_dir) {
@@ -491,15 +503,15 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let body = match parse_mutation_body(ctx) {
         Ok(b) => b,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let provider = match resolve_provider(&body.provider_id, ctx) {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let host = match current_host_info(ctx.data_dir, ctx) {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
@@ -507,11 +519,11 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         &host,
         ctx,
     ) {
-        return resp;
+        return *resp;
     }
     let project = match resolve_project_scope(ctx, body.project_id.as_deref()).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
     let _mutation_guard = mutation_lock().lock().await;
@@ -717,11 +729,11 @@ async fn handle_delete(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     };
     let provider = match resolve_provider(raw_provider, ctx) {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let host = match current_host_info(ctx.data_dir, ctx) {
         Ok(h) => h,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Err(resp) = validate_required_host(
         query.get("hostKind").map(String::as_str),
@@ -729,12 +741,12 @@ async fn handle_delete(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         &host,
         ctx,
     ) {
-        return resp;
+        return *resp;
     }
     let project = match resolve_project_scope(ctx, query.get("projectId").map(String::as_str)).await
     {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
     let pid_owned = project_id.map(ToString::to_string);
@@ -795,7 +807,7 @@ pub async fn handle(
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = require_owner(ctx) {
-        return resp;
+        return *resp;
     }
     match (method, subpath) {
         (&Method::GET, None) => handle_get(ctx).await,

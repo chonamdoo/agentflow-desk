@@ -1698,19 +1698,21 @@ fn verify_local_pin_file_unchanged(local: &VerifiedLocalPin) -> Result<(), &'sta
     Ok(())
 }
 
+type MixedSkillSection = (
+    String,
+    Vec<usize>,
+    Vec<(String, SkillDeliveryChannel)>,
+    Vec<(String, &'static str)>,
+    bool,
+);
+
 fn format_mixed_staged_and_local_section(
     resolution: &AutoSkillResolution,
     loaded_receipt: &[LoadedSkillReceiptEntry],
     skills_root: &Path,
     local_pins: &BTreeMap<String, VerifiedLocalPin>,
     byte_budget: usize,
-) -> (
-    String,
-    Vec<usize>,
-    Vec<(String, SkillDeliveryChannel)>,
-    Vec<(String, &'static str)>,
-    bool,
-) {
+) -> MixedSkillSection {
     if byte_budget == 0 || resolution.skills.is_empty() {
         return (String::new(), Vec::new(), Vec::new(), Vec::new(), false);
     }
@@ -2309,10 +2311,8 @@ fn find_quoted_closing_index(text: &str, quote: char) -> Option<usize> {
 fn parse_yaml_block_scalar_header(rest: &str) -> Option<(bool, Option<usize>)> {
     let (folded, mut tail) = if let Some(after) = rest.strip_prefix('>') {
         (true, after)
-    } else if let Some(after) = rest.strip_prefix('|') {
-        (false, after)
     } else {
-        return None;
+        (false, rest.strip_prefix('|')?)
     };
     let mut seen_chomp = false;
     let mut indent: Option<usize> = None;

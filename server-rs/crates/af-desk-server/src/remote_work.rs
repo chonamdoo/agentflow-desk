@@ -1670,9 +1670,7 @@ async fn handle_worker_lane(
     }
 
     let prefix = format!("{lease_base_path}/");
-    let Some(sub) = path.strip_prefix(&prefix) else {
-        return None;
-    };
+    let sub = path.strip_prefix(&prefix)?;
     let mut parts = sub.split('/');
     let raw_lease_id = parts.next().unwrap_or("");
     let action = parts.next();

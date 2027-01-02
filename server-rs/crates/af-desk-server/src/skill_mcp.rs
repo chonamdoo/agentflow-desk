@@ -241,8 +241,7 @@ impl ProjectActiveChecker {
         let Some(binding) = self.bot_binding.as_ref() else {
             return true;
         };
-        if proj.path.trim().is_empty() || PathBuf::from(&proj.path) != binding.expected_project_root
-        {
+        if proj.path.trim().is_empty() || Path::new(&proj.path) != binding.expected_project_root {
             return false;
         }
         let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(&self.db) else {
@@ -2396,10 +2395,7 @@ impl ProductSkillCatalogState {
             state.revoke_project();
             return false;
         }
-        if !self.is_bot_skill_still_pinned(name) {
-            return false;
-        }
-        true
+        self.is_bot_skill_still_pinned(name)
     }
 
     fn safe_known_skill_id(&self, id: &str) -> Option<String> {
@@ -3950,11 +3946,20 @@ fn prepare_product_catalog_skill_mcp_inner(
         snapshot,
         read_budget_bytes,
         mandatory_ids,
-        project_db,
-        None,
-        &[],
-        &empty_ref_allowlists,
+        CatalogAccess {
+            project_db,
+            bot_binding: None,
+            bot_pins: &[],
+            reviewed_ref_allowlists: &empty_ref_allowlists,
+        },
     )
+}
+
+struct CatalogAccess<'a> {
+    project_db: Option<Arc<af_desk_db::DeskDb>>,
+    bot_binding: Option<BotRuntimeBindingCheck>,
+    bot_pins: &'a [MaterializedSkillInput],
+    reviewed_ref_allowlists: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
 fn prepare_product_catalog_skill_mcp_for_transport(
@@ -3964,11 +3969,14 @@ fn prepare_product_catalog_skill_mcp_for_transport(
     snapshot: &WorkerSkillCatalogSnapshot,
     read_budget_bytes: u64,
     mandatory_ids: &[String],
-    project_db: Option<Arc<af_desk_db::DeskDb>>,
-    bot_binding: Option<BotRuntimeBindingCheck>,
-    bot_pins: &[MaterializedSkillInput],
-    reviewed_ref_allowlists: &BTreeMap<String, BTreeSet<String>>,
+    options: CatalogAccess<'_>,
 ) -> Option<ActiveSkillMcpSession> {
+    let CatalogAccess {
+        project_db,
+        bot_binding,
+        bot_pins,
+        reviewed_ref_allowlists,
+    } = options;
     let allow_bot_pins = !bot_pins.is_empty();
     let is_bot_v3 = bot_binding.is_some() || allow_bot_pins;
     if transport == SkillTransport::Host
@@ -4836,7 +4844,7 @@ fn verified_bot_project_snapshot(
     };
     if proj.archived_at.is_some()
         || proj.path.trim().is_empty()
-        || PathBuf::from(&proj.path) != scope.project_root
+        || Path::new(&proj.path) != scope.project_root
         || !scope.requester_scope.allows(Some(&proj.id), &aliases)
     {
         return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
@@ -4856,6 +4864,7 @@ struct PreparedBotCatalogV3 {
     dropped_names: Vec<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn prepare_pins_with_skipped(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -4875,10 +4884,17 @@ async fn prepare_pins_with_skipped(
         af_bin,
         transport,
         query,
-        gardener_filter,
-        None,
+        BotSkillFilters {
+            gardener_filter,
+            project_scope: None,
+        },
     )
     .await
+}
+
+struct BotSkillFilters {
+    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
+    project_scope: Option<BotProjectSkillScope>,
 }
 
 async fn prepare_pins_with_skipped_for_project(
@@ -4888,12 +4904,15 @@ async fn prepare_pins_with_skipped_for_project(
     af_bin: Option<PathBuf>,
     transport: SkillTransport,
     query: &str,
-    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
-    project_scope: Option<BotProjectSkillScope>,
+    options: BotSkillFilters,
 ) -> (
     Option<ActiveSkillMcpSession>,
     Vec<bot_skill_host::SkippedPin>,
 ) {
+    let BotSkillFilters {
+        gardener_filter,
+        project_scope,
+    } = options;
     let query = query.to_owned();
     let bid = bot_id.trim().to_string();
     if bid.is_empty() {
@@ -4929,7 +4948,8 @@ async fn prepare_pins_with_skipped_for_project(
         let mut v3_project_slugs = BTreeSet::new();
         let mut v3_reviewed_ref_allowlists: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut v3_bot_pin_inputs: Vec<MaterializedSkillInput> = Vec::new();
-        let entries: Vec<(&str, Option<&str>, Option<&str>, Option<&Value>)> = listed
+        type ListedPin<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a Value>);
+        let entries: Vec<ListedPin<'_>> = listed
             .iter()
             .filter_map(|item| {
                 let name = item
@@ -5386,10 +5406,12 @@ async fn prepare_pins_with_skipped_for_project(
                     &snapshot_v3,
                     af_skill_bundle::auto_resolve::DEFAULT_AUTO_SKILLS_BYTE_BUDGET as u64,
                     &[],
-                    Some(db_for_v3),
-                    Some(bot_binding_v3),
-                    &bot_pins_v3,
-                    &ref_allowlists_v3,
+                    CatalogAccess {
+                        project_db: Some(db_for_v3),
+                        bot_binding: Some(bot_binding_v3),
+                        bot_pins: &bot_pins_v3,
+                        reviewed_ref_allowlists: &ref_allowlists_v3,
+                    },
                 )
                 .ok_or("manifest_prepare_failed")
             })
@@ -5524,8 +5546,10 @@ async fn prepare_bot_catalog_with_skipped_for_project(
         af_bin,
         transport,
         query,
-        gardener_filter,
-        project_scope,
+        BotSkillFilters {
+            gardener_filter,
+            project_scope,
+        },
     )
     .await
 }
