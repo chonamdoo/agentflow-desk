@@ -2446,11 +2446,12 @@ pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView
             let target = humanize_bot_summary(&card.descriptor.target);
             (!target.is_empty()).then_some(target)
         });
-    match raw_detail {
+    let prompt = match raw_detail {
         Some(detail) if detail.starts_with("실행 전 확인이 필요합니다") => detail,
         Some(detail) => format!("실행 전 확인이 필요합니다 · {detail}"),
         None => "실행 전 확인이 필요합니다".to_string(),
-    }
+    };
+    desk_protocol::format_visible_bidi_and_invisible(&prompt)
 }
 
 fn badge_for_run_state(state: &str) -> StatusBadgeSpec {
@@ -17691,6 +17692,23 @@ impl BotsPane {
                 let sha_short =
                     crate::ui_components::truncate_utf8_chars(&preview.payload_sha256, 12)
                         .to_string();
+                let (shown_targets, targets_hidden) =
+                    desk_protocol::visualize_bidi_and_invisible_chars(
+                        &preview.recipients_or_target.join(", "),
+                    );
+                let (shown_account, account_hidden) =
+                    desk_protocol::visualize_bidi_and_invisible_chars(&preview.account_label);
+                let (shown_subject, subject_hidden) = match preview.subject.as_deref() {
+                    Some(subj) => {
+                        let (vis, hit) = desk_protocol::visualize_bidi_and_invisible_chars(subj);
+                        (Some(vis), hit)
+                    }
+                    None => (None, false),
+                };
+                let (shown_body_preview, body_hidden) =
+                    desk_protocol::visualize_bidi_and_invisible_chars(&preview.body_preview);
+                let preview_has_hidden =
+                    targets_hidden || account_hidden || subject_hidden || body_hidden;
                 let mut auth_card = div()
                     .id(("bots-send-preview-card", ix))
                     .relative()
@@ -17749,6 +17767,18 @@ impl BotsPane {
                         palette,
                         explain_bot_approval_reason_ko(&card),
                     ))
+                    .when(preview_has_hidden, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(
+                                    crate::thread_pane::session_tool_approvals::HIDDEN_BIDI_NOTICE,
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -17756,15 +17786,14 @@ impl BotsPane {
                             .gap(px(space::S1U))
                             .text_size(px(type_scale::legacy::T11_5))
                             .child(div().text_color(rgb(palette.fg2)).child(format!(
-                                "전송 대상: [{}] {}",
+                                "전송 대상: [{}] {shown_targets}",
                                 connector_kind_label(preview.kind),
-                                preview.recipients_or_target.join(", ")
                             )))
                             .child(div().text_color(rgb(palette.fg3)).child(format!(
-                                "계정: {} · 첨부 {}건",
-                                preview.account_label, preview.attachment_count
+                                "계정: {shown_account} · 첨부 {}건",
+                                preview.attachment_count
                             )))
-                            .when_some(preview.subject.clone(), |d, subj| {
+                            .when_some(shown_subject, |d, subj| {
                                 d.child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -17784,7 +17813,7 @@ impl BotsPane {
                             .text_size(px(type_scale::legacy::T12))
                             .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.fg))
-                            .child(preview.body_preview.clone()),
+                            .child(shown_body_preview),
                     );
 
                 if send_gate_blocked {

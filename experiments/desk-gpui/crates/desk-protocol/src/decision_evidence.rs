@@ -646,7 +646,7 @@ fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_bidi_or_invisible_control(ch: char) -> bool {
+pub fn is_bidi_or_invisible_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
@@ -657,6 +657,59 @@ fn is_bidi_or_invisible_control(ch: char) -> bool {
             | '\u{FEFF}'
             | '\u{E0000}'..='\u{E007F}'
     )
+}
+
+fn is_emoji_zwj_neighbor(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{231A}'..='\u{23FA}'
+            | '\u{25AA}'..='\u{25FE}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2B05}'..='\u{2B55}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{20E3}'
+            | '\u{FE0F}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+pub fn visualize_bidi_and_invisible_chars(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut changed = false;
+    let mut chars = input.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        let next = chars.peek().copied();
+        if ch == '\u{200D}'
+            && prev.is_some_and(is_emoji_zwj_neighbor)
+            && next.is_some_and(is_emoji_zwj_neighbor)
+        {
+            out.push(ch);
+        } else if is_bidi_or_invisible_control(ch) {
+            changed = true;
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("<U+{:04X}>", ch as u32));
+        } else {
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    if changed {
+        (out, true)
+    } else {
+        (input.to_string(), false)
+    }
+}
+
+pub fn format_visible_bidi_and_invisible(input: &str) -> String {
+    visualize_bidi_and_invisible_chars(input).0
+}
+
+pub fn contains_visible_bidi_or_invisible(input: &str) -> bool {
+    visualize_bidi_and_invisible_chars(input).1
 }
 
 pub(crate) fn strip_untrusted_control_and_bidi_chars(
@@ -3382,5 +3435,25 @@ mod tests {
             assert!(!stored(raw), "{raw:?}");
         }
         assert!(stored("a\u{202E}b"));
+
+        let (vis_bidi, changed_bidi) = visualize_bidi_and_invisible_chars(
+            "run \u{202E}txt.exe\u{2066}x\u{2069}\u{200B}\u{FEFF}\u{E0041} a\u{200D}b",
+        );
+        assert!(changed_bidi);
+        assert_eq!(
+            vis_bidi,
+            "run <U+202E>txt.exe<U+2066>x<U+2069><U+200B><U+FEFF><U+E0041> a<U+200D>b"
+        );
+        for intact in [
+            "한글 명령어 확인\n다음 줄",
+            "مرحبا بالعالم",
+            "שלום עולם",
+            "👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 ❤️‍🔥",
+        ] {
+            let (shown, changed) = visualize_bidi_and_invisible_chars(intact);
+            assert!(!changed, "{intact:?}");
+            assert_eq!(shown, intact);
+            assert!(!contains_visible_bidi_or_invisible(intact));
+        }
     }
 }

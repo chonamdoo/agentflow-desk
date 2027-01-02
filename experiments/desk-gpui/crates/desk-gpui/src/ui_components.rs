@@ -3136,7 +3136,7 @@ pub fn render_skill_script_files_panel(
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
-                        .child(skill_name.to_string()),
+                        .child(desk_protocol::format_visible_bidi_and_invisible(skill_name)),
                 ),
         );
     }
@@ -3152,7 +3152,9 @@ pub fn render_skill_script_files_panel(
                         .font_family(MONO_FONT_FAMILY)
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
-                        .child(file.rel_path.clone()),
+                        .child(desk_protocol::format_visible_bidi_and_invisible(
+                            &file.rel_path,
+                        )),
                 )
                 .child(
                     div()
@@ -3243,7 +3245,7 @@ pub fn render_approval_reason_callout(
     palette: &'static ThemePalette,
     reason: impl Into<String>,
 ) -> Div {
-    let reason_text = reason.into();
+    let reason_text = desk_protocol::format_visible_bidi_and_invisible(&reason.into());
     div()
         .w_full()
         .min_w_0()

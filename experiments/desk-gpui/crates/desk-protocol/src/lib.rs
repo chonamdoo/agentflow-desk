@@ -235,11 +235,12 @@ pub use decision_evidence::{
     NormalizedDecisionEvidence, OptionClaims, Recommendation, RecommendationOutcome,
     TRIANGULATION_BUTTON_LABEL, TRIANGULATION_FORBIDDEN_WORDS, TriangulationEvidenceCheck,
     TriangulationIndependence, TriangulationMode, TriangulationOutcome, TriangulationVote,
-    UnverifiedItem, contains_forbidden_triangulation_wording, evidence_rejected_card,
+    UnverifiedItem, contains_forbidden_triangulation_wording, contains_visible_bidi_or_invisible,
+    evidence_rejected_card, format_visible_bidi_and_invisible, is_bidi_or_invisible_control,
     is_valid_stored_evidence_item, normalize_genui_block_agent_input,
     normalize_genui_container_in_place, normalize_room_evidence_agent_input,
     normalize_stored_decision, parse_claims_lossy, validate_file_line_path,
-    validate_readonly_web_url,
+    validate_readonly_web_url, visualize_bidi_and_invisible_chars,
 };
 pub use diff::{
     DiffHunk, DiffLine, DiffLineKind, ParsedFilePatch, VirtualDiffRow, flatten_diff,
