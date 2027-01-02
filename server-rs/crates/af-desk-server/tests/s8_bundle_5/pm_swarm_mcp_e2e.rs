@@ -188,7 +188,9 @@ if "afdesk_pm" in servers:
         out = [None, None]
         def worker(i):
             barrier.wait()
-            out[i] = pm_tool("start_session", start_args("req-conc-%d" % i))
+            args = start_args("req-conc-%d" % i)
+            args["ownedPaths"] = ["src/a.rs" if i == 0 else "src/b.rs"]
+            out[i] = pm_tool("start_session", args)
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
         for t in threads:
             t.start()
