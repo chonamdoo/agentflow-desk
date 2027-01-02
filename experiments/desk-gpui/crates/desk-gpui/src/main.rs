@@ -5737,10 +5737,17 @@ impl DeskApp {
         cx.subscribe(
             &thread_pane,
             |this, _, ev: &thread_pane::SessionModelOrHandoffRequested, cx| {
+                let effort_dispatch = this
+                    .pending_effort_dispatch_slot
+                    .lock()
+                    .expect("pending_effort_dispatch")
+                    .take();
                 this.dispatch_session_model_or_handoff(
                     ev.session_id.clone(),
                     ev.selection.clone(),
                     ev.explicit_account.clone(),
+                    ev.force_context_handoff,
+                    effort_dispatch,
                     cx,
                 );
             },
@@ -27591,6 +27598,8 @@ impl DeskApp {
         sid: String,
         selection: ModelSelection,
         explicit_account: Option<Option<String>>,
+        force_context_handoff: bool,
+        effort_dispatch: Option<(crate::composer_ux::EffortTarget, u64)>,
         cx: &mut Context<Self>,
     ) {
         let current_provider = self
@@ -27652,6 +27661,11 @@ impl DeskApp {
             ctx.effort != selection.effort || ctx.service_tier != selection.service_tier
         });
         if same_provider_model_account && !effort_or_tier_changed {
+            if let Some((effort_target, effort_req_id)) = effort_dispatch {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_effort_patch_response(&effort_target, effort_req_id, false, cx);
+                });
+            }
             self.sync_thread_model_picker(cx);
             return;
         }
@@ -27659,16 +27673,28 @@ impl DeskApp {
             && let Some(ref hp) = handoff_provider
             && !self.can_revert_active_session_to_host_default(&sid, hp)
         {
+            if let Some((effort_target, effort_req_id)) = effort_dispatch {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_effort_patch_response(&effort_target, effort_req_id, false, cx);
+                });
+            }
             self.sync_thread_model_picker(cx);
             return;
         }
-        let handoff_target_provider = (use_context_handoff
-            && !(same_provider_model_account && effort_or_tier_changed))
-            .then_some(handoff_provider)
-            .flatten();
-        if handoff_target_provider.is_some()
+        let is_effort_or_tier_only = same_provider_model_account && effort_or_tier_changed;
+        let account_change_requested =
+            explicit_account.is_some() || current_account_norm != target_account_norm;
+        let requires_context_handoff = account_change_requested || force_context_handoff;
+        let should_use_handoff =
+            (use_context_handoff || requires_context_handoff) && !is_effort_or_tier_only;
+        if should_use_handoff
             && let Err(block_reason) = self.check_session_context_handoff_guard(&sid)
         {
+            if let Some((effort_target, effort_req_id)) = effort_dispatch {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_effort_patch_response(&effort_target, effort_req_id, false, cx);
+                });
+            }
             let is_en = self.display_lang == ui_components::nara::NaraDisplayLang::En;
             let msg = block_reason.message(is_en).to_string();
             let is_read_only = matches!(
@@ -27679,12 +27705,16 @@ impl DeskApp {
                 block_reason,
                 desk_protocol::ContextHandoffBlockReason::InFlight
             );
+            let is_capability_unavailable = matches!(
+                block_reason,
+                desk_protocol::ContextHandoffBlockReason::CapabilityUnavailable
+            );
             let target_label =
                 self.format_handoff_target_label(&selection.provider, selection.model.as_deref());
             let sid_fail = sid.clone();
             self.sync_thread_model_picker(cx);
             self.thread_pane.update(cx, |pane, cx| {
-                if !is_read_only && !is_in_flight {
+                if !is_read_only && !is_in_flight && !is_capability_unavailable {
                     pane.record_context_handoff_failure(
                         &sid_fail,
                         target_label,
@@ -27704,6 +27734,16 @@ impl DeskApp {
             });
             return;
         }
+        let handoff_target_provider = should_use_handoff.then_some(handoff_provider).flatten();
+        if should_use_handoff && handoff_target_provider.is_none() {
+            if let Some((effort_target, effort_req_id)) = effort_dispatch {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.apply_effort_patch_response(&effort_target, effort_req_id, false, cx);
+                });
+            }
+            self.sync_thread_model_picker(cx);
+            return;
+        }
         let was_explicit_override = !self
             .explicit_model_override_sessions
             .lock()
@@ -27714,11 +27754,6 @@ impl DeskApp {
             .lock()
             .expect("pending_model_patches")
             .insert(sid.clone(), (patch_gen, selection.clone()));
-        let effort_dispatch = self
-            .pending_effort_dispatch_slot
-            .lock()
-            .expect("pending_effort_dispatch")
-            .take();
         {
             let mut effort_guard = self
                 .pending_effort_patch_ids
@@ -27814,7 +27849,14 @@ impl DeskApp {
             effort: next_effort,
             service_tier: next_service_tier,
         };
-        self.dispatch_session_model_or_handoff(sid, selection, Some(target_account_id), cx);
+        self.dispatch_session_model_or_handoff(
+            sid,
+            selection,
+            Some(target_account_id),
+            true,
+            None,
+            cx,
+        );
     }
 
     fn build_server_handoff_hops(

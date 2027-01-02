@@ -1742,6 +1742,7 @@ pub(crate) struct SessionModelOrHandoffRequested {
     pub session_id: String,
     pub selection: ModelSelection,
     pub explicit_account: Option<Option<String>>,
+    pub force_context_handoff: bool,
 }
 
 impl gpui::EventEmitter<SessionModelOrHandoffRequested> for ThreadPane {}
@@ -7766,9 +7767,9 @@ impl ThreadPane {
                 session_id,
                 selection,
                 explicit_account,
+                force_context_handoff: false,
             });
-        }
-        if let Ok(mut slot) = self.pending_effort_dispatch.lock() {
+        } else if let Ok(mut slot) = self.pending_effort_dispatch.lock() {
             *slot = None;
         }
         self.model_picker_search.clear();
@@ -17072,6 +17073,7 @@ impl Render for ThreadPane {
                 let sid_retry = sid.clone();
                 let retry_sel = failure.retry_selection.clone();
                 let retry_account = failure.retry_account.clone();
+                let retry_is_handoff = failure.is_handoff;
                 let in_flight = self.is_context_handoff_in_flight();
                 let actions = div()
                     .flex()
@@ -17115,6 +17117,7 @@ impl Render for ThreadPane {
                                             session_id: sid_retry.clone(),
                                             selection: retry_sel.clone(),
                                             explicit_account: retry_account.clone(),
+                                            force_context_handoff: retry_is_handoff,
                                         });
                                         cx.notify();
                                     }))

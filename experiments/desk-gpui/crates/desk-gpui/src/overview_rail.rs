@@ -4068,7 +4068,10 @@ impl DeskApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.backend.connection_generation() != conn_gen {
+                if app.backend.connection_generation() != conn_gen
+                    || app.active_session_id.as_deref() != Some(sid.as_str())
+                    || app.overview_session_data.session_id.as_deref() != Some(sid.as_str())
+                {
                     return;
                 }
                 if let Err(ref err) = result
@@ -4088,7 +4091,6 @@ impl DeskApp {
                 }
                 if !desk_protocol::is_session_agents_available(app.capabilities.as_ref())
                     || app.overview_session_data.agents_hard_stopped
-                    || app.overview_session_data.session_id.as_deref() != Some(sid.as_str())
                     || app.overview_session_data.agents_page_seq != page_seq
                 {
                     return;
