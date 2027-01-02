@@ -586,6 +586,9 @@ final class IosCloseoutParityTests: XCTestCase {
             """
         }
 
+        let validReproDto = try JSONDecoder().decode(OncallReproPlanDTO.self, from: Data(reproJson().utf8))
+        XCTAssertNoThrow(try HealthStudioDtoMapper.mapReproPlan(validReproDto))
+
         let forgedReproDto = try JSONDecoder().decode(OncallReproPlanDTO.self, from: Data(reproJson(notAfRunDone: false).utf8))
         XCTAssertThrowsError(try HealthStudioDtoMapper.mapReproPlan(forgedReproDto))
 

@@ -145,6 +145,14 @@ final class HostResourcesTests: XCTestCase {
         XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("preview.example.ts.net"))
         XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("app.example.com"))
         XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("localhost.example.com"))
+
+        let localHost = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let localIPv6Mapped = HostLocalServer(port: 8083, host: "[::ffff:127.0.0.1]", url: "http://[::ffff:127.0.0.1]:8083", label: "mapped", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localHost))
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localIPv6Mapped))
+
+        let remoteTailnet = HostLocalServer(port: 443, host: "mac.example.ts.net", url: "https://mac.example.ts.net:8443/app", label: "preview", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.remoteOpenURL(remoteTailnet)?.absoluteString, "https://mac.example.ts.net:8443/app")
     }
 
     func testSafeOpenURLRejectsUnsafeAndLoopbackHosts() {

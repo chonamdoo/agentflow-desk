@@ -132,6 +132,10 @@ final class AccountFailoverContractTests: XCTestCase {
 
         XCTAssertEqual(fixture.accountErrorCodes.count, 13)
         for entry in fixture.accountErrorCodes {
+            XCTAssertNotNil(
+                ProviderAccountErrorClassifier.messageKo(statusCode: nil, code: entry.code),
+                "Unmapped error code: \(entry.code)"
+            )
             let sentinel = "raw-fallback-\(entry.code)"
             let mapped = DomainError.serverRefused(code: entry.code, message: sentinel).userFacingMessageKo
             XCTAssertNotEqual(mapped, sentinel, "Unmapped error code: \(entry.code)")

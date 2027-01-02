@@ -295,6 +295,42 @@ final class RemoteContinuitySecurityTests: XCTestCase {
             XCTAssertEqual(error as? HostKeyPinError, .invalidDualSignature(hostId: hostId))
         }
 
+        var tamperedPrevSig = validProof.previousKeySignature
+        tamperedPrevSig[0] ^= 0xFF
+        let badPrevSigProof = HostKeyRotationProof(
+            protocolVersion: 1,
+            hostId: hostId,
+            prevHostIdentityPublicKeyHex: keyV1Hex,
+            newHostIdentityPublicKeyHex: keyV2Hex,
+            newHostNoisePublicKeyHex: noiseV2Hex,
+            prevEpoch: 1,
+            newEpoch: 2,
+            issuedAtMs: 0x0102030405060708,
+            previousKeySignature: tamperedPrevSig,
+            newKeySignature: validProof.newKeySignature
+        )
+        XCTAssertThrowsError(try store.applyRotation(badPrevSigProof)) { error in
+            XCTAssertEqual(error as? HostKeyPinError, .invalidDualSignature(hostId: hostId))
+        }
+
+        var tamperedNewSig = validProof.newKeySignature
+        tamperedNewSig[0] ^= 0xFF
+        let badNewSigProof = HostKeyRotationProof(
+            protocolVersion: 1,
+            hostId: hostId,
+            prevHostIdentityPublicKeyHex: keyV1Hex,
+            newHostIdentityPublicKeyHex: keyV2Hex,
+            newHostNoisePublicKeyHex: noiseV2Hex,
+            prevEpoch: 1,
+            newEpoch: 2,
+            issuedAtMs: 0x0102030405060708,
+            previousKeySignature: validProof.previousKeySignature,
+            newKeySignature: tamperedNewSig
+        )
+        XCTAssertThrowsError(try store.applyRotation(badNewSigProof)) { error in
+            XCTAssertEqual(error as? HostKeyPinError, .invalidDualSignature(hostId: hostId))
+        }
+
         let upperPinJson = """
         {"hostId":"\(hostId)","hostIdentityPublicKeyHex":"\(keyV2Hex.uppercased())","hostNoisePublicKeyHex":"\(noiseV2Hex.uppercased())","hostKeyEpoch":2}
         """
