@@ -478,6 +478,7 @@ pub struct TurnToolApprovalContext {
     pub execution_cwd: Option<PathBuf>,
     pub shell_sandboxed: bool,
     pub redact_for_record: RecordRedactor,
+    pub attempt: Arc<af_desk_db::session_tool_approvals::ApprovalAttempt>,
 }
 
 pub struct CliPatience {
@@ -498,7 +499,37 @@ pub async fn resolve_public_project_id(
     .flatten()
 }
 
+#[derive(Clone)]
+enum Expiry {
+    All,
+    Question(String),
+    Approval(String, Option<&'static str>),
+}
+
+fn transient_busy(err: &af_desk_db::DbError) -> bool {
+    use af_desk_db::rusqlite::{Error, ErrorCode};
+    matches!(err, af_desk_db::DbError::Sqlite(Error::SqliteFailure(inner, _))
+        if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
+}
+
+fn reply_settled(tx: Option<oneshot::Sender<bool>>, result: Result<(), af_desk_db::DbError>) {
+    if let Err(err) = &result {
+        eprintln!("approval cleanup failed: {err}");
+    }
+    if let Some(tx) = tx {
+        let _ = tx.send(result.is_ok());
+    }
+}
+
 impl TurnToolApprovalContext {
+    pub fn for_attempt(&self, redact_for_record: RecordRedactor) -> Self {
+        Self {
+            attempt: Arc::default(),
+            redact_for_record,
+            ..self.clone()
+        }
+    }
+
     pub async fn request_approval(
         &self,
         input: LiveToolApprovalInput<'_>,
@@ -514,7 +545,7 @@ impl TurnToolApprovalContext {
         cancel_rx: Option<watch::Receiver<bool>>,
         mut patience: Option<CliPatience>,
     ) -> ToolApprovalVerdict {
-        if cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
+        if self.attempt.is_closed() || cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
             return ToolApprovalVerdict::Cancelled;
         }
         let request_id = input.request_id.trim();
@@ -589,7 +620,12 @@ impl TurnToolApprovalContext {
             expires_at.to_rfc3339(),
             raw_warning,
         );
+        if self.attempt.is_closed() {
+            return ToolApprovalVerdict::Cancelled;
+        }
         let redact_for_record = Arc::clone(&self.redact_for_record);
+        let attempt = Arc::clone(&self.attempt);
+        let stop = cancel_rx.clone();
         let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
             let (recorded_name, recorded_input) = redact_for_record(&tname_c, &tinput_c);
             let recorded_warning = warn_c
@@ -603,20 +639,23 @@ impl TurnToolApprovalContext {
                 .map(|redacted| sanitize_security_warning(&redacted))
                 .map(|sanitized| redact_for_record(&sanitized, &Value::Null).0)
                 .map(truncate_security_warning);
-            d.create_session_tool_approval_unless_estopped(&CreateSessionToolApprovalInput {
-                approval_id: &aid_c,
-                session_id: &sid_c,
-                turn_id: &tid_c,
-                provider: &prov_c,
-                request_id: &req_c,
-                tool_name: &recorded_name,
-                tool_input: &recorded_input,
-                risk_level,
-                security_warning: recorded_warning.as_deref(),
-                action_hash: &hash_c,
-                created_at: &cat_c,
-                expires_at: &eat_c,
-            })
+            d.create_session_tool_approval_unless_closed(
+                &CreateSessionToolApprovalInput {
+                    approval_id: &aid_c,
+                    session_id: &sid_c,
+                    turn_id: &tid_c,
+                    provider: &prov_c,
+                    request_id: &req_c,
+                    tool_name: &recorded_name,
+                    tool_input: &recorded_input,
+                    risk_level,
+                    security_warning: recorded_warning.as_deref(),
+                    action_hash: &hash_c,
+                    created_at: &cat_c,
+                    expires_at: &eat_c,
+                },
+                || attempt.is_closed() || stop.as_ref().is_some_and(|rx| *rx.borrow()),
+            )
         })
         .await
         {
@@ -627,7 +666,7 @@ impl TurnToolApprovalContext {
                     ..
                 }
                 | af_desk_db::DbError::Conflict {
-                    code: "session_archived",
+                    code: "session_archived" | "turn_not_active",
                     ..
                 },
             ) => {
@@ -762,6 +801,9 @@ impl TurnToolApprovalContext {
         tool_input: &Value,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> (Value, ToolApprovalVerdict) {
+        if self.attempt.is_closed() || cancel_rx.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return (json!({}), ToolApprovalVerdict::Cancelled);
+        }
         if !crate::providers::feature_flags::asks_interactive_questions(&self.provider) {
             return (
                 json!({}),
@@ -820,25 +862,43 @@ impl TurnToolApprovalContext {
             body,
             normalized_questions,
         );
+        if self.attempt.is_closed() {
+            return (json!({}), ToolApprovalVerdict::Cancelled);
+        }
+        let attempt = Arc::clone(&self.attempt);
+        let stop = cancel_rx.clone();
         let (created, created_estop_epoch) = match run_db(&self.db, move |d| {
-            d.create_live_session_user_question_unless_estopped(&CreateLiveSessionQuestionInput {
-                session_id: &sid_c,
-                turn_id: &tid_c,
-                request_id: &req_c,
-                title: &title_c,
-                body: &body_c,
-                questions: &questions_c,
-                provider_asks_questions:
-                    crate::providers::feature_flags::asks_interactive_questions,
-            })
+            d.create_live_session_user_question_unless_closed(
+                &CreateLiveSessionQuestionInput {
+                    session_id: &sid_c,
+                    turn_id: &tid_c,
+                    request_id: &req_c,
+                    title: &title_c,
+                    body: &body_c,
+                    questions: &questions_c,
+                    provider_asks_questions:
+                        crate::providers::feature_flags::asks_interactive_questions,
+                },
+                || attempt.is_closed() || stop.as_ref().is_some_and(|rx| *rx.borrow()),
+            )
         })
         .await
         {
             Ok(pair) => pair,
-            Err(af_desk_db::DbError::Forbidden {
-                code: "estop_active",
-                ..
-            }) => {
+            Err(
+                af_desk_db::DbError::Forbidden {
+                    code: "estop_active",
+                    ..
+                }
+                | af_desk_db::DbError::Conflict {
+                    code: "turn_not_active" | "session_archived",
+                    ..
+                }
+                | af_desk_db::DbError::NotFound {
+                    code: "turn_not_found",
+                    ..
+                },
+            ) => {
                 return (json!({}), ToolApprovalVerdict::Cancelled);
             }
             Err(af_desk_db::DbError::Conflict {
@@ -1010,89 +1070,138 @@ impl TurnToolApprovalContext {
             .map(LeaseLimitPause::while_owner_asks_user)
     }
 
-    pub async fn expire_all_pending_for_turn(&self, reason: &str) {
-        let sid = self.session_id.clone();
-        let tid = self.turn_id.clone();
-        let reason_owned = reason.to_string();
-        let now_rfc = Utc::now().to_rfc3339();
-        let expired = run_db(&self.db, move |d| {
-            let rows = d.expire_pending_session_tool_approvals_for_turn(
-                &sid,
-                &tid,
-                &reason_owned,
-                &now_rfc,
-            )?;
-            for rec in &rows {
-                let payload = approval_resolved_event_payload(rec);
-                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
+    pub fn close_and_expire(
+        self,
+        reason: &'static str,
+        settled: Option<oneshot::Sender<bool>>,
+    ) -> tokio::task::JoinHandle<()> {
+        self.attempt.mark_closed();
+        tokio::spawn(async move {
+            let mut delays = [100, 250, 500, 1000].into_iter();
+            loop {
+                let attempt = Arc::clone(&self.attempt);
+                let sid = self.session_id.clone();
+                let tid = self.turn_id.clone();
+                match run_db(&self.db, move |db| attempt.close(db, &sid, &tid)).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        if transient_busy(&err)
+                            && let Some(ms) = delays.next()
+                        {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            continue;
+                        }
+                        return reply_settled(settled, Err(err));
+                    }
+                }
             }
-            Ok(rows)
+            self.expire_owned(Expiry::All, reason.to_owned(), settled)
+                .await;
         })
-        .await;
-        if let Ok(rows) = expired {
-            for rec in &rows {
-                self.broker.remove_waiter(&rec.approval_id);
-            }
-            if !rows.is_empty() {
-                sync_db_events_and_notify(&self.db, &self.realtime).await;
-            }
-        }
-        self.expire_pending_questions_for_turn(reason).await;
+    }
+
+    pub async fn expire_all_pending_for_turn(&self, reason: &str) {
+        self.spawn_expiry(Expiry::All, reason).await;
     }
 
     async fn expire_question_and_notify(&self, request_id: &str, reason: &str) {
-        let sid = self.session_id.clone();
-        let tid = self.turn_id.clone();
-        let req_id = request_id.to_string();
-        let reason_owned = reason.to_string();
-        let expired = run_db(&self.db, move |d| {
-            d.expire_live_session_questions(&sid, &tid, Some(&req_id), &reason_owned)
-        })
-        .await;
-        self.broker
-            .remove_question_waiter(&self.session_id, request_id);
-        if let Ok(ids) = expired
-            && !ids.is_empty()
-        {
-            sync_db_events_and_notify(&self.db, &self.realtime).await;
-        }
-    }
-
-    async fn expire_pending_questions_for_turn(&self, reason: &str) {
-        let sid = self.session_id.clone();
-        let tid = self.turn_id.clone();
-        let reason_owned = reason.to_string();
-        let expired = run_db(&self.db, move |d| {
-            d.expire_live_session_questions(&sid, &tid, None, &reason_owned)
-        })
-        .await;
-        if let Ok(req_ids) = expired {
-            for req_id in &req_ids {
-                self.broker.remove_question_waiter(&self.session_id, req_id);
-            }
-            if !req_ids.is_empty() {
-                sync_db_events_and_notify(&self.db, &self.realtime).await;
-            }
-        }
+        self.spawn_expiry(Expiry::Question(request_id.to_owned()), reason)
+            .await;
     }
 
     async fn expire_and_notify(&self, approval_id: &str, reason: &str) {
-        let aid = approval_id.to_string();
-        let reason_owned = reason.to_string();
-        let sid = self.session_id.clone();
-        let now_rfc = Utc::now().to_rfc3339();
-        let expired = run_db(&self.db, move |d| {
-            let rec = d.expire_session_tool_approval(&aid, &reason_owned, &now_rfc)?;
-            if let Some(ref updated) = rec {
-                let payload = approval_resolved_event_payload(updated);
-                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
-            }
-            Ok(rec.is_some())
+        self.spawn_expiry(Expiry::Approval(approval_id.to_owned(), None), reason)
+            .await;
+    }
+
+    async fn spawn_expiry(&self, target: Expiry, reason: &str) {
+        let ctx = self.clone();
+        let _ = tokio::spawn(ctx.expire_owned(target, reason.to_owned(), None)).await;
+    }
+
+    async fn expire_owned(
+        self,
+        target: Expiry,
+        reason: String,
+        settled: Option<oneshot::Sender<bool>>,
+    ) {
+        let result = self.expire_once(&target, &reason).await;
+        if result.as_ref().is_err_and(transient_busy) {
+            tokio::spawn(async move {
+                let mut result = result;
+                for ms in [100, 250, 500, 1000, 2000] {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    result = self.expire_once(&target, &reason).await;
+                    if !result.as_ref().is_err_and(transient_busy) {
+                        break;
+                    }
+                }
+                reply_settled(settled, result);
+            });
+        } else {
+            reply_settled(settled, result);
+        }
+    }
+
+    async fn expire_once(&self, target: &Expiry, reason: &str) -> Result<(), af_desk_db::DbError> {
+        let ctx = self.clone();
+        let reason = reason.to_owned();
+        let target = target.clone();
+        let (approvals, questions) = run_db(&self.db, move |db| {
+            let now = Utc::now().to_rfc3339();
+            let approvals = match &target {
+                Expiry::All => db.expire_pending_session_tool_approvals_for_turn_matching(
+                    &ctx.session_id,
+                    &ctx.turn_id,
+                    &reason,
+                    &now,
+                    |id| ctx.attempt.includes_approval(id),
+                ),
+                Expiry::Approval(id, by) => match by {
+                    None => db.expire_session_tool_approval(id, &reason, &now),
+                    Some(actor) => {
+                        db.expire_unconsumed_session_tool_approval(id, &reason, actor, &now)
+                    }
+                }
+                .map(|row| row.into_iter().collect()),
+                Expiry::Question(_) => Ok(Vec::new()),
+            };
+            let questions = match &target {
+                Expiry::Approval(..) => Ok(Vec::new()),
+                Expiry::All | Expiry::Question(_) => db.expire_live_session_questions_matching(
+                    &ctx.session_id,
+                    &ctx.turn_id,
+                    if let Expiry::Question(id) = &target {
+                        Some(id)
+                    } else {
+                        None
+                    },
+                    &reason,
+                    |id| ctx.attempt.includes_question(id),
+                ),
+            };
+            Ok((approvals, questions))
         })
-        .await;
-        if matches!(expired, Ok(true)) {
+        .await?;
+        let mut changed = false;
+        if let Ok(rows) = &approvals {
+            for row in rows {
+                self.broker.remove_waiter(&row.approval_id);
+                changed = true;
+            }
+        }
+        if let Ok(ids) = &questions {
+            for id in ids {
+                self.broker.remove_question_waiter(&self.session_id, id);
+                changed = true;
+            }
+        }
+        if changed {
             sync_db_events_and_notify(&self.db, &self.realtime).await;
         }
+        approvals?;
+        questions?;
+        Ok(())
     }
 
     async fn close_after_cli_gave_up(
@@ -1120,27 +1229,11 @@ impl TurnToolApprovalContext {
         reason: &str,
         decided_by: &'static str,
     ) {
-        let aid = approval_id.to_string();
-        let reason_owned = reason.to_string();
-        let sid = self.session_id.clone();
-        let now_rfc = Utc::now().to_rfc3339();
-        let expired = run_db(&self.db, move |d| {
-            let rec = d.expire_unconsumed_session_tool_approval(
-                &aid,
-                &reason_owned,
-                decided_by,
-                &now_rfc,
-            )?;
-            if let Some(ref updated) = rec {
-                let payload = approval_resolved_event_payload(updated);
-                d.append_event(Some(&sid), "session.tool_approval.resolved", &payload)?;
-            }
-            Ok(rec.is_some())
-        })
+        self.spawn_expiry(
+            Expiry::Approval(approval_id.to_owned(), Some(decided_by)),
+            reason,
+        )
         .await;
-        if matches!(expired, Ok(true)) {
-            sync_db_events_and_notify(&self.db, &self.realtime).await;
-        }
     }
 
     async fn lookup_denial(&self, approval_id: &str) -> ToolApprovalVerdict {
@@ -2425,6 +2518,7 @@ mod tests {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         let tool_input = json!({ "command": "echo hi" });
         let request = || LiveToolApprovalInput {
@@ -2576,6 +2670,7 @@ mod tests {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
 
         let ctx_bg = ctx.clone();
@@ -2677,6 +2772,7 @@ mod tests {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         }
     }
 

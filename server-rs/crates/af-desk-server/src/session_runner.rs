@@ -3440,18 +3440,18 @@ pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool
 }
 
 pub struct CancelledTurn {
-    cli_settled_rx: Option<oneshot::Receiver<()>>,
+    cli_settled_rx: Option<oneshot::Receiver<bool>>,
 }
 
 impl CancelledTurn {
     pub async fn cli_settled(self) -> bool {
         let Some(settled) = self.cli_settled_rx else {
-            return true;
+            return false;
         };
         let limit = cancel_timeout_duration()
             + crate::cli_turn_types::pgid_reap_grace_duration() * 3
             + STOP_CONFIRM_MARGIN;
-        tokio::time::timeout(limit, settled).await.is_ok()
+        matches!(tokio::time::timeout(limit, settled).await, Ok(Ok(true)))
     }
 }
 
@@ -9846,7 +9846,7 @@ fn spawn_session_turn_shadow(args: SessionTurnShadowArgs<'_>) {
     });
 }
 
-type CliSettledSignal = Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>;
+type CliSettledSignal = Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>;
 
 struct GatedSessionAttemptCtx<'a> {
     cli_settled: &'a CliSettledSignal,
@@ -10002,6 +10002,35 @@ async fn refresh_session_skill_mcp_for_retry(
     }
     *session_skill_mcp = refreshed.skill_mcp;
     true
+}
+
+struct AttemptApprovalGuard(Option<crate::tool_approvals::TurnToolApprovalContext>);
+
+impl AttemptApprovalGuard {
+    fn mark_closed(&self) {
+        if let Some(ctx) = &self.0 {
+            ctx.attempt.mark_closed();
+        }
+    }
+
+    async fn finish(mut self, reason: &'static str, settled: Option<oneshot::Sender<bool>>) {
+        if let Some(ctx) = self.0.take() {
+            let _ = ctx.close_and_expire(reason, settled).await;
+        } else if let Some(tx) = settled {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for AttemptApprovalGuard {
+    fn drop(&mut self) {
+        self.mark_closed();
+        if let Some(ctx) = self.0.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            drop(ctx.close_and_expire("turn_cancelled", None));
+        }
+    }
 }
 
 async fn run_gated_session_turn_attempt(
@@ -10303,6 +10332,11 @@ async fn run_gated_session_turn_attempt(
         record_root,
     });
     let known_secrets_for_progress = Arc::clone(&known_secrets);
+    let attempt_tool_approval = ctx
+        .tool_approval_ctx
+        .clone()
+        .map(|approval| approval.for_attempt(record_redactor(known_secrets)));
+    let approval_guard = AttemptApprovalGuard(attempt_tool_approval.clone());
     let mut outcome = {
         let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
@@ -10310,12 +10344,7 @@ async fn run_gated_session_turn_attempt(
             handles,
             TurnExecutionControl {
                 evidence_sink: Some(Arc::clone(evidence_sink)),
-                tool_approval: ctx.tool_approval_ctx.clone().map(|approval| {
-                    crate::tool_approvals::TurnToolApprovalContext {
-                        redact_for_record: record_redactor(known_secrets),
-                        ..approval
-                    }
-                }),
+                tool_approval: attempt_tool_approval,
                 live_progress: Some(LiveProgressStreamConfig {
                     tx: live_progress_tx,
                     initial_todos,
@@ -10381,6 +10410,7 @@ async fn run_gated_session_turn_attempt(
         }
     };
     family.end();
+    approval_guard.mark_closed();
     if !matches!(outcome, GatedSessionAttemptOutcome::Finished(_)) {
         crate::session_cli_process::end_cut_turn(ctx.db, ctx.session_id, ctx.turn_id).await;
         let settled = ctx
@@ -10388,7 +10418,9 @@ async fn run_gated_session_turn_attempt(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(settled);
+        approval_guard.finish("turn_cancelled", settled).await;
+    } else {
+        approval_guard.finish("process_exited", None).await;
     }
     let drain_report =
         drain_live_progress_consumer(live_progress_handle, &handled, LIVE_PROGRESS_DRAIN_TIMEOUT)
@@ -12432,7 +12464,7 @@ pub fn spawn_session_turn_holding_workspace(
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<()>();
+    let (cli_settled_tx, cli_settled_rx) = oneshot::channel::<bool>();
     {
         let mut guard = params
             .state
@@ -14733,6 +14765,7 @@ pub fn spawn_session_turn_holding_workspace(
                 execution_cwd: None,
                 shell_sandboxed: matches!(permission.policy(), TurnPermissionPolicy::Supervised),
                 redact_for_record: record_redactor(Arc::default()),
+                attempt: Arc::default(),
             });
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());

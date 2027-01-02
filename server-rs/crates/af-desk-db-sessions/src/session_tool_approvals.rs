@@ -285,6 +285,23 @@ impl SessionsDb<'_> {
         &self,
         input: &CreateSessionToolApprovalInput<'_>,
     ) -> Result<(SessionToolApprovalRecord, i64), DbError> {
+        self.create_session_tool_approval_inner(input, false, || false)
+    }
+
+    pub fn create_session_tool_approval_unless_closed(
+        &self,
+        input: &CreateSessionToolApprovalInput<'_>,
+        is_closed: impl FnOnce() -> bool,
+    ) -> Result<(SessionToolApprovalRecord, i64), DbError> {
+        self.create_session_tool_approval_inner(input, true, is_closed)
+    }
+
+    fn create_session_tool_approval_inner(
+        &self,
+        input: &CreateSessionToolApprovalInput<'_>,
+        check_turn_active: bool,
+        is_closed: impl FnOnce() -> bool,
+    ) -> Result<(SessionToolApprovalRecord, i64), DbError> {
         let approval_id = input.approval_id.trim();
         let session_id = input.session_id.trim();
         let turn_id = input.turn_id.trim();
@@ -337,6 +354,21 @@ impl SessionsDb<'_> {
                 code: "session_archived",
                 message: "Archived session cannot create tool approvals".to_string(),
             });
+        }
+        if check_turn_active {
+            let turn_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                    params![session_id, turn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(turn_status.as_deref(), Some("running" | "starting")) || is_closed() {
+                return Err(DbError::Conflict {
+                    code: "turn_not_active",
+                    message: format!("Turn {turn_id} is not active"),
+                });
+            }
         }
         let security_warning = input
             .security_warning
@@ -588,6 +620,9 @@ impl SessionsDb<'_> {
         } else {
             None
         };
+        if let Some(rec) = &updated {
+            append_expiry_event(&tx, rec)?;
+        }
         tx.commit()?;
         Ok(updated)
     }
@@ -627,6 +662,9 @@ impl SessionsDb<'_> {
         } else {
             None
         };
+        if let Some(rec) = &updated {
+            append_expiry_event(&tx, rec)?;
+        }
         tx.commit()?;
         Ok(updated)
     }
@@ -637,6 +675,23 @@ impl SessionsDb<'_> {
         turn_id: &str,
         reason: &str,
         now_rfc3339: &str,
+    ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
+        self.expire_pending_session_tool_approvals_for_turn_matching(
+            session_id,
+            turn_id,
+            reason,
+            now_rfc3339,
+            |_| true,
+        )
+    }
+
+    pub fn expire_pending_session_tool_approvals_for_turn_matching(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        reason: &str,
+        now_rfc3339: &str,
+        includes: impl Fn(&str) -> bool,
     ) -> Result<Vec<SessionToolApprovalRecord>, DbError> {
         let mut guard = self.lock_raw()?;
         self.touch_access_time();
@@ -656,7 +711,10 @@ impl SessionsDb<'_> {
                 |r| r.get::<_, String>(0),
             )?;
             for item in rows {
-                ids.push(item?);
+                let id = item?;
+                if includes(&id) {
+                    ids.push(id);
+                }
             }
         }
         let mut expired = Vec::with_capacity(ids.len());
@@ -678,12 +736,23 @@ impl SessionsDb<'_> {
             if changed == 1
                 && let Some(rec) = select_by_id(&tx, aid)?
             {
+                append_expiry_event(&tx, &rec)?;
                 expired.push(rec);
             }
         }
         tx.commit()?;
         Ok(expired)
     }
+}
+
+fn append_expiry_event(conn: &Connection, rec: &SessionToolApprovalRecord) -> Result<(), DbError> {
+    af_desk_db_core::append_event_on_conn(
+        conn,
+        Some(&rec.session_id),
+        "session.tool_approval.resolved",
+        &session_tool_approval_resolved_event_payload(rec),
+    )?;
+    Ok(())
 }
 
 fn session_tool_approval_requested_event_payload(rec: &SessionToolApprovalRecord) -> Value {

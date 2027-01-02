@@ -2302,6 +2302,14 @@ mod c19_estop_hold_resume {
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-epoch', 'th-epoch', 'running', '2026-12-07T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn-epoch");
 
         let ctx = TurnToolApprovalContext {
             broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
@@ -2315,6 +2323,7 @@ mod c19_estop_hold_resume {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2414,6 +2423,14 @@ mod c19_estop_hold_resume {
         .expect("bind trusted af_run column");
         let bound_sess = db.get_session(&sess.id).expect("reload af session");
         assert!(bound_sess.is_af_bound());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-af-estop', 'th-af-estop', 'running', '2026-12-07T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn-af-estop");
 
         let ctx = TurnToolApprovalContext {
             broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
@@ -2427,6 +2444,7 @@ mod c19_estop_hold_resume {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2741,6 +2759,14 @@ mod c19_estop_hold_resume {
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create session");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-rb', 'th-rb', 'running', '2026-12-07T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn-rb");
         let ctx = TurnToolApprovalContext {
             broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
             db: Arc::clone(&db),
@@ -2753,6 +2779,7 @@ mod c19_estop_hold_resume {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         let tool_input = json!({ "command": "echo rollback" });
         let mut req_task = tokio::spawn({
@@ -2892,6 +2919,14 @@ mod c19_estop_hold_resume {
             work_key_override: None,
         })
         .expect("create running automation run");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 'turn-wake', 'th-wake', 'running', '2026-12-07T00:00:00Z')",
+                af_desk_db::rusqlite::params![sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed turn-wake");
 
         let ctx = TurnToolApprovalContext {
             broker: Arc::clone(&srv.state.batch3_state.session.tool_approvals),
@@ -2905,6 +2940,7 @@ mod c19_estop_hold_resume {
             execution_cwd: None,
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         let tool_input = json!({ "command": "echo wake" });
         let req_task = tokio::spawn({

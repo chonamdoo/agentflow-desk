@@ -5218,3 +5218,578 @@ async fn agy_security_warning_rejects_immediately_in_unattended_and_non_interact
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
+
+async fn wait_for_telemetry_event(db: &DeskDb, session_id: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'provider.model_telemetry'",
+                    [session_id],
+                    |r| r.get(0),
+                )
+                .map_err(af_desk_db::DbError::from)
+            })
+            .expect("query telemetry");
+        if count > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for provider.model_telemetry for {session_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn spawn_db_write_lock_holder(
+    db_path: PathBuf,
+    hold: Duration,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::thread::JoinHandle<tokio::time::Instant>,
+) {
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open locker conn");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("locker busy_timeout");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("locker begin immediate");
+        let _ = locked_tx.send(());
+        std::thread::sleep(hold);
+        let _ = conn.execute_batch("ROLLBACK;");
+        tokio::time::Instant::now()
+    });
+    (locked_rx, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_db_stop_past_cancel_timeout_leaves_zero_pending_approvals() {
+    let stage = temp_dir("slow-db-stop-stage");
+    let (fx, sid, cards) = start_parallel_acp_turn("slow-db-stop", &stage).await;
+    let db = fx.server.state().db.clone().expect("db");
+    let db_path = fx.data_dir.join("agentflow.db");
+
+    let (locked_rx, locker) = spawn_db_write_lock_holder(db_path, Duration::from_millis(5_400));
+    let locker_task = tokio::task::spawn_blocking(move || locker.join().expect("locker join"));
+    locked_rx.recv().expect("lock acquired");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stop_started = tokio::time::Instant::now();
+    let cancelled =
+        af_desk_server::session_runner::stop_active_turn(&fx.server.batch3_state().session, &sid)
+            .expect("active turn must be running");
+
+    let settled_ok = cancelled.cli_settled().await;
+    let settled_at = tokio::time::Instant::now();
+    let stop_elapsed = settled_at.duration_since(stop_started);
+    assert!(
+        settled_ok,
+        "cli_settled must complete after slow DB lock releases"
+    );
+    assert!(
+        stop_elapsed >= Duration::from_millis(600),
+        "stop must have outlasted 600ms cancel timeout during slow DB hold, got {stop_elapsed:?}"
+    );
+
+    let (st, pending_http) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid}/tool-approvals?status=pending"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pending_http}");
+    assert_eq!(
+        pending_http["approvals"].as_array().map(Vec::len),
+        Some(0),
+        "pending approvals must be 0 immediately after cli_settled: {pending_http}"
+    );
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let pending_db = db
+        .list_session_tool_approvals(Some(&sid), Some("pending"), &now)
+        .expect("list pending db");
+    assert!(
+        pending_db.is_empty(),
+        "expected 0 pending approvals in db immediately after cli_settled, got {pending_db:?}"
+    );
+
+    let lock_released_at = locker_task.await.expect("locker task join");
+    assert!(
+        settled_at >= lock_released_at,
+        "cli_settled must not complete before DB lock release: settled_at={settled_at:?}, lock_released_at={lock_released_at:?}"
+    );
+
+    wait_for_telemetry_event(&db, &sid, Duration::from_secs(12)).await;
+
+    let all_db = db
+        .list_session_tool_approvals(Some(&sid), None, &now)
+        .expect("list all db");
+    assert_eq!(all_db.len(), cards.len(), "{all_db:?}");
+    for rec in &all_db {
+        assert_eq!(rec.status, "expired", "{rec:?}");
+        assert_eq!(rec.decision_reason.as_deref(), Some("turn_cancelled"));
+    }
+    let resolved_events: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'session.tool_approval.resolved'",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count resolved events");
+    assert_eq!(resolved_events as usize, cards.len());
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outer_runner_sweeps_pending_approval_on_non_cancel_error_and_blocks_late_create() {
+    let stage = temp_dir("late-create-sweep-stage");
+    let trigger_err = stage.join("send-error");
+    let trigger_perm = stage.join("send-perm");
+    let ready_for_lock = stage.join("ready-for-lock");
+    let ask_sent_marker = stage.join("ask-401-sent");
+    let fake_agy = stage.join("agy-late");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def ask(rid):
+    send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+        "sessionId": "agy-late",
+        "toolCall": {"toolCallId": f"call-{rid}", "title": f"Edit {rid}", "kind": "edit", "rawInput": {"file_path": f"{rid}.txt"}},
+        "options": [
+            {"optionId": f"allow-{rid}", "kind": "allow_once"},
+            {"optionId": f"reject-{rid}", "kind": "reject_once"},
+        ],
+    }})
+
+def wait_and_fail(prompt_id, flag_path):
+    while not os.path.exists(flag_path):
+        time.sleep(0.02)
+    send({"jsonrpc": "2.0", "id": prompt_id, "error": {"code": -32000, "message": "boom"}})
+
+def wait_and_ask(flag_path, sent_marker):
+    while not os.path.exists(flag_path):
+        time.sleep(0.02)
+    ask(401)
+    with open(sent_marker, "w", encoding="utf-8") as f:
+        f.write("sent")
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": "agy-late",
+            "modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]},
+            "models": {
+                "currentModelId": "claude-sonnet-5-5-high",
+                "availableModels": [{"modelId": "claude-sonnet-5-5-high"}],
+            },
+            "configOptions": [],
+        }})
+    elif method == "session/prompt":
+        prompt_text = json.dumps(msg["params"]["prompt"])
+        if "late-create-race" in prompt_text:
+            with open(__READY_FOR_LOCK__, "w", encoding="utf-8") as f:
+                f.write("ready")
+            threading.Thread(target=wait_and_ask, args=(__TRIGGER_PERM__, __ASK_SENT__), daemon=True).start()
+        else:
+            ask(301)
+            threading.Thread(target=wait_and_fail, args=(rid, __TRIGGER_ERR__), daemon=True).start()
+    elif method is not None and rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#
+    .replace(
+        "__TRIGGER_ERR__",
+        &serde_json::to_string(&trigger_err.display().to_string()).unwrap(),
+    )
+    .replace(
+        "__TRIGGER_PERM__",
+        &serde_json::to_string(&trigger_perm.display().to_string()).unwrap(),
+    )
+    .replace(
+        "__READY_FOR_LOCK__",
+        &serde_json::to_string(&ready_for_lock.display().to_string()).unwrap(),
+    )
+    .replace(
+        "__ASK_SENT__",
+        &serde_json::to_string(&ask_sent_marker.display().to_string()).unwrap(),
+    );
+    write_executable(&fake_agy, &script);
+
+    let fx = ApprovalFixture::start("late-create-sweep", fake_agy, None).await;
+    let db = fx.server.state().db.clone().expect("db");
+    let db_path = fx.data_dir.join("agentflow.db");
+
+    let sid_err = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid_err, "error-exit-sweep").await;
+    let err_card = fx.wait_pending_approval(&sid_err, "Edit 301").await;
+    let err_turn_id = err_card["turnId"]
+        .as_str()
+        .expect("err card turn id")
+        .to_string();
+    seed_attempt_approval(
+        &db,
+        &sid_err,
+        &err_turn_id,
+        "tapp-orphan-302",
+        &chrono::Utc::now().to_rfc3339(),
+        false,
+    )
+    .expect("seed orphan");
+    fs::write(&trigger_err, "go").expect("write trigger err");
+    let snap = wait_turns_terminal(&fx, &sid_err, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "failed", "{snap}");
+    let now = chrono::Utc::now().to_rfc3339();
+    let pending_err = db
+        .list_session_tool_approvals(Some(&sid_err), Some("pending"), &now)
+        .expect("list pending err");
+    assert!(
+        pending_err.is_empty(),
+        "non-cancel error exit must expire pending approvals: {pending_err:?}"
+    );
+    let rec_err = db
+        .get_session_tool_approval(err_card["approvalId"].as_str().expect("id"))
+        .expect("get err card")
+        .expect("err card exists");
+    assert_eq!(rec_err.status, "expired", "{rec_err:?}");
+    let rec_orphan = db
+        .get_session_tool_approval("tapp-orphan-302")
+        .expect("get orphan card")
+        .expect("orphan card exists");
+    assert_eq!(rec_orphan.status, "expired", "{rec_orphan:?}");
+    assert_eq!(
+        rec_orphan.decision_reason.as_deref(),
+        Some("process_exited")
+    );
+
+    let turn_err_id = snap["turns"][0]["id"].as_str().expect("turn id");
+    for tid in [turn_err_id, "turn-missing-row"] {
+        assert!(matches!(
+            seed_attempt_approval(&db, &sid_err, tid, "late", &now, false),
+            Err(af_desk_db::DbError::Conflict {
+                code: "turn_not_active",
+                ..
+            })
+        ));
+    }
+
+    let sid_race = fx.create_supervised_session("agy").await;
+    fx.send_message(&sid_race, "late-create-race").await;
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready_for_lock.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for ready-for-lock marker"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let locker_db_path = db_path.clone();
+    let locker = std::thread::spawn(move || {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(&locker_db_path).expect("open locker conn");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("locker busy_timeout");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("locker begin immediate");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(8));
+        let _ = conn.execute_batch("ROLLBACK;");
+        tokio::time::Instant::now()
+    });
+    let locker_task = tokio::task::spawn_blocking(move || locker.join().expect("race locker join"));
+    locked_rx.recv().expect("race lock acquired");
+    fs::write(&trigger_perm, "go").expect("write trigger perm");
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ask_sent_marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < marker_deadline,
+            "timed out waiting for ask-401-sent marker"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let stop_started = tokio::time::Instant::now();
+    let cancelled = af_desk_server::session_runner::stop_active_turn(
+        &fx.server.batch3_state().session,
+        &sid_race,
+    )
+    .expect("race turn active");
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(850));
+        let _ = release_tx.send(());
+    });
+
+    let settled_ok = cancelled.cli_settled().await;
+    let settled_at = tokio::time::Instant::now();
+    assert!(settled_ok, "race cli_settled must complete");
+    assert!(
+        settled_at.duration_since(stop_started) >= Duration::from_millis(600),
+        "race stop must wait past 600ms cancel timeout"
+    );
+
+    let (st, pending_http) = send_json(
+        fx.port,
+        "GET",
+        &format!("/api/sessions/{sid_race}/tool-approvals?status=pending"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pending_http}");
+    assert_eq!(
+        pending_http["approvals"].as_array().map(Vec::len),
+        Some(0),
+        "{pending_http}"
+    );
+
+    let now_after = chrono::Utc::now().to_rfc3339();
+    let pending_race = db
+        .list_session_tool_approvals(Some(&sid_race), Some("pending"), &now_after)
+        .expect("list pending race");
+    assert!(
+        pending_race.is_empty(),
+        "late-persisted card after slow stop must not remain pending: {pending_race:?}"
+    );
+    let lock_released_at = locker_task.await.expect("race locker task join");
+    assert!(
+        settled_at >= lock_released_at,
+        "race cli_settled must not complete before DB lock release"
+    );
+    wait_for_telemetry_event(&db, &sid_race, Duration::from_secs(10)).await;
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+fn seed_attempt_approval(
+    db: &DeskDb,
+    sid: &str,
+    tid: &str,
+    id: &str,
+    now: &str,
+    closed: bool,
+) -> Result<(), af_desk_db::DbError> {
+    let input = json!({"command":"echo demo"});
+    let hash = af_desk_db::compute_tool_action_hash(sid, tid, "agy", id, "Bash", &input);
+    db.create_session_tool_approval_unless_closed(
+        &af_desk_db::CreateSessionToolApprovalInput {
+            approval_id: id,
+            session_id: sid,
+            turn_id: tid,
+            provider: "agy",
+            request_id: id,
+            tool_name: "Bash",
+            tool_input: &input,
+            risk_level: af_desk_db::ToolApprovalRiskLevel::Low,
+            security_warning: None,
+            action_hash: &hash,
+            created_at: now,
+            expires_at: &(chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339(),
+        },
+        || closed,
+    )
+    .map(|_| ())
+}
+
+fn stopped_fixture_turn(
+    fx: &ApprovalFixture,
+    sid: &str,
+    tid: &str,
+) -> (
+    af_desk_server::session_runner::CancelledTurn,
+    tokio::sync::oneshot::Sender<bool>,
+) {
+    let session = &fx.server.batch3_state().session;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+    assert!(
+        session
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert(
+                sid.to_owned(),
+                af_desk_server::routes_batch3::ActiveTurnHandle {
+                    turn_id: tid.to_owned(),
+                    cancel_tx,
+                    done_rx: None,
+                    cli_settled_rx: Some(rx),
+                    af_bound: false,
+                }
+            )
+            .is_none()
+    );
+    (
+        af_desk_server::session_runner::stop_active_turn(session, sid).unwrap(),
+        tx,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_preserves_same_time_and_backdated_retry_and_rejects_failed_commit() {
+    let stage = temp_dir("attempt-isolation");
+    let fx = ApprovalFixture::start("attempt-isolation", stage.join("unused"), None).await;
+    let sid = fx.create_supervised_session("agy").await;
+    let db = fx.server.state().db.clone().unwrap();
+    let tid = "turn-attempt";
+    let now = chrono::Utc::now();
+    let stamp = now.to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at)
+             VALUES (?1, ?2, 'thread', 'running', ?3)",
+            [&sid, tid, &stamp],
+        )?;
+        conn.busy_timeout(Duration::from_millis(10))?;
+        Ok(())
+    })
+    .unwrap();
+    let ctx = af_desk_server::tool_approvals::TurnToolApprovalContext {
+        broker: fx.server.batch3_state().session.tool_approvals.clone(),
+        db: db.clone(),
+        realtime: fx.server.state().batch4_state.clone(),
+        session_id: sid.clone(),
+        turn_id: tid.into(),
+        provider: "agy".into(),
+        public_project_id: None,
+        cwd: None,
+        execution_cwd: None,
+        shell_sandboxed: true,
+        redact_for_record: std::sync::Arc::new(|name, input| (name.to_owned(), input.clone())),
+        attempt: Default::default(),
+    };
+    let question = |id: &str, created: &str, closed: bool| -> Result<String, af_desk_db::DbError> {
+        let (row, _) = db.create_live_session_user_question_unless_closed(
+            &af_desk_db::CreateLiveSessionQuestionInput {
+                session_id: &sid,
+                turn_id: tid,
+                request_id: id,
+                title: "Question",
+                body: "Pick one",
+                questions: &[json!({
+                    "id": "q1", "header": "Choice", "question": "Pick one?", "multiSelect": false,
+                    "options": [{"label": "Yes", "description": "Continue"}]
+                })],
+                provider_asks_questions: |_| true,
+            },
+            || closed,
+        )?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE inbox_items SET created_at = ?1 WHERE id = ?2",
+                [created, &row.inbox_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(row.inbox_id)
+    };
+    seed_attempt_approval(&db, &sid, tid, "old", &stamp, false).unwrap();
+    let old_q = question("old-q", &stamp, false).unwrap();
+    ctx.attempt.close(&db, &sid, tid).unwrap();
+    assert!(matches!(
+        seed_attempt_approval(&db, &sid, tid, "late", &stamp, ctx.attempt.is_closed()),
+        Err(af_desk_db::DbError::Conflict {
+            code: "turn_not_active",
+            ..
+        })
+    ));
+    assert!(matches!(
+        question("late-q", &stamp, ctx.attempt.is_closed()),
+        Err(af_desk_db::DbError::Conflict {
+            code: "turn_not_active",
+            ..
+        })
+    ));
+    let mut retry_rows = Vec::new();
+    for (id, ts) in [
+        ("same", stamp.clone()),
+        (
+            "backdated",
+            (now - chrono::Duration::minutes(1)).to_rfc3339(),
+        ),
+    ] {
+        seed_attempt_approval(&db, &sid, tid, id, &ts, false).unwrap();
+        retry_rows.push((id, question(&format!("{id}-q"), &ts, false).unwrap()));
+    }
+    let locker = af_desk_db::rusqlite::Connection::open(fx.data_dir.join("agentflow.db")).unwrap();
+    let (cancelled, tx) = stopped_fixture_turn(&fx, &sid, tid);
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ctx.clone()
+        .close_and_expire("turn_cancelled", Some(tx))
+        .await
+        .unwrap();
+    let mut wait = std::pin::pin!(cancelled.cli_settled());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut wait)
+            .await
+            .is_err()
+    );
+    locker.execute_batch("ROLLBACK").unwrap();
+    assert!(wait.await);
+    assert_eq!(
+        db.get_session_tool_approval("old").unwrap().unwrap().status,
+        "expired"
+    );
+    assert_eq!(db.get_inbox_item(&old_q).unwrap().status, "dismissed");
+    for (id, q) in &retry_rows {
+        assert_eq!(
+            db.get_session_tool_approval(id).unwrap().unwrap().status,
+            "pending"
+        );
+        assert_eq!(db.get_inbox_item(q).unwrap().status, "open");
+    }
+    let retry = ctx.for_attempt(ctx.redact_for_record.clone());
+    let (cancelled, tx) = stopped_fixture_turn(&fx, &sid, tid);
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    retry
+        .close_and_expire("turn_cancelled", Some(tx))
+        .await
+        .unwrap();
+    locker
+        .execute_batch(
+            "CREATE TRIGGER fail_resolution BEFORE INSERT ON events
+        WHEN NEW.type = 'session.tool_approval.resolved'
+        BEGIN SELECT RAISE(ABORT, 'resolution unavailable'); END; COMMIT",
+        )
+        .unwrap();
+    assert!(
+        !cancelled.cli_settled().await,
+        "failed recovery must not confirm stop"
+    );
+    assert_eq!(
+        db.get_session_tool_approval("same")
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    let (cancelled, tx) = stopped_fixture_turn(&fx, &sid, tid);
+    drop(tx);
+    assert!(
+        !cancelled.cli_settled().await,
+        "a dropped sender must not confirm stop"
+    );
+    drop(locker);
+    fx.finish().await;
+    fs::remove_dir_all(stage).unwrap();
+}

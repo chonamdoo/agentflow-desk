@@ -9127,6 +9127,7 @@ done
             execution_cwd: Some(cwd.to_path_buf()),
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
         (db, ctx, sess.id)
     }
@@ -9587,6 +9588,7 @@ done
             execution_cwd: Some(dir.clone()),
             shell_sandboxed: true,
             redact_for_record: Arc::new(|name, input| (name.to_string(), input.clone())),
+            attempt: Arc::default(),
         };
 
         let log2 = dir.join("race-2.log");
