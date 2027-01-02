@@ -134,7 +134,7 @@
         "afCodingDelegation": false,
         "readOnly": false,
         "liveTodoStream": true,
-        "liveSubagentStream": false,
+        "liveSubagentStream": true,
         "officialLogin": true,
         "identityVerification": false,
         "isolatedMultiProfile": false,
