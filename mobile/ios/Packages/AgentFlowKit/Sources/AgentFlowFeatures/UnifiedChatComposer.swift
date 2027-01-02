@@ -199,6 +199,8 @@ struct ComposerCandidate: Identifiable {
     let prefix: String
     let title: String
     let detail: String
+    var badge: String? = nil
+    var notice: String? = nil
     let select: () -> Void
 }
 
@@ -210,6 +212,7 @@ struct ComposerCandidateList: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let rowHeight = AgentFlowComponentSize.controlLg
+        let hasExpandedNotice = items.contains { $0.notice?.isEmpty == false }
         AgentFlowGroupedBox {
             if let title, !title.isEmpty {
                 Text(title)
@@ -223,24 +226,43 @@ struct ComposerCandidateList: View {
                 LazyVStack(spacing: 0) {
                     ForEach(items) { item in
                         Button(action: item.select) {
-                            HStack(spacing: AgentFlowSpace.u2_5) {
-                                Text(item.prefix)
-                                    .font(AgentFlowFont.title)
-                                    .foregroundStyle(palette.fg2)
-                                    .accessibilityHidden(true)
-                                Text(item.title)
-                                    .font(AgentFlowFont.body)
-                                    .foregroundStyle(palette.fg)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                                Text(item.detail)
-                                    .font(AgentFlowFont.ui)
-                                    .foregroundStyle(palette.fg3)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                HStack(spacing: AgentFlowSpace.u2_5) {
+                                    Text(item.prefix)
+                                        .font(AgentFlowFont.title)
+                                        .foregroundStyle(palette.fg2)
+                                        .accessibilityHidden(true)
+                                    Text(item.title)
+                                        .font(AgentFlowFont.body)
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                    if let badge = item.badge, !badge.isEmpty {
+                                        Text(badge)
+                                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                                            .foregroundStyle(palette.failed)
+                                            .padding(.horizontal, AgentFlowSpace.u1_5)
+                                            .padding(.vertical, AgentFlowSpace.u0_5)
+                                            .background(Capsule().fill(palette.s2))
+                                            .accessibilityIdentifier("\(item.id)-badge")
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text(item.detail)
+                                        .font(AgentFlowFont.ui)
+                                        .foregroundStyle(palette.fg3)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                if let notice = item.notice, !notice.isEmpty {
+                                    Text(notice)
+                                        .font(AgentFlowFont.xxxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("\(item.id)-notice")
+                                }
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, minHeight: rowHeight)
+                            .padding(.vertical, item.notice?.isEmpty == false ? AgentFlowSpace.u2 : 0)
+                            .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -248,7 +270,7 @@ struct ComposerCandidateList: View {
                     }
                 }
             }
-            .frame(height: CGFloat(min(items.count, 3)) * rowHeight)
+            .frame(maxHeight: CGFloat(min(items.count, 3)) * (hasExpandedNotice ? rowHeight + AgentFlowSpace.u8 : rowHeight))
         }
     }
 }

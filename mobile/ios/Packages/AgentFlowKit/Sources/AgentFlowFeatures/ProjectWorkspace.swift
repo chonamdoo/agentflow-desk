@@ -420,6 +420,9 @@ struct ProjectWorkspace: View {
             }
         }
         .onAppear {
+            if ProjectPage.tools.contains(page) {
+                managing = true
+            }
             enforceGeneralProjectPageBoundary()
         }
         .onChange(of: page) { _, _ in

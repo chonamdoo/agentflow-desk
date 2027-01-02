@@ -420,7 +420,7 @@ public enum DeskRealtimeFrameParser {
                     continue
                 }
                 let itemKind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if itemKind == "todo_list" {
+                if itemKind == "todo_list" || itemKind == "notice" {
                     if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
                     continue
                 }

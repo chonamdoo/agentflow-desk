@@ -768,9 +768,14 @@ extension WorkspaceClient {
                 return folder.entries.filter { $0.kind == "file" }.map { ComposerDirectoryEntry(name: $0.path, kind: .file) }
             }
             if case .bot(let id) = destination {
+                struct Withdrawn: Decodable {
+                    let reason: String?
+                    let replacement: String?
+                }
                 struct Pin: Decodable {
                     let skillId: String
                     let name: String?
+                    let withdrawn: Withdrawn?
                 }
                 struct Pinned: Decodable {
                     let botId: String
@@ -780,7 +785,16 @@ extension WorkspaceClient {
                 guard pinned.botId == id else { throw Self.mismatch }
                 return pinned.skills.map { pin in
                     let name = pin.name.flatMap { $0.isEmpty ? nil : $0 } ?? pin.skillId
-                    return ComposerDirectoryEntry(name: name, kind: .skill)
+                    let withdrawnInfo: ComposerDirectoryWithdrawnInfo? = pin.withdrawn.map { info in
+                        let reason = info.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let rawReplacement = info.replacement?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let replacement = (rawReplacement?.isEmpty == false) ? rawReplacement : nil
+                        return ComposerDirectoryWithdrawnInfo(
+                            reason: reason.isEmpty ? "철회된 스킬이에요." : reason,
+                            replacement: replacement
+                        )
+                    }
+                    return ComposerDirectoryEntry(name: name, kind: .skill, withdrawn: withdrawnInfo)
                 }
             }
             let requested = provider.flatMap { $0.isEmpty ? nil : $0 }
@@ -866,6 +880,45 @@ extension WorkspaceClient {
         package init(enabled: Bool, minUsedPercent: Int) {
             self.enabled = enabled
             self.minUsedPercent = minUsedPercent
+        }
+    }
+
+    package struct PermissionLimitsSettings: Sendable, Equatable {
+        package let ownerCap: String?
+        package let unattendedCap: String?
+        package let defaultAutonomy: String?
+
+        package init(
+            ownerCap: String? = nil,
+            unattendedCap: String? = nil,
+            defaultAutonomy: String? = nil
+        ) {
+            let cleanOwner = ownerCap?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanUnattended = unattendedCap?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanDefault = defaultAutonomy?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.ownerCap = (cleanOwner?.isEmpty == false) ? cleanOwner : nil
+            self.unattendedCap = (cleanUnattended?.isEmpty == false) ? cleanUnattended : nil
+            self.defaultAutonomy = (cleanDefault?.isEmpty == false) ? cleanDefault : nil
+        }
+    }
+
+    package func fetchPermissionLimitsSettings() async throws -> PermissionLimitsSettings {
+        try await execute { context in
+            let dto: DeskSettingsDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/settings",
+                bearerToken: context.token
+            )
+            guard let autonomy = dto.autonomy else {
+                return PermissionLimitsSettings()
+            }
+            let cleanOwner = autonomy.ownerCap?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanUnattended = autonomy.unattendedCap?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PermissionLimitsSettings(
+                ownerCap: (cleanOwner?.isEmpty == false) ? cleanOwner : "full",
+                unattendedCap: (cleanUnattended?.isEmpty == false) ? cleanUnattended : "full",
+                defaultAutonomy: autonomy.default
+            )
         }
     }
 
