@@ -460,6 +460,19 @@ pub(super) struct OverviewSessionData {
     pub(super) schedule_draft_form_open: bool,
     pub(super) schedule_draft_submit_seq: u64,
     pub(super) pending_schedule_draft_submit: Option<PendingScheduleDraftSubmit>,
+    pub(super) agents_scope: desk_protocol::SessionAgentsScope,
+    pub(super) agents_expanded: bool,
+    pub(super) agents_loaded: bool,
+    pub(super) agents_loading: bool,
+    pub(super) agents: Option<desk_protocol::SessionAgentsResponse>,
+    pub(super) agents_loading_more: bool,
+    pub(super) agents_error: Option<String>,
+    pub(super) agents_notice: Option<String>,
+    pub(super) agents_hard_stopped: bool,
+    pub(super) agents_page_seq: u64,
+    pub(super) agents_ws_gen: u64,
+    pub(super) agents_ws_revision: Option<String>,
+    pub(super) selected_agent_preview: Option<desk_protocol::SessionAgentItem>,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
     pub(super) diff_stats_measured: bool,
@@ -479,6 +492,19 @@ impl OverviewSessionData {
         self.schedule_error = None;
         self.schedule_draft_form_open = false;
         self.pending_schedule_draft_submit = None;
+        self.agents_scope = desk_protocol::SessionAgentsScope::Active;
+        self.agents_expanded = false;
+        self.agents_loaded = false;
+        self.agents_loading = false;
+        self.agents = None;
+        self.agents_loading_more = false;
+        self.agents_error = None;
+        self.agents_notice = None;
+        self.agents_hard_stopped = false;
+        self.agents_page_seq = self.agents_page_seq.wrapping_add(1);
+        self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.agents_ws_revision = None;
+        self.selected_agent_preview = None;
         self.diff_additions = 0;
         self.diff_deletions = 0;
         self.diff_stats_measured = false;
@@ -564,6 +590,140 @@ impl OverviewSessionData {
         true
     }
 
+    pub(super) fn invalidate_agents_requests(&mut self) {
+        self.agents_page_seq = self.agents_page_seq.wrapping_add(1);
+        self.agents_loading = false;
+        self.agents_loading_more = false;
+    }
+
+    pub(super) fn invalidate_agents_for_unavailable(&mut self) {
+        self.invalidate_agents_requests();
+        self.agents_expanded = false;
+        self.agents_loaded = false;
+        self.agents = None;
+        self.agents_error = None;
+        self.agents_notice = None;
+        self.agents_hard_stopped = false;
+        self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.agents_ws_revision = None;
+        self.selected_agent_preview = None;
+    }
+
+    pub(super) fn record_agents_ws_revision(&mut self, session_id: &str, revision: &str) -> bool {
+        if self.session_id.as_deref() != Some(session_id) || self.agents_hard_stopped {
+            return false;
+        }
+        if !self.agents_loading
+            && !self.agents_loading_more
+            && self
+                .agents
+                .as_ref()
+                .is_some_and(|resp| resp.revision == revision)
+        {
+            return false;
+        }
+        self.agents_ws_gen = self.agents_ws_gen.wrapping_add(1);
+        self.agents_ws_revision = Some(revision.to_string());
+        true
+    }
+
+    pub(super) fn should_resync_agents_after_fetch(
+        &self,
+        start_ws_gen: u64,
+        received_revision: &str,
+    ) -> bool {
+        self.agents_ws_gen > start_ws_gen
+            && self.agents_ws_revision.as_deref() != Some(received_revision)
+    }
+
+    pub(super) fn accept_agents(
+        &mut self,
+        session_id: &str,
+        request_seq: u64,
+        page_seq: u64,
+        agents: Option<Result<desk_protocol::SessionAgentsResponse, desk_protocol::DeskError>>,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id)
+            || self.request_seq != request_seq
+            || self.agents_page_seq != page_seq
+            || self.agents_hard_stopped
+        {
+            return false;
+        }
+        self.agents_loading = false;
+        self.agents_loading_more = false;
+        match agents {
+            Some(Ok(resp)) => {
+                self.agents = Some(resp);
+                self.agents_loaded = true;
+                self.agents_error = None;
+                true
+            }
+            Some(Err(err)) if err.is_capability_unavailable() || err.is_unauthorized() => {
+                self.agents_hard_stopped = true;
+                self.invalidate_agents_requests();
+                self.agents = None;
+                self.agents_loaded = false;
+                if err.is_capability_unavailable() {
+                    self.agents_expanded = false;
+                    self.agents_error = None;
+                } else {
+                    self.agents_error = Some(err.to_string());
+                }
+                true
+            }
+            Some(Err(err)) => {
+                self.agents_error = Some(err.refusal_message().unwrap_or_else(|| err.to_string()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn accept_agents_page(
+        &mut self,
+        session_id: &str,
+        page_seq: u64,
+        append: bool,
+        expected_revision: Option<&str>,
+        resp: desk_protocol::SessionAgentsResponse,
+    ) -> AgentsPageAcceptOutcome {
+        if self.session_id.as_deref() != Some(session_id)
+            || self.agents_page_seq != page_seq
+            || self.agents_hard_stopped
+        {
+            return AgentsPageAcceptOutcome::Ignored;
+        }
+        if append && expected_revision.is_some_and(|expected| expected != resp.revision.as_str()) {
+            self.agents_loading = false;
+            self.agents_loading_more = false;
+            return AgentsPageAcceptOutcome::RevisionChanged;
+        }
+        self.agents_loading = false;
+        self.agents_loading_more = false;
+        self.agents_error = None;
+        self.agents_loaded = true;
+        if append
+            && let Some(existing) = self.agents.as_mut()
+            && existing.scope == resp.scope
+        {
+            for item in resp.items {
+                if !existing.items.iter().any(|cur| cur.key == item.key) {
+                    existing.items.push(item);
+                }
+            }
+            existing.revision = resp.revision;
+            existing.observation = resp.observation;
+            existing.unobserved = resp.unobserved;
+            existing.counts = resp.counts;
+            existing.task_counts = resp.task_counts;
+            existing.next_cursor = resp.next_cursor;
+        } else {
+            self.agents = Some(resp);
+        }
+        AgentsPageAcceptOutcome::Accepted
+    }
+
     pub(super) fn next_schedule_request_id(&mut self, prefix: &str) -> String {
         self.schedule_action_seq = self.schedule_action_seq.wrapping_add(1);
         format!(
@@ -633,6 +793,853 @@ pub(super) fn overview_conversation_session_id<'a>(
 
 pub(super) fn format_work_items_progress_badge(done: usize, total: usize) -> String {
     format!("{done}/{total}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentsPageAcceptOutcome {
+    Ignored,
+    RevisionChanged,
+    Accepted,
+}
+
+pub fn format_agent_parent_label(
+    parent_key: Option<&str>,
+    parent_title: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    let clean_key = parent_key.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(title) = parent_title.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(if lang == NaraDisplayLang::En {
+            format!("Parent · {title}")
+        } else {
+            format!("상위 · {title}")
+        });
+    }
+    let lower = clean_key.to_ascii_lowercase();
+    Some(
+        if lower.starts_with("task:") {
+            lang.text("상위 작업 소속", "Under task")
+        } else if lower.starts_with("thread:") || lower.starts_with("teammate:") {
+            lang.text("상위 팀원 소속", "Under teammate")
+        } else {
+            lang.text("상위 에이전트 소속", "Under parent agent")
+        }
+        .to_string(),
+    )
+}
+
+pub fn format_agent_time_range(
+    started_at: Option<&str>,
+    ended_at: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    let start = started_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Local));
+    let end = ended_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Local));
+    match (start, end) {
+        (Some(s), Some(e)) => {
+            let s_text = s.format("%m/%d %H:%M").to_string();
+            let e_text = if s.date_naive() == e.date_naive() {
+                e.format("%H:%M").to_string()
+            } else {
+                e.format("%m/%d %H:%M").to_string()
+            };
+            Some(if lang == NaraDisplayLang::En {
+                format!("Started {s_text} · Ended {e_text}")
+            } else {
+                format!("시작 {s_text} · 종료 {e_text}")
+            })
+        }
+        (Some(s), None) => {
+            let s_text = s.format("%m/%d %H:%M").to_string();
+            Some(if lang == NaraDisplayLang::En {
+                format!("Started {s_text}")
+            } else {
+                format!("시작 {s_text}")
+            })
+        }
+        (None, Some(e)) => {
+            let e_text = e.format("%m/%d %H:%M").to_string();
+            Some(if lang == NaraDisplayLang::En {
+                format!("Ended {e_text}")
+            } else {
+                format!("종료 {e_text}")
+            })
+        }
+        (None, None) => None,
+    }
+}
+
+pub struct SessionAgentsPanelView<'a> {
+    pub scope: desk_protocol::SessionAgentsScope,
+    pub response: Option<&'a desk_protocol::SessionAgentsResponse>,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<&'a str>,
+    pub notice: Option<&'a str>,
+    pub selected_preview: Option<&'a desk_protocol::SessionAgentItem>,
+    pub lang: NaraDisplayLang,
+    pub palette: &'static ThemePalette,
+}
+
+#[derive(Default)]
+pub struct SessionAgentsPanelActions {
+    pub on_select_scope:
+        Option<Arc<dyn Fn(desk_protocol::SessionAgentsScope, &mut Window, &mut App) + Send + Sync>>,
+    pub on_refresh: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    pub on_retry: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    pub on_load_more: Option<Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>>,
+    pub on_open_item:
+        Option<Arc<dyn Fn(desk_protocol::SessionAgentItem, &mut Window, &mut App) + Send + Sync>>,
+    pub on_close_preview: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+}
+
+pub fn render_session_agents_panel_body(
+    view: SessionAgentsPanelView<'_>,
+    actions: SessionAgentsPanelActions,
+) -> Stateful<Div> {
+    let lang = view.lang;
+    let is_en = lang == NaraDisplayLang::En;
+    let palette = view.palette;
+    let active_scope = view.scope;
+    let scoped_response = view.response.filter(|resp| resp.scope == active_scope);
+    let on_scope_active = actions.on_select_scope.clone();
+    let on_scope_past = actions.on_select_scope.clone();
+
+    let active_tab_label = match scoped_response {
+        Some(resp) if !resp.is_counts_unobservable() => {
+            if active_scope == desk_protocol::SessionAgentsScope::Active
+                && resp.has_more()
+                && !resp.items.is_empty()
+            {
+                format!("{} {}+", lang.text("작업 중", "Active"), resp.items.len())
+            } else if let Some(counts) = resp.counts.as_ref() {
+                format!("{} {}", lang.text("작업 중", "Active"), counts.active)
+            } else {
+                lang.text("작업 중", "Active").to_string()
+            }
+        }
+        _ => lang.text("작업 중", "Active").to_string(),
+    };
+    let past_tab_label = match scoped_response {
+        Some(resp) if !resp.is_counts_unobservable() => {
+            if active_scope == desk_protocol::SessionAgentsScope::Past
+                && resp.has_more()
+                && !resp.items.is_empty()
+            {
+                format!(
+                    "{} {}+",
+                    lang.text("이전 실행", "Past runs"),
+                    resp.items.len()
+                )
+            } else if let Some(counts) = resp.counts.as_ref() {
+                format!("{} {}", lang.text("이전 실행", "Past runs"), counts.past)
+            } else {
+                lang.text("이전 실행", "Past runs").to_string()
+            }
+        }
+        _ => lang.text("이전 실행", "Past runs").to_string(),
+    };
+
+    let mut header_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .id("overview-agents-scope-active")
+                        .tab_index(0)
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(
+                            if active_scope == desk_protocol::SessionAgentsScope::Active {
+                                rgba(palette.sel)
+                            } else {
+                                rgb(palette.s2)
+                            },
+                        )
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .when_some(on_scope_active, |el, cb| {
+                            el.on_click(move |_, win, cx| {
+                                cb(desk_protocol::SessionAgentsScope::Active, win, cx);
+                            })
+                        })
+                        .child(active_tab_label),
+                )
+                .child(
+                    div()
+                        .id("overview-agents-scope-past")
+                        .tab_index(0)
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(if active_scope == desk_protocol::SessionAgentsScope::Past {
+                            rgba(palette.sel)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .when_some(on_scope_past, |el, cb| {
+                            el.on_click(move |_, win, cx| {
+                                cb(desk_protocol::SessionAgentsScope::Past, win, cx);
+                            })
+                        })
+                        .child(past_tab_label),
+                ),
+        );
+    if let Some(on_refresh) = actions.on_refresh {
+        let busy = view.loading || view.loading_more;
+        header_row = header_row.child(
+            div()
+                .id("overview-agents-refresh-btn")
+                .tab_index(0)
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S1_5U))
+                .py(px(space::S0_5U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if busy { palette.fg4 } else { palette.fg2 }))
+                .when(!busy, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .on_click(move |_, win, cx| on_refresh(win, cx))
+                })
+                .child(lang.text("새로고침", "Refresh")),
+        );
+    }
+
+    let mut agents_box = div()
+        .id("overview-agents-detail")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .pb(px(space::S2U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+        .child(header_row);
+
+    if let Some(notice) = view.notice.map(str::trim).filter(|s| !s.is_empty()) {
+        agents_box = agents_box.child(
+            div()
+                .id("overview-agents-cursor-notice")
+                .w_full()
+                .p(px(space::S1_5U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg2))
+                .child(notice.to_string()),
+        );
+    }
+
+    if let Some(err) = view.error.map(str::trim).filter(|s| !s.is_empty()) {
+        let on_retry = actions.on_retry.clone();
+        agents_box = agents_box.child(
+            div()
+                .id("overview-agents-error-box")
+                .w_full()
+                .p(px(space::S1_5U))
+                .rounded(px(radius::SM))
+                .bg(palette.tint_bg(palette.failed))
+                .border_1()
+                .border_color(palette.tint_border(palette.failed))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.failed))
+                        .child(err.to_string()),
+                )
+                .when_some(on_retry, |el, cb| {
+                    el.child(
+                        div()
+                            .id("overview-agents-retry-btn")
+                            .tab_index(0)
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .text_size(px(type_scale::XS3))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .on_click(move |_, win, cx| cb(win, cx))
+                            .child(lang.text("다시 시도", "Retry")),
+                    )
+                }),
+        );
+    }
+
+    if let Some(resp) = scoped_response {
+        if resp.is_counts_unobservable() {
+            let reason_line = match resp.observation {
+                desk_protocol::SessionAgentsObservation::Unsupported => lang.text(
+                    "확인할 수 없음 · 이 제공자는 팀원 목록을 알려 주지 않아 전체 수를 확인할 수 없어요.",
+                    "Unconfirmed · This provider does not report teammate activity.",
+                ),
+                _ => lang.text(
+                    "확인할 수 없음 · 지금은 일부 에이전트 기록을 읽을 수 없어요.",
+                    "Unconfirmed · Some agent activity cannot be read right now.",
+                ),
+            };
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agents-unobservable-notice")
+                    .w_full()
+                    .p(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.needs))
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.needs))
+                    .child(reason_line),
+            );
+        } else if let Some(counts) = resp.counts.as_ref()
+            && counts.total > 0
+        {
+            let mut summary_parts = Vec::new();
+            summary_parts.push(if resp.has_more() && !resp.items.is_empty() {
+                if is_en {
+                    format!("Loaded {}+ / Total {}", resp.items.len(), counts.total)
+                } else {
+                    format!("표시 {}+ · 전체 {}", resp.items.len(), counts.total)
+                }
+            } else if is_en {
+                format!("Total {}", counts.total)
+            } else {
+                format!("전체 {}", counts.total)
+            });
+            if counts.running > 0 {
+                summary_parts.push(if is_en {
+                    format!("Running {}", counts.running)
+                } else {
+                    format!("진행 {}", counts.running)
+                });
+            }
+            if counts.waiting > 0 {
+                summary_parts.push(if is_en {
+                    format!("Waiting {}", counts.waiting)
+                } else {
+                    format!("대기 {}", counts.waiting)
+                });
+            }
+            if counts.blocked > 0 {
+                summary_parts.push(if is_en {
+                    format!("Blocked {}", counts.blocked)
+                } else {
+                    format!("막힘 {}", counts.blocked)
+                });
+            }
+            if counts.done > 0 {
+                summary_parts.push(if is_en {
+                    format!("Done {}", counts.done)
+                } else {
+                    format!("완료 {}", counts.done)
+                });
+            }
+            if counts.failed > 0 {
+                summary_parts.push(if is_en {
+                    format!("Failed {}", counts.failed)
+                } else {
+                    format!("실패 {}", counts.failed)
+                });
+            }
+            if counts.cancelled > 0 {
+                summary_parts.push(if is_en {
+                    format!("Cancelled {}", counts.cancelled)
+                } else {
+                    format!("취소됨 {}", counts.cancelled)
+                });
+            }
+            if counts.unconfirmed > 0 {
+                summary_parts.push(if is_en {
+                    format!("Unconfirmed {}", counts.unconfirmed)
+                } else {
+                    format!("확인할 수 없음 {}", counts.unconfirmed)
+                });
+            }
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agents-summary-counts")
+                    .w_full()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg2))
+                    .child(summary_parts.join(" · ")),
+            );
+        }
+
+        if let Some(tc) = resp.task_counts.as_ref() {
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agents-task-counts")
+                    .w_full()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child(if is_en {
+                        format!(
+                            "PM tasks: {} active · {} done · {} failed",
+                            tc.active, tc.done, tc.failed
+                        )
+                    } else {
+                        format!(
+                            "PM 작업: 진행/대기 {} · 완료 {} · 실패 {}",
+                            tc.active, tc.done, tc.failed
+                        )
+                    }),
+            );
+        }
+
+        if resp.items.is_empty() {
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agents-empty")
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg4))
+                    .child(if resp.is_counts_unobservable() {
+                        lang.text(
+                            "표시할 수 있는 에이전트 기록이 없어요.",
+                            "No observable agent entries.",
+                        )
+                    } else if active_scope == desk_protocol::SessionAgentsScope::Active {
+                        lang.text("작업 중인 에이전트가 없어요.", "No active agents.")
+                    } else {
+                        lang.text("이전 실행 기록이 없어요.", "No past agent runs.")
+                    }),
+            );
+        } else {
+            let title_by_key: std::collections::HashMap<&str, String> = resp
+                .items
+                .iter()
+                .map(|entry| (entry.key.as_str(), entry.display_title(is_en)))
+                .collect();
+            for (ix, item) in resp.items.iter().enumerate() {
+                let (st_label, st_tone) = session_agent_status_meta(&item.status, lang);
+                let st_fg = match st_tone {
+                    StatusTone::Done => rgb(palette.done),
+                    StatusTone::Failed => rgb(palette.failed),
+                    StatusTone::Needs => rgb(palette.needs),
+                    StatusTone::Running => rgb(palette.running),
+                    _ => rgb(palette.fg3),
+                };
+                let parent_title = item
+                    .parent_key
+                    .as_deref()
+                    .and_then(|pk| title_by_key.get(pk))
+                    .map(String::as_str);
+                let parent_label =
+                    format_agent_parent_label(item.parent_key.as_deref(), parent_title, lang);
+                let time_range = format_agent_time_range(
+                    item.started_at.as_deref(),
+                    item.ended_at.as_deref(),
+                    lang,
+                );
+                let mut meta_parts = Vec::new();
+                meta_parts.push(
+                    if item.kind.eq_ignore_ascii_case("task") {
+                        lang.text("작업", "Task")
+                    } else {
+                        lang.text("팀원", "Teammate")
+                    }
+                    .to_string(),
+                );
+                if let Some(role) = item
+                    .role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta_parts.push(role.to_string());
+                }
+                if let Some(model) = item
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta_parts.push(model.to_string());
+                } else if let Some(prov) = item
+                    .provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta_parts.push(prov.to_string());
+                }
+                if let Some(acct) = item
+                    .account_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta_parts.push(acct.to_string());
+                }
+                if let Some(attempt) = item.attempt {
+                    meta_parts.push(if is_en {
+                        format!("Attempt {attempt}")
+                    } else {
+                        format!("시도 {attempt}")
+                    });
+                }
+                if let Some(reason_label) =
+                    desk_protocol::format_agent_reason_label(item.reason.as_deref(), is_en)
+                {
+                    meta_parts.push(reason_label.to_string());
+                }
+                if !item.unobserved.is_empty() {
+                    meta_parts.push(
+                        lang.text("팀원 확인할 수 없음", "Teammates unconfirmed")
+                            .to_string(),
+                    );
+                }
+                let is_navigable = item
+                    .target
+                    .as_ref()
+                    .is_some_and(desk_protocol::SessionAgentTarget::is_navigable);
+                let click_cb = if is_navigable {
+                    actions.on_open_item.clone()
+                } else {
+                    None
+                };
+                let item_for_click = item.clone();
+                let title_text = item.display_title(is_en);
+                let has_parent = item
+                    .parent_key
+                    .as_deref()
+                    .is_some_and(|pk| !pk.trim().is_empty());
+                let mut row = div()
+                    .id(("overview-agent-row", ix))
+                    .w_full()
+                    .p(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S0_5U))
+                    .when(has_parent, |el| {
+                        el.border_l(px(crate::theme::border::THICK))
+                            .border_color(rgba(palette.line2))
+                    });
+                if let Some(cb) = click_cb {
+                    row = row
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .on_click(move |_, win, cx| cb(item_for_click.clone(), win, cx));
+                }
+                row = row
+                    .when_some(parent_label, |el, pl| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg4))
+                                .child(pl),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(title_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS3))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(st_fg)
+                                            .child(st_label),
+                                    )
+                                    .when(is_navigable, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.fg3))
+                                                .child("›"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!meta_parts.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .child(meta_parts.join(" · ")),
+                        )
+                    })
+                    .when_some(time_range, |el, time_line| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg4))
+                                .child(time_line),
+                        )
+                    })
+                    .when_some(
+                        item.detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        |el, detail_line| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(detail_line),
+                            )
+                        },
+                    );
+                if has_parent {
+                    agents_box = agents_box.child(div().w_full().pl(px(space::S3U)).child(row));
+                } else {
+                    agents_box = agents_box.child(row);
+                }
+            }
+        }
+
+        if let Some(preview) = view.selected_preview {
+            let (p_status, _) = session_agent_status_meta(&preview.status, lang);
+            let p_reason =
+                desk_protocol::format_agent_reason_label(preview.reason.as_deref(), is_en);
+            let p_time = format_agent_time_range(
+                preview.started_at.as_deref(),
+                preview.ended_at.as_deref(),
+                lang,
+            );
+            let on_close = actions.on_close_preview.clone();
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agent-preview-card")
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(preview.display_title(is_en)),
+                            )
+                            .when_some(on_close, |el, cb| {
+                                el.child(
+                                    div()
+                                        .id("overview-agent-preview-close")
+                                        .tab_index(0)
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(palette.fg2))
+                                        .on_click(move |_, win, cx| cb(win, cx))
+                                        .child(lang.text("닫기", "Close")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(match p_reason {
+                                Some(reason) => format!("{p_status} · {reason}"),
+                                None => p_status.to_string(),
+                            }),
+                    )
+                    .when_some(p_time, |el, time_line| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg4))
+                                .child(time_line),
+                        )
+                    })
+                    .when_some(
+                        preview
+                            .detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        |el, detail_line| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(detail_line),
+                            )
+                        },
+                    ),
+            );
+        }
+
+        if let Some(next_cur) = resp
+            .next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        {
+            let loading_more = view.loading_more;
+            let on_load_more = actions.on_load_more.clone();
+            agents_box = agents_box.child(
+                div()
+                    .id("overview-agents-load-more")
+                    .tab_index(0)
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .when(!loading_more, |el| {
+                        el.when_some(on_load_more, |btn, cb| {
+                            let cur = next_cur.clone();
+                            btn.cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .on_click(move |_, win, cx| cb(cur.clone(), win, cx))
+                        })
+                    })
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .child(if loading_more {
+                        lang.text("불러오는 중…", "Loading…")
+                    } else {
+                        lang.text("더 보기", "Load more")
+                    }),
+            );
+        }
+    } else if view.loading {
+        agents_box = agents_box.child(
+            div()
+                .id("overview-agents-loading")
+                .w_full()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("에이전트 목록을 불러오는 중이에요.", "Loading agents...")),
+        );
+    } else if view.error.is_none() {
+        agents_box = agents_box.child(
+            div()
+                .id("overview-agents-unfetched")
+                .w_full()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "아직 조회하지 않았거나 오프라인 상태예요.",
+                    "Not loaded yet or offline.",
+                )),
+        );
+    }
+
+    agents_box
+}
+
+pub(crate) fn session_agent_status_meta(
+    status: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, StatusTone) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "running" => (lang.text("진행 중", "Running"), StatusTone::Running),
+        "waiting" => (lang.text("대기", "Waiting"), StatusTone::Needs),
+        "blocked" => (lang.text("막힘", "Blocked"), StatusTone::Needs),
+        "done" => (lang.text("완료", "Done"), StatusTone::Done),
+        "failed" => (lang.text("실패", "Failed"), StatusTone::Failed),
+        "cancelled" => (lang.text("취소됨", "Cancelled"), StatusTone::Idle),
+        _ => (
+            lang.text("확인할 수 없음", "Unconfirmed"),
+            StatusTone::Needs,
+        ),
+    }
 }
 
 pub(super) const OVERVIEW_FLOW_MAX_VISIBLE_STEPS: usize = 4;
@@ -2529,6 +3536,9 @@ impl DeskApp {
         self.nara_fold.on_manual_right_panel_toggle();
         self.show_target_switcher_menu = false;
         self.overview_override = Some((self.center_mode, next));
+        if !next {
+            self.overview_session_data.invalidate_agents_requests();
+        }
         cx.notify();
     }
 
@@ -2843,6 +3853,19 @@ impl DeskApp {
         let html_epoch = self.thread_pane.read(cx).session_html.epoch();
         let schedules_supported =
             desk_protocol::is_session_schedules_available(self.capabilities.as_ref());
+        let agents_supported =
+            desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+                && !self.overview_session_data.agents_hard_stopped;
+        let agents_scope = self.overview_session_data.agents_scope;
+        let agents_page_seq = if agents_supported {
+            self.overview_session_data.agents_loading = true;
+            self.overview_session_data.agents_page_seq =
+                self.overview_session_data.agents_page_seq.wrapping_add(1);
+            self.overview_session_data.agents_page_seq
+        } else {
+            self.overview_session_data.agents_page_seq
+        };
+        let agents_start_ws_gen = self.overview_session_data.agents_ws_gen;
         let session_id = sid.to_string();
         let req_sid = session_id.clone();
         let read = self.backend.runtime.spawn(async move {
@@ -2860,11 +3883,23 @@ impl DeskApp {
                     None
                 }
             };
-            let (flow, artifacts, github, schedules) = tokio::join!(
+            let agents_fut = async {
+                if agents_supported {
+                    Some(
+                        client
+                            .list_session_agents(&req_sid, agents_scope, Some(50), None)
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            };
+            let (flow, artifacts, github, schedules, agents) = tokio::join!(
                 client.get_session_flow(&req_sid),
                 client.list_session_artifacts(&req_sid),
                 client.get_session_github(&req_sid),
                 schedules_fut,
+                agents_fut,
             );
             let artifacts_status_res = artifacts.as_ref().map(|_| ()).map_err(|err| match err {
                 desk_protocol::DeskError::HttpStatus { status, .. } => Some(*status),
@@ -2880,11 +3915,13 @@ impl DeskApp {
                 artifacts.ok(),
                 github.ok(),
                 schedules,
+                agents,
                 artifacts_for_html,
             )
         });
         cx.spawn(async move |this, cx| {
-            let Ok((flow, artifacts, github, schedules, artifacts_for_html)) = read.await else {
+            let Ok((flow, artifacts, github, schedules, agents, artifacts_for_html)) = read.await
+            else {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
@@ -2900,6 +3937,36 @@ impl DeskApp {
                     .accept_schedules(&session_id, request_seq, schedules)
                 {
                     changed = true;
+                }
+                if app.backend.connection_generation() == conn_gen
+                    && desk_protocol::is_session_agents_available(app.capabilities.as_ref())
+                {
+                    let received_rev = agents
+                        .as_ref()
+                        .and_then(|res| res.as_ref().ok())
+                        .map(|r| r.revision.clone());
+                    if app.overview_session_data.accept_agents(
+                        &session_id,
+                        request_seq,
+                        agents_page_seq,
+                        agents,
+                    ) {
+                        changed = true;
+                        if let Some(rev) = received_rev
+                            && app
+                                .overview_session_data
+                                .should_resync_agents_after_fetch(agents_start_ws_gen, &rev)
+                            && !app.overview_session_data.agents_hard_stopped
+                        {
+                            app.load_overview_session_agents(
+                                session_id.clone(),
+                                app.overview_session_data.agents_scope,
+                                None,
+                                false,
+                                cx,
+                            );
+                        }
+                    }
                 }
                 if app.backend.connection_generation() == conn_gen
                     && app.active_session_id.as_deref() == Some(session_id.as_str())
@@ -2926,6 +3993,302 @@ impl DeskApp {
             });
         })
         .detach();
+    }
+
+    pub(super) fn load_overview_session_agents(
+        &mut self,
+        sid: String,
+        scope: desk_protocol::SessionAgentsScope,
+        cursor: Option<String>,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+            || self.overview_session_data.agents_hard_stopped
+        {
+            return;
+        }
+        let scope_changed = self.overview_session_data.agents_scope != scope;
+        if scope_changed {
+            self.overview_session_data.agents_scope = scope;
+            self.overview_session_data.agents = None;
+            self.overview_session_data.agents_loaded = false;
+            self.overview_session_data.agents_notice = None;
+            self.overview_session_data.selected_agent_preview = None;
+            self.overview_session_data.invalidate_agents_requests();
+        }
+        let Some(client) = self.backend.current_desk_client() else {
+            if scope_changed {
+                cx.notify();
+            }
+            return;
+        };
+        let conn_gen = self.backend.connection_generation();
+        let expected_revision = if append {
+            self.overview_session_data
+                .agents
+                .as_ref()
+                .map(|resp| resp.revision.clone())
+        } else {
+            None
+        };
+        let start_ws_gen = self.overview_session_data.agents_ws_gen;
+        if append {
+            self.overview_session_data.agents_loading_more = true;
+        } else {
+            self.overview_session_data.agents_loading = true;
+            self.overview_session_data.agents_loading_more = false;
+        }
+        self.overview_session_data.agents_error = None;
+        self.overview_session_data.agents_page_seq =
+            self.overview_session_data.agents_page_seq.wrapping_add(1);
+        let page_seq = self.overview_session_data.agents_page_seq;
+        let req_sid = sid.clone();
+        let req_cursor = cursor.clone();
+        cx.notify();
+
+        let read = self.backend.runtime.spawn(async move {
+            client
+                .list_session_agents(&req_sid, scope, Some(50), req_cursor.as_deref())
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.backend.connection_generation() != conn_gen
+                    || !desk_protocol::is_session_agents_available(app.capabilities.as_ref())
+                    || app.overview_session_data.agents_hard_stopped
+                    || app.overview_session_data.session_id.as_deref() != Some(sid.as_str())
+                    || app.overview_session_data.agents_page_seq != page_seq
+                {
+                    return;
+                }
+                match result {
+                    Ok(resp) => {
+                        let received_rev = resp.revision.clone();
+                        let outcome = app.overview_session_data.accept_agents_page(
+                            &sid,
+                            page_seq,
+                            append,
+                            expected_revision.as_deref(),
+                            resp,
+                        );
+                        match outcome {
+                            AgentsPageAcceptOutcome::RevisionChanged => {
+                                if app.overview_session_data.agents_expanded
+                                    && desk_protocol::is_session_agents_available(
+                                        app.capabilities.as_ref(),
+                                    )
+                                {
+                                    app.overview_session_data.agents_notice = Some(
+                                        app.display_lang
+                                            .text(
+                                                "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                                                "The list changed and was reloaded from the start.",
+                                            )
+                                            .to_string(),
+                                    );
+                                    app.load_overview_session_agents(sid, scope, None, false, cx);
+                                    return;
+                                }
+                            }
+                            AgentsPageAcceptOutcome::Accepted => {
+                                if !append
+                                    && app
+                                        .overview_session_data
+                                        .should_resync_agents_after_fetch(
+                                            start_ws_gen,
+                                            &received_rev,
+                                        )
+                                    && desk_protocol::is_session_agents_available(
+                                        app.capabilities.as_ref(),
+                                    )
+                                {
+                                    app.load_overview_session_agents(sid, scope, None, false, cx);
+                                    return;
+                                }
+                            }
+                            AgentsPageAcceptOutcome::Ignored => return,
+                        }
+                    }
+                    Err(err) if err.is_capability_unavailable() || err.is_unauthorized() => {
+                        app.overview_session_data.agents_hard_stopped = true;
+                        app.overview_session_data.invalidate_agents_requests();
+                        app.overview_session_data.agents = None;
+                        app.overview_session_data.agents_loaded = false;
+                        if err.is_capability_unavailable() {
+                            app.overview_session_data.agents_expanded = false;
+                            app.overview_session_data.agents_error = None;
+                        } else {
+                            app.overview_session_data.agents_error = Some(
+                                app.display_lang
+                                    .text(
+                                        "인증이 만료되어 에이전트 목록을 조회할 수 없어요.",
+                                        "Authentication expired; cannot load agents.",
+                                    )
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(err) if err.is_agents_cursor_stale() && cursor.is_some() => {
+                        if app.overview_session_data.agents_expanded
+                            && desk_protocol::is_session_agents_available(app.capabilities.as_ref())
+                        {
+                            app.overview_session_data.agents_notice = Some(
+                                app.display_lang
+                                    .text(
+                                        "목록이 바뀌어 처음부터 다시 불러왔어요.",
+                                        "The list changed and was reloaded from the start.",
+                                    )
+                                    .to_string(),
+                            );
+                            app.load_overview_session_agents(sid, scope, None, false, cx);
+                            return;
+                        }
+                        app.overview_session_data.agents_loading = false;
+                        app.overview_session_data.agents_loading_more = false;
+                    }
+                    Err(err) if err.is_invalid_agents_cursor() && cursor.is_some() => {
+                        app.overview_session_data.agents_loading = false;
+                        app.overview_session_data.agents_loading_more = false;
+                        app.overview_session_data.agents_error = Some(
+                            app.display_lang
+                                .text(
+                                    "페이지 위치가 유효하지 않아 처음부터 다시 확인해 주세요.",
+                                    "This page cursor is no longer valid. Reload to view the latest list.",
+                                )
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        app.overview_session_data.agents_loading = false;
+                        app.overview_session_data.agents_loading_more = false;
+                        app.overview_session_data.agents_error =
+                            Some(err.refusal_message().unwrap_or_else(|| err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn navigate_session_agent_item(
+        &mut self,
+        item: &desk_protocol::SessionAgentItem,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = item.target.as_ref().filter(|t| t.is_navigable()) else {
+            return;
+        };
+        match target.target_type.as_str() {
+            "session" => {
+                if let Some(sid) = target
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.select_session(sid.to_string(), cx);
+                }
+            }
+            "task" => {
+                if let Some(task_id) = target
+                    .task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(parent_sid) = target
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if self.active_session_id.as_deref() != Some(parent_sid) {
+                        self.select_session(parent_sid.to_string(), cx);
+                    }
+                    self.overview_session_data.selected_agent_preview = Some(item.clone());
+                    let is_pm_parent = self
+                        .pm_work_tasks_state
+                        .resolve_pm_parent_for_session(parent_sid)
+                        .is_some()
+                        || self
+                            .sessions_meta
+                            .get(parent_sid)
+                            .is_some_and(|m| m.role.eq_ignore_ascii_case("pm"));
+                    if desk_protocol::is_pm_work_tasks_available(self.capabilities.as_ref())
+                        && is_pm_parent
+                    {
+                        let conn = self.backend.connection_generation();
+                        if self.pm_work_tasks_state.connection_gen != conn {
+                            self.pm_work_tasks_state.on_connection_change(conn);
+                        }
+                        if self.pm_work_tasks_state.parent_session_id.as_deref() != Some(parent_sid)
+                        {
+                            let project_id = self
+                                .pm_work_tasks_state
+                                .session_projects
+                                .get(parent_sid)
+                                .cloned()
+                                .or_else(|| self.active_project_id.clone());
+                            let (req_conn, req_parent, req_seq) = self
+                                .pm_work_tasks_state
+                                .begin_list_load(parent_sid.to_string(), project_id);
+                            self.backend.load_pm_work_tasks(
+                                req_conn,
+                                req_parent,
+                                req_seq,
+                                self.display_lang,
+                            );
+                        }
+                        if let Some((dc, dp, dtid, dseq)) = self
+                            .pm_work_tasks_state
+                            .begin_detail_load(task_id.to_string())
+                        {
+                            self.backend.load_pm_work_task_detail(
+                                dc,
+                                dp,
+                                dtid,
+                                dseq,
+                                self.display_lang,
+                            );
+                        }
+                        self.pm_work_tasks_state.sheet_open = true;
+                    }
+                    cx.notify();
+                }
+            }
+            "teammate" => {
+                if let Some(sid) = target
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(thread_id) = target
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    if self.active_session_id.as_deref() != Some(sid) {
+                        self.select_session(sid.to_string(), cx);
+                    }
+                    self.overview_session_data.selected_agent_preview = Some(item.clone());
+                    let has_live_child = self.thread_pane.read(cx).has_subagent_child(thread_id);
+                    if has_live_child {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.open_subagent_child(thread_id);
+                            pane.subtasks_sheet_open = true;
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn open_results_artifacts_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4154,33 +5517,210 @@ impl DeskApp {
                 content = content.child(sched_box);
             }
         }
-        if in_conversation {
-            let (running_subagents, total_subagents) = self.thread_pane.read(cx).subagent_counts();
-            if total_subagents > 0 {
-                has_summary_rows = true;
-                let agents_badge = format!("{running_subagents}/{total_subagents}");
-                let agents_tone = if running_subagents > 0 {
-                    StatusTone::Running
-                } else {
-                    StatusTone::Done
-                };
-                content = content.child(
-                    render_primary_sidebar_row(
-                        "overview-agents-btn",
-                        IconName::Bots,
-                        lang.text("실행 중인 에이전트", "Running agents"),
-                        false,
-                        Some((agents_badge, agents_tone)),
+        if in_conversation
+            && desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+            && !self.overview_session_data.agents_hard_stopped
+            && let Some(sid_for_agents) = active_sid
+        {
+            has_summary_rows = true;
+            let is_en = lang == NaraDisplayLang::En;
+            let agents_resp = data_matches_session
+                .then_some(self.overview_session_data.agents.as_ref())
+                .flatten();
+            let agents_loading = data_matches_session && self.overview_session_data.agents_loading;
+            let agents_error = data_matches_session
+                .then_some(self.overview_session_data.agents_error.as_deref())
+                .flatten();
+            let (agents_badge, agents_tone) = match agents_resp {
+                Some(resp) if resp.is_counts_unobservable() => {
+                    (resp.format_summary_badge(is_en), StatusTone::Needs)
+                }
+                Some(resp) => {
+                    let counts = resp.counts.as_ref();
+                    let active = counts.map_or(0, |c| c.active);
+                    let total = counts.map_or(0, |c| c.total);
+                    let tone = if active > 0 {
+                        StatusTone::Running
+                    } else if total > 0 {
+                        StatusTone::Done
+                    } else {
+                        StatusTone::Idle
+                    };
+                    (resp.format_summary_badge(is_en), tone)
+                }
+                None if agents_loading => (
+                    lang.text("불러오는 중", "Loading").to_string(),
+                    StatusTone::Idle,
+                ),
+                None if agents_error.is_some() => (
+                    lang.text("조회 실패", "Load failed").to_string(),
+                    StatusTone::Failed,
+                ),
+                None => (
+                    lang.text("미조회", "Not checked").to_string(),
+                    StatusTone::Idle,
+                ),
+            };
+            let sid_toggle_agents = sid_for_agents.to_string();
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-agents-btn",
+                    IconName::Bots,
+                    lang.text("작업 중인 에이전트", "Active agents"),
+                    self.overview_session_data.agents_expanded,
+                    Some((agents_badge, agents_tone)),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !desk_protocol::is_session_agents_available(this.capabilities.as_ref())
+                        || this.overview_session_data.agents_hard_stopped
+                    {
+                        this.overview_session_data
+                            .invalidate_agents_for_unavailable();
+                        cx.notify();
+                        return;
+                    }
+                    this.overview_session_data.agents_expanded =
+                        !this.overview_session_data.agents_expanded;
+                    if !this.overview_session_data.agents_expanded {
+                        this.overview_session_data.invalidate_agents_requests();
+                        this.overview_session_data.selected_agent_preview = None;
+                        cx.notify();
+                    } else if this.overview_session_data.agents.is_none()
+                        || this.overview_session_data.agents_error.is_some()
+                    {
+                        this.load_overview_session_agents(
+                            sid_toggle_agents.clone(),
+                            this.overview_session_data.agents_scope,
+                            None,
+                            false,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
+                })),
+            );
+            if self.overview_session_data.agents_expanded {
+                let active_scope = self.overview_session_data.agents_scope;
+                let app_scope = cx.entity();
+                let sid_scope = sid_for_agents.to_string();
+                let app_refresh = cx.entity();
+                let sid_refresh = sid_for_agents.to_string();
+                let app_retry = cx.entity();
+                let sid_retry = sid_for_agents.to_string();
+                let app_more = cx.entity();
+                let sid_more = sid_for_agents.to_string();
+                let app_open = cx.entity();
+                let app_close_preview = cx.entity();
+                let agents_box = render_session_agents_panel_body(
+                    SessionAgentsPanelView {
+                        scope: active_scope,
+                        response: agents_resp,
+                        loading: agents_loading,
+                        loading_more: data_matches_session
+                            && self.overview_session_data.agents_loading_more,
+                        error: agents_error,
+                        notice: data_matches_session
+                            .then_some(self.overview_session_data.agents_notice.as_deref())
+                            .flatten(),
+                        selected_preview: data_matches_session
+                            .then_some(self.overview_session_data.selected_agent_preview.as_ref())
+                            .flatten(),
+                        lang,
                         palette,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.thread_pane.update(cx, |pane, cx| {
-                            pane.subtasks_sheet_open = !pane.subtasks_sheet_open;
-                            cx.notify();
-                        });
-                    })),
+                    },
+                    SessionAgentsPanelActions {
+                        on_select_scope: Some(Arc::new(move |next_scope, _, cx| {
+                            let sid = sid_scope.clone();
+                            app_scope.update(cx, |this, cx| {
+                                if !desk_protocol::is_session_agents_available(
+                                    this.capabilities.as_ref(),
+                                ) {
+                                    this.overview_session_data
+                                        .invalidate_agents_for_unavailable();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.load_overview_session_agents(sid, next_scope, None, false, cx);
+                            });
+                        })),
+                        on_refresh: Some(Arc::new(move |_, cx| {
+                            let sid = sid_refresh.clone();
+                            app_refresh.update(cx, |this, cx| {
+                                if !desk_protocol::is_session_agents_available(
+                                    this.capabilities.as_ref(),
+                                ) {
+                                    this.overview_session_data
+                                        .invalidate_agents_for_unavailable();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.overview_session_data.agents_notice = None;
+                                this.load_overview_session_agents(
+                                    sid,
+                                    this.overview_session_data.agents_scope,
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        })),
+                        on_retry: Some(Arc::new(move |_, cx| {
+                            let sid = sid_retry.clone();
+                            app_retry.update(cx, |this, cx| {
+                                if !desk_protocol::is_session_agents_available(
+                                    this.capabilities.as_ref(),
+                                ) {
+                                    this.overview_session_data
+                                        .invalidate_agents_for_unavailable();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.load_overview_session_agents(
+                                    sid,
+                                    this.overview_session_data.agents_scope,
+                                    None,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        })),
+                        on_load_more: Some(Arc::new(move |next_cur, _, cx| {
+                            let sid = sid_more.clone();
+                            app_more.update(cx, |this, cx| {
+                                if !desk_protocol::is_session_agents_available(
+                                    this.capabilities.as_ref(),
+                                ) {
+                                    this.overview_session_data
+                                        .invalidate_agents_for_unavailable();
+                                    cx.notify();
+                                    return;
+                                }
+                                this.load_overview_session_agents(
+                                    sid,
+                                    active_scope,
+                                    Some(next_cur),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        })),
+                        on_open_item: Some(Arc::new(move |item, _, cx| {
+                            app_open.update(cx, |this, cx| {
+                                this.navigate_session_agent_item(&item, cx);
+                            });
+                        })),
+                        on_close_preview: Some(Arc::new(move |_, cx| {
+                            app_close_preview.update(cx, |this, cx| {
+                                this.overview_session_data.selected_agent_preview = None;
+                                cx.notify();
+                            });
+                        })),
+                    },
                 );
+                content = content.child(agents_box);
             }
         }
         if in_conversation && data_matches_session {

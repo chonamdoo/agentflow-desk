@@ -210,6 +210,7 @@ pub enum ThreadRoleKind {
     Error,
     TodoList(Arc<TodoList>),
     CompletionCheck(Arc<desk_protocol::CompletionCheckItem>),
+    ContextHandoff(Arc<desk_protocol::SessionContextHandoffNoticeData>),
     Other,
 }
 
@@ -2615,6 +2616,8 @@ pub struct ContextHandoffHopRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextHandoffFailureRecord {
     pub target_label: String,
+    pub error_detail: Option<String>,
+    pub is_handoff: bool,
     pub retry_selection: ModelSelection,
 }
 
@@ -2847,6 +2850,8 @@ pub struct ThreadPane {
     failover_notices: SessionFailoverNotices,
     context_handoff_chains: HashMap<String, Vec<ContextHandoffHopRecord>>,
     context_handoff_failures: HashMap<String, ContextHandoffFailureRecord>,
+    context_handoff_in_flight: HashSet<String>,
+    context_handoff_allowed: bool,
     on_open_install_origin_recovery: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
@@ -3249,6 +3254,8 @@ impl ThreadPane {
             failover_notices: SessionFailoverNotices::default(),
             context_handoff_chains: HashMap::new(),
             context_handoff_failures: HashMap::new(),
+            context_handoff_in_flight: HashSet::new(),
+            context_handoff_allowed: false,
             on_open_install_origin_recovery: None,
             archive_project_id: None,
             items: Vec::new(),
@@ -5934,6 +5941,25 @@ impl ThreadPane {
         }
     }
 
+    pub fn sync_server_context_handoff(
+        &mut self,
+        session_id: &str,
+        hops: Vec<ContextHandoffHopRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        if hops.len() < 2 {
+            return;
+        }
+        let changed = self.context_handoff_chains.get(session_id) != Some(&hops);
+        if changed {
+            self.context_handoff_chains
+                .insert(session_id.to_string(), hops);
+            if self.session_id.as_deref() == Some(session_id) {
+                cx.notify();
+            }
+        }
+    }
+
     pub fn record_context_handoff_hop(
         &mut self,
         session_id: &str,
@@ -5967,6 +5993,8 @@ impl ThreadPane {
         &mut self,
         session_id: &str,
         target_label: String,
+        error_detail: Option<String>,
+        is_handoff: bool,
         retry_selection: ModelSelection,
         cx: &mut Context<Self>,
     ) {
@@ -5974,6 +6002,8 @@ impl ThreadPane {
             session_id.to_string(),
             ContextHandoffFailureRecord {
                 target_label,
+                error_detail,
+                is_handoff,
                 retry_selection,
             },
         );
@@ -5986,9 +6016,43 @@ impl ThreadPane {
         self.context_handoff_failures.remove(session_id);
     }
 
+    pub fn set_context_handoff_in_flight(
+        &mut self,
+        session_id: &str,
+        in_flight: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if in_flight {
+            self.context_handoff_in_flight
+                .insert(session_id.to_string())
+        } else {
+            self.context_handoff_in_flight.remove(session_id)
+        };
+        if changed && self.session_id.as_deref() == Some(session_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn is_context_handoff_in_flight(&self) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|sid| self.context_handoff_in_flight.contains(sid))
+    }
+
+    pub fn set_context_handoff_allowed(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        if self.context_handoff_allowed != allowed {
+            self.context_handoff_allowed = allowed;
+            if !self.model_picker_account_interactive() {
+                self.model_picker.preview_account = None;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn clear_all_context_handoffs(&mut self) {
         self.context_handoff_chains.clear();
         self.context_handoff_failures.clear();
+        self.context_handoff_in_flight.clear();
     }
 
     pub fn set_inbox_notice(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
@@ -6002,6 +6066,7 @@ impl ThreadPane {
         self.tool_approvals.clear_for_disconnect();
         self.inbox_notice = None;
         self.context_handoff_failures.clear();
+        self.context_handoff_in_flight.clear();
         self.cancel_queue_edit();
         self.clear_queue_state();
         self.wipe_session_html();
@@ -7180,6 +7245,12 @@ impl ThreadPane {
         }
     }
 
+    pub fn has_subagent_child(&self, child_thread_id: &str) -> bool {
+        self.subagents
+            .as_ref()
+            .is_some_and(|coord| coord.projection().child(child_thread_id).is_some())
+    }
+
     pub fn open_subagent_child(&mut self, child_thread_id: &str) {
         if let Some(coord) = self.subagents.as_mut() {
             coord.open_child(child_thread_id);
@@ -7573,7 +7644,7 @@ impl ThreadPane {
     }
 
     fn model_picker_account_interactive(&self) -> bool {
-        self.session_id.is_none() || self.new_task_draft
+        self.session_id.is_none() || self.new_task_draft || self.context_handoff_allowed
     }
 
     pub(crate) fn close_composer_tools(&mut self) {
@@ -7885,10 +7956,10 @@ impl ThreadPane {
                         if let Some((provider_id, account_id)) =
                             this.model_picker.preview_account.take()
                             && this.model_picker_account_interactive()
-                            && this.picker_account_options.iter().any(|opt| {
+                            && (this.picker_account_options.iter().any(|opt| {
                                 opt.provider_id.eq_ignore_ascii_case(&provider_id)
                                     && opt.account_id == account_id
-                            })
+                            }) || desk_protocol::is_host_default_account_sentinel(&account_id))
                         {
                             cx.emit(ModelPickerAccountSelected {
                                 provider_id,
@@ -10557,6 +10628,7 @@ impl ThreadPane {
         self.connected
             && self.read_only_override.is_none()
             && !self.is_compact_pending()
+            && !self.is_context_handoff_in_flight()
             && !self.start.as_ref().is_some_and(|start| start.locks_send())
             && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
@@ -10574,6 +10646,15 @@ impl ThreadPane {
                     "Past attempts are read-only."
                 } else {
                     "지난 시도는 읽기 전용이에요."
+                },
+            );
+        }
+        if self.is_context_handoff_in_flight() {
+            return Some(
+                if self.display_lang == crate::ui_components::nara::NaraDisplayLang::En {
+                    "Context handoff is in progress."
+                } else {
+                    "컨텍스트 인계를 진행하는 중이에요."
                 },
             );
         }
@@ -16943,10 +17024,15 @@ impl Render for ThreadPane {
 
         if let Some(sid) = self.session_id.clone() {
             let lang = self.display_lang;
+            let has_inline_handoff = self
+                .items
+                .iter()
+                .any(|it| matches!(it.role_kind, ThreadRoleKind::ContextHandoff(_)));
             if let Some(failure) = self.context_handoff_failures.get(&sid).cloned() {
                 let sid_cancel = sid.clone();
                 let sid_retry = sid.clone();
                 let retry_sel = failure.retry_selection.clone();
+                let in_flight = self.is_context_handoff_in_flight();
                 let actions = div()
                     .flex()
                     .items_center()
@@ -16970,30 +17056,49 @@ impl Render for ThreadPane {
                         div()
                             .id("thread-context-handoff-retry")
                             .tab_index(0)
-                            .cursor_pointer()
+                            .when(!in_flight, |el| el.cursor_pointer())
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.running))
-                            .hover(|s| s.text_color(rgb(palette.fg)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear_context_handoff_failure(&sid_retry);
-                                if let Some(cb) = this.model_picker.on_change_model.clone() {
-                                    cb(Some(sid_retry.clone()), retry_sel.clone());
-                                }
-                                cx.notify();
+                            .text_color(rgb(if in_flight {
+                                palette.fg4
+                            } else {
+                                palette.running
                             }))
+                            .when(!in_flight, |el| {
+                                el.hover(|s| s.text_color(rgb(palette.fg)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.is_context_handoff_in_flight() {
+                                            return;
+                                        }
+                                        this.clear_context_handoff_failure(&sid_retry);
+                                        if let Some(cb) = this.model_picker.on_change_model.clone()
+                                        {
+                                            cb(Some(sid_retry.clone()), retry_sel.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
                             .child(lang.text("다시 시도", "Try again")),
                     )
                     .into_any_element();
+                let state = if failure.is_handoff {
+                    crate::ui_components::nara::NaraContextHandoffState::Failed {
+                        target_label: failure.target_label,
+                        detail: failure.error_detail,
+                    }
+                } else {
+                    crate::ui_components::nara::NaraContextHandoffState::ModelSwitchFailed {
+                        target_label: failure.target_label,
+                        detail: failure.error_detail,
+                    }
+                };
                 root = root.child(
                     centered_reading_row(
                         div()
                             .id("thread-context-handoff-bar")
                             .mb(px(space::S1_5U))
                             .child(crate::ui_components::nara::nara_context_handoff(
-                                crate::ui_components::nara::NaraContextHandoffState::ModelSwitchFailed {
-                                    target_label: failure.target_label,
-                                },
+                                state,
                                 lang,
                                 palette,
                                 Some(actions),
@@ -17001,7 +17106,8 @@ impl Render for ThreadPane {
                     )
                     .flex_shrink_0(),
                 );
-            } else if let Some(chain) = self.context_handoff_chains.get(&sid)
+            } else if !has_inline_handoff
+                && let Some(chain) = self.context_handoff_chains.get(&sid)
                 && chain.len() >= 2
             {
                 let mut hops: Vec<crate::ui_components::nara::NaraContextHandoffHop> = chain
@@ -17010,10 +17116,11 @@ impl Render for ThreadPane {
                         provider_id: hop.provider_id.clone(),
                         account_badge: hop.account_badge.clone(),
                         model_label: hop.model_label.clone(),
-                        logo: Some(
-                            crate::icons::provider_mark(&hop.provider_id, component_size::ICON_SM)
-                                .into_any_element(),
-                        ),
+                        logo: Some(crate::icons::provider_mark_with_ring(
+                            &hop.provider_id,
+                            component_size::ICON_SM,
+                            palette,
+                        )),
                     })
                     .collect();
                 let target = hops.pop();
@@ -19449,6 +19556,9 @@ fn render_thread_item(
             palette,
             pane,
         ),
+        ThreadRoleKind::ContextHandoff(notice) => {
+            render_context_handoff_notice_row(ix, notice, display_lang, palette)
+        }
         ThreadRoleKind::Other => render_other_row(
             ix,
             item,
@@ -22970,6 +23080,84 @@ fn render_error_row(
     .into_any_element()
 }
 
+fn build_notice_handoff_hop(
+    hop: &desk_protocol::ContextHandoffHop,
+    palette: &ThemePalette,
+) -> crate::ui_components::nara::NaraContextHandoffHop {
+    let provider_id = hop.provider.trim().to_string();
+    let model_label = hop
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| provider_id.clone());
+    let account_badge = hop
+        .safe_account_display_name()
+        .filter(|badge| *badge != model_label.as_str())
+        .map(ToString::to_string);
+    crate::ui_components::nara::NaraContextHandoffHop {
+        logo: Some(crate::icons::provider_mark_with_ring(
+            &provider_id,
+            component_size::ICON_SM,
+            palette,
+        )),
+        provider_id,
+        account_badge,
+        model_label,
+    }
+}
+
+pub(crate) fn render_context_handoff_notice_row(
+    ix: usize,
+    notice: &desk_protocol::SessionContextHandoffNoticeData,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let sources: Vec<crate::ui_components::nara::NaraContextHandoffHop> = notice
+        .sources
+        .iter()
+        .map(|hop| build_notice_handoff_hop(hop, palette))
+        .collect();
+    let target = build_notice_handoff_hop(&notice.target, palette);
+    let note = notice
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    centered_reading_row(
+        div()
+            .id(("thread-context-handoff-notice", ix))
+            .w_full()
+            .py(px(space::S1U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(crate::ui_components::nara::nara_context_handoff(
+                crate::ui_components::nara::NaraContextHandoffState::Chain {
+                    sources,
+                    target: Some(target),
+                },
+                display_lang,
+                palette,
+                None,
+            ))
+            .when_some(note, |el, note_text| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(space::S2_5U))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(note_text),
+                )
+            }),
+    )
+    .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_other_row(
     ix: usize,
@@ -23530,6 +23718,7 @@ pub(crate) fn build_thread_working_card_data(
             | ThreadRoleKind::HookSummary
             | ThreadRoleKind::TodoList(_)
             | ThreadRoleKind::CompletionCheck(_)
+            | ThreadRoleKind::ContextHandoff(_)
             | ThreadRoleKind::Other => {}
         }
     }

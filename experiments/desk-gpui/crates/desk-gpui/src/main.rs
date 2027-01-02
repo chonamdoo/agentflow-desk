@@ -63,6 +63,9 @@ pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
 mod onboarding;
+#[cfg(feature = "test-support")]
+pub mod overview_rail;
+#[cfg(not(feature = "test-support"))]
 mod overview_rail;
 pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
@@ -2246,6 +2249,27 @@ struct SessionModelContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionHandoffGuardMeta {
+    status: desk_protocol::SessionStatus,
+    is_read_only: bool,
+    is_archived: bool,
+    is_project_archived: bool,
+    is_af_run: bool,
+}
+
+impl Default for SessionHandoffGuardMeta {
+    fn default() -> Self {
+        Self {
+            status: desk_protocol::SessionStatus::Idle,
+            is_read_only: false,
+            is_archived: false,
+            is_project_archived: false,
+            is_af_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingSessionArchiveRollback {
     prev_center_mode: CenterMode,
     prev_last_workspace_mode: CenterMode,
@@ -3556,6 +3580,8 @@ pub struct DeskApp {
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    in_flight_context_handoffs: Arc<Mutex<HashMap<String, u64>>>,
+    session_handoff_guard_slot: Arc<Mutex<HashMap<String, SessionHandoffGuardMeta>>>,
     pending_effort_patch_ids:
         Arc<Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>>,
     pending_session_autonomy_patches:
@@ -4815,6 +4841,10 @@ impl DeskApp {
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let in_flight_context_handoffs: Arc<Mutex<HashMap<String, u64>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let session_handoff_guard_slot: Arc<Mutex<HashMap<String, SessionHandoffGuardMeta>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let pending_effort_patch_ids: Arc<
             Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>,
         > = Arc::new(Mutex::new(HashMap::new()));
@@ -5041,6 +5071,8 @@ impl DeskApp {
             Arc::new(Mutex::new(Vec::new()));
         let provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>> =
             Arc::new(Mutex::new(Default::default()));
+        let pack_caps_slot: Arc<Mutex<Option<desk_protocol::Capabilities>>> =
+            Arc::new(Mutex::new(None));
 
         let quota_connection_generation = Arc::new(AtomicU64::new(0));
         let settings_document_connection = Arc::new(AtomicU64::new(u64::MAX));
@@ -5096,6 +5128,9 @@ impl DeskApp {
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
         let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let in_flight_handoffs_for_send = in_flight_context_handoffs.clone();
+        let in_flight_handoffs_for_change = in_flight_context_handoffs.clone();
+        let handoff_guard_for_change = session_handoff_guard_slot.clone();
         let pending_effort_patch_ids_for_change = pending_effort_patch_ids.clone();
         let pending_autonomy_patches_for_change = pending_session_autonomy_patches.clone();
         let pending_autonomy_patch_ids_for_change = pending_autonomy_patch_ids.clone();
@@ -5133,6 +5168,20 @@ impl DeskApp {
                             request: intent.id,
                             result: Err(thread_pane::chat_send::SendFailure::Rejected(
                                 notice.to_string(),
+                            )),
+                        });
+                        return;
+                    }
+                    if let thread_pane::chat_send::Chat::Existing(sid) = &intent.origin.chat
+                        && in_flight_handoffs_for_send
+                            .lock()
+                            .expect("in_flight_context_handoffs")
+                            .contains_key(sid.as_ref())
+                    {
+                        let _ = backend_for_send.ui_tx.try_send(BackendMsg::ChatSendFinished {
+                            request: intent.id,
+                            result: Err(thread_pane::chat_send::SendFailure::Rejected(
+                                "컨텍스트 인계가 끝난 뒤 메시지를 보내 주세요.".to_string(),
                             )),
                         });
                         return;
@@ -5468,8 +5517,114 @@ impl DeskApp {
             }));
             let explicit_override_for_change = explicit_model_override_sessions.clone();
             let pending_effort_dispatch_for_change = pane.pending_effort_dispatch_slot();
+            let caps_for_model = pack_caps_slot.clone();
+            let session_model_ctx_for_change = session_model_context_slot.clone();
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
+                    let current_provider = session_providers_for_change
+                        .lock()
+                        .expect("session_providers")
+                        .get(&sid)
+                        .cloned();
+                    let registry = provider_registry_for_model
+                        .lock()
+                        .expect("provider_registry")
+                        .clone();
+                    let (next_provider, next_account_id) = resolve_session_model_patch(
+                        &registry,
+                        current_provider.as_deref(),
+                        &selection,
+                        &provider_accounts_for_model
+                            .lock()
+                            .expect("provider_accounts"),
+                    );
+                    let current_ctx = session_model_ctx_for_change
+                        .lock()
+                        .expect("session_model_context")
+                        .get(&sid)
+                        .cloned();
+                    let fallback_patch = desk_protocol::UpdateSessionRequest {
+                        provider: next_provider.clone(),
+                        model: Some(selection.model.clone()),
+                        effort: Some(selection.effort.clone()),
+                        service_tier: Some(selection.service_tier.clone()),
+                        account_id: next_account_id.clone(),
+                        ..Default::default()
+                    };
+                    let use_context_handoff = desk_protocol::is_session_handoff_available(
+                        caps_for_model.lock().expect("pack caps").as_ref(),
+                    );
+                    let handoff_provider = next_provider
+                        .clone()
+                        .or_else(|| current_provider.clone())
+                        .or_else(|| {
+                            let norm = normalize_session_provider_id(&registry, &selection.provider);
+                            (!norm.is_empty()).then_some(norm)
+                        });
+                    let current_account_norm = desk_protocol::normalize_handoff_account_id(
+                        current_ctx.as_ref().and_then(|c| c.account_id.as_deref()),
+                    );
+                    let target_account_explicit = next_account_id.as_ref().map(|opt| opt.as_deref());
+                    let target_account_norm = match target_account_explicit {
+                        Some(explicit) => desk_protocol::normalize_handoff_account_id(explicit),
+                        None => current_account_norm.clone(),
+                    };
+                    let same_provider = current_ctx.as_ref().is_some_and(|ctx| {
+                        let curr_norm = normalize_session_provider_id(&registry, &ctx.provider);
+                        let next_norm = handoff_provider
+                            .as_deref()
+                            .map(|p| normalize_session_provider_id(&registry, p))
+                            .unwrap_or_default();
+                        !curr_norm.is_empty() && curr_norm.eq_ignore_ascii_case(&next_norm)
+                    });
+                    let same_provider_model_account = current_ctx.as_ref().is_some_and(|ctx| {
+                        same_provider
+                            && ctx.model == selection.model
+                            && current_account_norm == target_account_norm
+                    });
+                    let effort_or_tier_changed = current_ctx.as_ref().is_some_and(|ctx| {
+                        ctx.effort != selection.effort
+                            || ctx.service_tier != selection.service_tier
+                    });
+                    let handoff_target_provider = (use_context_handoff
+                        && !(same_provider_model_account && effort_or_tier_changed))
+                        .then_some(handoff_provider)
+                        .flatten();
+                    if handoff_target_provider.is_some() {
+                        let guard_meta = handoff_guard_for_change
+                            .lock()
+                            .expect("session_handoff_guard")
+                            .get(&sid)
+                            .cloned()
+                            .unwrap_or_default();
+                        let already_in_flight = in_flight_handoffs_for_change
+                            .lock()
+                            .expect("in_flight_context_handoffs")
+                            .contains_key(&sid);
+                        let caps_snapshot = caps_for_model.lock().expect("pack caps").clone();
+                        let connected = backend_for_model.current_desk_client().is_some()
+                            && !backend_for_model.is_session_revoked();
+                        if let Err(reason) = desk_protocol::check_context_handoff_guard(
+                            desk_protocol::ContextHandoffGuardInput {
+                                capabilities: caps_snapshot.as_ref(),
+                                connected,
+                                is_read_only: guard_meta.is_read_only,
+                                is_session_archived: guard_meta.is_archived,
+                                is_project_archived: guard_meta.is_project_archived,
+                                is_af_run: guard_meta.is_af_run,
+                                status: guard_meta.status,
+                                in_flight: already_in_flight,
+                            },
+                        ) {
+                            let _ = backend_for_model.ui_tx.try_send(
+                                BackendMsg::SessionContextHandoffBlocked {
+                                    session_id: sid,
+                                    reason,
+                                },
+                            );
+                            return;
+                        }
+                    }
                     let was_explicit_override = !explicit_override_for_change
                         .lock()
                         .expect("explicit_model_override")
@@ -5495,41 +5650,54 @@ impl DeskApp {
                             effort_dispatch,
                         );
                     }
-                    let mut providers_guard = session_providers_for_change
-                        .lock()
-                        .expect("session_providers");
-                    let current_provider = providers_guard.get(&sid).cloned();
-                    let registry = provider_registry_for_model
-                        .lock()
-                        .expect("provider_registry")
-                        .clone();
-                    let (next_provider, next_account_id) = resolve_session_model_patch(
-                        &registry,
-                        current_provider.as_deref(),
-                        &selection,
-                        &provider_accounts_for_model
-                            .lock()
-                            .expect("provider_accounts"),
-                    );
                     if let Some(ref np) = next_provider {
-                        providers_guard.insert(sid.clone(), np.clone());
+                        session_providers_for_change
+                            .lock()
+                            .expect("session_providers")
+                            .insert(sid.clone(), np.clone());
                     }
-                    drop(providers_guard);
-                    backend_for_model.update_session_model(
-                        model_connection.load(Ordering::Acquire),
-                        sid,
-                        patch_gen,
-                        desk_protocol::UpdateSessionRequest {
-                            provider: next_provider,
-                            model: Some(selection.model),
-                            effort: Some(selection.effort),
-                            service_tier: Some(selection.service_tier),
-                            account_id: next_account_id,
-                            ..Default::default()
-                        },
-                        None,
-                        registry,
-                    );
+                    if let Some(hp) = handoff_target_provider {
+                        let account_id_field =
+                            desk_protocol::SessionContextHandoffRequest::resolve_account_id_field(
+                                same_provider,
+                                current_ctx.as_ref().and_then(|c| c.account_id.as_deref()),
+                                target_account_explicit,
+                            );
+                        in_flight_handoffs_for_change
+                            .lock()
+                            .expect("in_flight_context_handoffs")
+                            .insert(sid.clone(), patch_gen);
+                        let _ = backend_for_model.ui_tx.try_send(
+                            BackendMsg::SessionContextHandoffStarted {
+                                session_id: sid.clone(),
+                                patch_gen,
+                            },
+                        );
+                        backend_for_model.handoff_session_context(
+                            model_connection.load(Ordering::Acquire),
+                            sid,
+                            patch_gen,
+                            desk_protocol::SessionContextHandoffRequest {
+                                provider: Some(hp),
+                                model: selection.model,
+                                account_id: account_id_field,
+                                effort: selection.effort,
+                                note: None,
+                            },
+                            fallback_patch,
+                            effort_or_tier_changed,
+                            registry,
+                        );
+                    } else {
+                        backend_for_model.update_session_model(
+                            model_connection.load(Ordering::Acquire),
+                            sid,
+                            patch_gen,
+                            fallback_patch,
+                            None,
+                            registry,
+                        );
+                    }
                 } else {
                     *draft_model_for_change.lock().expect("draft_model") = Some(selection.clone());
                     if let Some(pid) = draft_project_for_change
@@ -5755,11 +5923,10 @@ impl DeskApp {
         cx.subscribe(
             &thread_pane,
             |this, _, ev: &thread_pane::ModelPickerAccountSelected, cx| {
-                if this.active_session_id.is_some() && !this.new_task_draft_mode {
-                    return;
-                }
                 let norm_provider = this.provider_registry.normalize_or_raw(&ev.provider_id);
-                let valid = this.provider_accounts_state.accounts.iter().any(|item| {
+                let is_host_sentinel =
+                    desk_protocol::is_host_default_account_sentinel(&ev.account_id);
+                let valid_registered = this.provider_accounts_state.accounts.iter().any(|item| {
                     item.account.id == ev.account_id
                         && item.account.enabled
                         && item.account.archived_at.is_none()
@@ -5768,7 +5935,25 @@ impl DeskApp {
                             .normalize_or_raw(&item.account.provider_kind)
                             .eq_ignore_ascii_case(&norm_provider)
                 });
-                if !valid {
+                if let Some(sid) = this.active_session_id.clone()
+                    && !this.new_task_draft_mode
+                {
+                    if !valid_registered && !is_host_sentinel {
+                        return;
+                    }
+                    this.dispatch_in_thread_account_handoff(
+                        sid,
+                        norm_provider,
+                        if is_host_sentinel {
+                            None
+                        } else {
+                            Some(ev.account_id.clone())
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                if !valid_registered {
                     return;
                 }
                 let scope_project_id = if this.center_mode == CenterMode::Project {
@@ -6811,8 +6996,6 @@ impl DeskApp {
         let backend_for_commit_import = backend.clone();
         let backend_for_create_approval = backend.clone();
         let backend_for_approve_commit = backend.clone();
-        let pack_caps_slot: Arc<Mutex<Option<desk_protocol::Capabilities>>> =
-            Arc::new(Mutex::new(None));
         let pack_caps_for_create = pack_caps_slot.clone();
         let pack_caps_for_approve = pack_caps_slot.clone();
         let add_bot_close_tx = backend.ui_tx.clone();
@@ -7678,6 +7861,8 @@ impl DeskApp {
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
+            in_flight_context_handoffs,
+            session_handoff_guard_slot,
             pending_effort_patch_ids,
             pending_session_autonomy_patches,
             pending_autonomy_patch_ids,
@@ -10744,13 +10929,43 @@ impl DeskApp {
             active_account_label,
             can_switch_account_new_session,
             active_account_indicator,
-            picker_accounts,
+            mut picker_accounts,
         ) = self.resolve_thread_active_account_indicator(selection.as_ref());
+        let context_handoff_allowed = self
+            .active_session_id
+            .as_deref()
+            .filter(|_| !self.new_task_draft_mode)
+            .is_some_and(|sid| self.check_session_context_handoff_guard(sid).is_ok());
+        if context_handoff_allowed
+            && let Some(active_sid) = self.active_session_id.as_deref()
+            && let Some(meta) = self.sessions_meta.get(active_sid)
+            && desk_protocol::normalize_handoff_account_id(meta.account_id.as_deref()).is_some()
+        {
+            let norm_prov = self.provider_registry.normalize_or_raw(&meta.provider);
+            let host_id = format!("host:{norm_prov}");
+            if !picker_accounts
+                .iter()
+                .any(|opt| opt.provider_id == norm_prov && opt.account_id == host_id)
+            {
+                picker_accounts.push(crate::model_picker::PickerAccountOption {
+                    provider_id: norm_prov,
+                    account_id: host_id,
+                    alias: self
+                        .display_lang
+                        .text("서버 기본 로그인", "Server default login")
+                        .to_string(),
+                    badge: "@".to_string(),
+                    is_current: false,
+                    is_multi: true,
+                });
+            }
+        }
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(scope, catalog, selection, false, cx);
             pane.set_model_picker_resolved(Some(resolved), cx);
             pane.set_auth_needed_providers(auth_needed, cx);
+            pane.set_context_handoff_allowed(context_handoff_allowed, cx);
             pane.set_active_account_indicator(
                 active_account_label,
                 can_switch_account_new_session,
@@ -13371,6 +13586,12 @@ impl DeskApp {
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
+            self.overview_session_data
+                .invalidate_agents_for_unavailable();
+            self.in_flight_context_handoffs
+                .lock()
+                .expect("in_flight_context_handoffs")
+                .clear();
             self.pm_work_tasks_state.on_connection_change(generation);
             self.pm_work_question_drafts =
                 crate::session_question_card::SessionQuestionDraftStore::default();
@@ -20746,6 +20967,7 @@ impl DeskApp {
                 host_login_in_use,
                 idle,
             } => {
+                self.finish_context_handoff_in_flight(&session_id, patch_gen, cx);
                 let patch = ConfirmedSessionModelPatch {
                     session_id: &session_id,
                     patch_gen,
@@ -20865,6 +21087,174 @@ impl DeskApp {
                     self.refresh_thread_slash_commands(cx);
                 }
             }
+            BackendMsg::SessionContextHandoffStarted {
+                session_id,
+                patch_gen,
+            } => {
+                let still_in_flight = self
+                    .in_flight_context_handoffs
+                    .lock()
+                    .expect("in_flight_context_handoffs")
+                    .get(&session_id)
+                    .copied()
+                    == Some(patch_gen);
+                if still_in_flight {
+                    let sid = session_id.clone();
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_context_handoff_in_flight(&sid, true, cx);
+                    });
+                }
+            }
+            BackendMsg::SessionContextHandoffBlocked { session_id, reason } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let is_en = self.display_lang == ui_components::nara::NaraDisplayLang::En;
+                    let msg = reason.message(is_en).to_string();
+                    let is_read_only =
+                        matches!(reason, desk_protocol::ContextHandoffBlockReason::ReadOnly);
+                    self.sync_thread_model_picker(cx);
+                    self.thread_pane.update(cx, |pane, cx| {
+                        if is_read_only {
+                            pane.model_picker_permission_error = Some(msg);
+                        } else {
+                            pane.error_message = Some(msg);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::SessionContextHandedOff {
+                connection: _,
+                session_id,
+                patch_gen,
+                session,
+                context_handoff,
+            } => {
+                self.finish_context_handoff_in_flight(&session_id, patch_gen, cx);
+                let host_login_in_use = (session.account_id.is_none()
+                    && session.host_login_in_use == Some(true))
+                .then_some(true);
+                let idle = session.status == desk_protocol::SessionStatus::Idle;
+                let patch = ConfirmedSessionModelPatch {
+                    session_id: &session_id,
+                    patch_gen,
+                    provider: &session.provider,
+                    model: session.model.clone(),
+                    effort: session.effort.clone(),
+                    service_tier: session.service_tier.clone(),
+                    account_id: session.account_id.clone(),
+                    host_login_in_use,
+                };
+                let (matched, has_newer_pending) = {
+                    let mut pending_guard = self
+                        .pending_session_model_patches
+                        .lock()
+                        .expect("pending_model_patches");
+                    let mut providers_guard = self
+                        .session_providers_slot
+                        .lock()
+                        .expect("session_providers");
+                    let matched = apply_session_model_patch_confirmed(
+                        &self.provider_registry,
+                        &mut pending_guard,
+                        &mut self.sessions_meta,
+                        &mut providers_guard,
+                        patch.clone(),
+                    );
+                    (matched, pending_guard.contains_key(&session_id))
+                };
+                if !has_newer_pending {
+                    self.host_login_unconfirmed.remove(&session_id);
+                }
+                let matched_autonomy = {
+                    let mut pending_autonomy_guard = self
+                        .pending_session_autonomy_patches
+                        .lock()
+                        .expect("pending_autonomy_patches");
+                    apply_session_autonomy_patch_confirmed(
+                        &mut pending_autonomy_guard,
+                        &session_id,
+                        patch_gen,
+                    )
+                };
+                let is_autonomy_patch = {
+                    let mut pending_autonomy_ids_guard = self
+                        .pending_autonomy_patch_ids
+                        .lock()
+                        .expect("pending_autonomy_patch_ids");
+                    finish_autonomy_patch_id(
+                        matched_autonomy,
+                        &mut pending_autonomy_ids_guard,
+                        &session_id,
+                        patch_gen,
+                    )
+                };
+                if let Some(meta) = self.sessions_meta.get(&session_id) {
+                    self.session_model_context_slot
+                        .lock()
+                        .expect("session_model_context")
+                        .insert(
+                            session_id.clone(),
+                            SessionModelContext {
+                                provider: meta.provider.clone(),
+                                model: meta.model.clone(),
+                                effort: meta.effort.clone(),
+                                service_tier: meta.service_tier.clone(),
+                                account_id: meta.account_id.clone(),
+                            },
+                        );
+                }
+                let hops = self.build_server_handoff_hops(&context_handoff);
+                let sid_handoff = session_id.clone();
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.clear_context_handoff_failure(&sid_handoff);
+                    pane.sync_server_context_handoff(&sid_handoff, hops, cx);
+                });
+                let switched = self.resolve_limit_switch_patch(&patch, matched, idle, cx);
+                if matched && !switched {
+                    let is_orchestrator = self
+                        .session_roles_slot
+                        .lock()
+                        .expect("session_roles")
+                        .get(&session_id)
+                        .is_some_and(|role| role == "orchestrator");
+                    if is_orchestrator {
+                        let norm_provider = normalize_session_provider_id(
+                            &self.provider_registry,
+                            &session.provider,
+                        );
+                        if !norm_provider.is_empty() {
+                            self.backend.update_role_provider_defaults(
+                                "orchestrator",
+                                norm_provider,
+                                patch.model,
+                                patch.effort,
+                            );
+                        }
+                    }
+                }
+                let confirmed_effort = {
+                    let mut effort_guard = self
+                        .pending_effort_patch_ids
+                        .lock()
+                        .expect("pending_effort_patch_ids");
+                    confirm_session_model_effort_patch(
+                        &mut effort_guard,
+                        &session_id,
+                        patch_gen,
+                        !is_autonomy_patch,
+                    )
+                };
+                if let Some((effort_target, effort_req_id, _)) = confirmed_effort {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_effort_patch_response(&effort_target, effort_req_id, true, cx);
+                    });
+                }
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
+                    self.request_active_thread_refresh();
+                }
+            }
             BackendMsg::SessionModelPatchFailed {
                 connection: _,
                 session_id,
@@ -20873,6 +21263,7 @@ impl DeskApp {
                 install_origin_unknown,
                 is_read_only,
             } => {
+                self.finish_context_handoff_in_flight(&session_id, patch_gen, cx);
                 let (matched, restored_provider, failed_selection) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
@@ -20992,6 +21383,8 @@ impl DeskApp {
                             self.build_handoff_hop_record(&sel.provider, sel.model.as_deref(), None)
                                 .model_label
                         });
+                        let is_handoff =
+                            desk_protocol::is_session_handoff_available(self.capabilities.as_ref());
                         let sid_fail = session_id.clone();
                         self.thread_pane.update(cx, |pane, cx| {
                             if let (Some(sel), Some(target_label)) =
@@ -21000,6 +21393,8 @@ impl DeskApp {
                                 pane.record_context_handoff_failure(
                                     &sid_fail,
                                     target_label,
+                                    Some(message.clone()),
+                                    is_handoff,
                                     sel,
                                     cx,
                                 );
@@ -21711,6 +22106,23 @@ impl DeskApp {
                         }
                     }
                     cx.notify();
+                }
+            }
+            BackendMsg::SessionAgentsRealtime(ev) => {
+                if desk_protocol::is_session_agents_available(self.capabilities.as_ref())
+                    && !self.overview_session_data.agents_hard_stopped
+                    && self.active_session_id.as_deref() == Some(ev.session_id.as_str())
+                    && self
+                        .overview_session_data
+                        .record_agents_ws_revision(&ev.session_id, &ev.revision)
+                {
+                    self.load_overview_session_agents(
+                        ev.session_id,
+                        self.overview_session_data.agents_scope,
+                        None,
+                        false,
+                        cx,
+                    );
                 }
             }
             BackendMsg::SessionScheduleMutationFinished {
@@ -24950,6 +25362,10 @@ impl DeskApp {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
             *self.pack_caps_slot.lock().expect("pack caps") = snap_caps.clone();
+            if !desk_protocol::is_session_agents_available(snap_caps.as_ref()) {
+                self.overview_session_data
+                    .invalidate_agents_for_unavailable();
+            }
             self.automations_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
@@ -25059,8 +25475,47 @@ impl DeskApp {
                 }
             }
             let active_conn = self.backend.connection_generation();
+            let archived_project_ids_snap: HashSet<&str> = snap
+                .projects
+                .iter()
+                .filter(|p| {
+                    p.archived_at
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+            let mut handoff_guard_map = HashMap::new();
             let mut conversations = Vec::new();
+            let mut server_handoffs = Vec::new();
             for s in &snap.sessions {
+                let is_ro_fork = s
+                    .forked_from
+                    .as_ref()
+                    .and_then(|f| f.kind.as_deref())
+                    .is_some_and(|k| matches!(k, "side_chat" | "review"));
+                let is_sess_archived = s
+                    .archived_at
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let is_proj_archived = s
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|pid| archived_project_ids_snap.contains(pid));
+                let is_af_run = s.af_run.as_deref().is_some_and(|r| !r.trim().is_empty());
+                handoff_guard_map.insert(
+                    s.id.clone(),
+                    SessionHandoffGuardMeta {
+                        status: s.status,
+                        is_read_only: is_ro_fork,
+                        is_archived: is_sess_archived,
+                        is_project_archived: is_proj_archived,
+                        is_af_run,
+                    },
+                );
+                if let Some(ch) = s.context_handoff.as_ref() {
+                    server_handoffs.push((s.id.clone(), self.build_server_handoff_hops(ch)));
+                }
                 if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
                     side_chat_sessions.insert(s.id.clone());
                     if let Some(pid) = s
@@ -25127,6 +25582,17 @@ impl DeskApp {
                     project_id: s.project_id.clone(),
                     updated_at: s.updated_at.clone(),
                     pinned_at: effective_pinned_at,
+                });
+            }
+            *self
+                .session_handoff_guard_slot
+                .lock()
+                .expect("session_handoff_guard") = handoff_guard_map;
+            if !server_handoffs.is_empty() {
+                self.thread_pane.update(cx, |pane, cx| {
+                    for (sid, hops) in server_handoffs {
+                        pane.sync_server_context_handoff(&sid, hops, cx);
+                    }
                 });
             }
             if let Some(save) = self.previous_problems.remember(conversations.into_iter()) {
@@ -25787,6 +26253,10 @@ impl DeskApp {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         *self.pack_caps_slot.lock().expect("pack caps") = caps_for_panes.clone();
+        if !desk_protocol::is_session_agents_available(caps_for_panes.as_ref()) {
+            self.overview_session_data
+                .invalidate_agents_for_unavailable();
+        }
         self.automations_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
@@ -27217,6 +27687,224 @@ impl DeskApp {
             account_badge,
             model_label,
         }
+    }
+
+    fn finish_context_handoff_in_flight(
+        &mut self,
+        session_id: &str,
+        patch_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let cleared = {
+            let mut guard = self
+                .in_flight_context_handoffs
+                .lock()
+                .expect("in_flight_context_handoffs");
+            if guard.get(session_id).copied() == Some(patch_gen) {
+                guard.remove(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            let sid = session_id.to_string();
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.set_context_handoff_in_flight(&sid, false, cx);
+            });
+        }
+    }
+
+    fn check_session_context_handoff_guard(
+        &self,
+        session_id: &str,
+    ) -> Result<(), desk_protocol::ContextHandoffBlockReason> {
+        let guard_meta = self
+            .session_handoff_guard_slot
+            .lock()
+            .expect("session_handoff_guard")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let in_flight = self
+            .in_flight_context_handoffs
+            .lock()
+            .expect("in_flight_context_handoffs")
+            .contains_key(session_id);
+        let connected = self.surface_state.connection.connected
+            && self.backend.current_desk_client().is_some()
+            && !self.backend.is_session_revoked();
+        let is_read_only = guard_meta.is_read_only
+            || self.side_chat_sessions.contains(session_id)
+            || self.pm_work_tasks_state.is_past_attempt_session(session_id);
+        desk_protocol::check_context_handoff_guard(desk_protocol::ContextHandoffGuardInput {
+            capabilities: self.capabilities.as_ref(),
+            connected,
+            is_read_only,
+            is_session_archived: guard_meta.is_archived,
+            is_project_archived: guard_meta.is_project_archived,
+            is_af_run: guard_meta.is_af_run,
+            status: guard_meta.status,
+            in_flight,
+        })
+    }
+
+    fn dispatch_in_thread_account_handoff(
+        &mut self,
+        sid: String,
+        target_provider: String,
+        target_account_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_meta = self.sessions_meta.get(&sid).cloned();
+        let current_provider = current_meta
+            .as_ref()
+            .map(|m| self.provider_registry.normalize_or_raw(&m.provider))
+            .unwrap_or_default();
+        let same_provider =
+            !current_provider.is_empty() && current_provider.eq_ignore_ascii_case(&target_provider);
+        let current_account_raw = current_meta.as_ref().and_then(|m| m.account_id.as_deref());
+        let current_account_norm = desk_protocol::normalize_handoff_account_id(current_account_raw);
+        let target_account_norm =
+            desk_protocol::normalize_handoff_account_id(target_account_id.as_deref());
+        if same_provider && current_account_norm == target_account_norm {
+            return;
+        }
+        let patch_gen = self.session_model_patch_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let next_model = same_provider
+            .then(|| current_meta.as_ref().and_then(|m| m.model.clone()))
+            .flatten();
+        let next_effort = same_provider
+            .then(|| current_meta.as_ref().and_then(|m| m.effort.clone()))
+            .flatten();
+        let next_service_tier = same_provider
+            .then(|| current_meta.as_ref().and_then(|m| m.service_tier.clone()))
+            .flatten();
+        let selection = ModelSelection {
+            provider: target_provider.clone(),
+            model: next_model.clone(),
+            effort: next_effort.clone(),
+            service_tier: next_service_tier.clone(),
+        };
+        if let Err(block_reason) = self.check_session_context_handoff_guard(&sid) {
+            let msg = block_reason
+                .message(self.display_lang == ui_components::nara::NaraDisplayLang::En)
+                .to_string();
+            let is_read_only = matches!(
+                block_reason,
+                desk_protocol::ContextHandoffBlockReason::ReadOnly
+            );
+            let is_in_flight = matches!(
+                block_reason,
+                desk_protocol::ContextHandoffBlockReason::InFlight
+            );
+            let target_label = self
+                .build_handoff_hop_record(&target_provider, next_model.as_deref(), None)
+                .model_label;
+            let sid_fail = sid.clone();
+            self.sync_thread_model_picker(cx);
+            self.thread_pane.update(cx, |pane, cx| {
+                if !is_read_only && !is_in_flight {
+                    pane.record_context_handoff_failure(
+                        &sid_fail,
+                        target_label,
+                        Some(msg.clone()),
+                        true,
+                        selection,
+                        cx,
+                    );
+                }
+                if is_read_only {
+                    pane.model_picker_permission_error = Some(msg);
+                } else {
+                    pane.error_message = Some(msg);
+                }
+                cx.notify();
+            });
+            return;
+        }
+        self.pending_session_model_patches
+            .lock()
+            .expect("pending_model_patches")
+            .insert(sid.clone(), (patch_gen, selection));
+        self.in_flight_context_handoffs
+            .lock()
+            .expect("in_flight_context_handoffs")
+            .insert(sid.clone(), patch_gen);
+        let sid_flight = sid.clone();
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_context_handoff_in_flight(&sid_flight, true, cx);
+        });
+        let account_id_field =
+            desk_protocol::SessionContextHandoffRequest::resolve_account_id_field(
+                same_provider,
+                current_account_raw,
+                Some(target_account_id.as_deref()),
+            );
+        let fallback_patch = desk_protocol::UpdateSessionRequest {
+            provider: (!same_provider).then(|| target_provider.clone()),
+            model: Some(next_model.clone()),
+            effort: Some(next_effort.clone()),
+            service_tier: Some(next_service_tier.clone()),
+            account_id: account_id_field.clone(),
+            ..Default::default()
+        };
+        self.backend.handoff_session_context(
+            self.backend.connection_generation(),
+            sid,
+            patch_gen,
+            desk_protocol::SessionContextHandoffRequest {
+                provider: Some(target_provider),
+                model: next_model,
+                account_id: account_id_field,
+                effort: next_effort,
+                note: None,
+            },
+            fallback_patch,
+            false,
+            self.provider_registry.clone(),
+        );
+    }
+
+    fn build_server_handoff_hops(
+        &self,
+        handoff: &desk_protocol::SessionContextHandoff,
+    ) -> Vec<thread_pane::ContextHandoffHopRecord> {
+        handoff
+            .sources
+            .iter()
+            .chain(std::iter::once(&handoff.target))
+            .map(|hop| {
+                let norm_provider =
+                    normalize_session_provider_id(&self.provider_registry, &hop.provider);
+                let provider_key = if norm_provider.is_empty() {
+                    hop.provider.trim().to_string()
+                } else {
+                    norm_provider
+                };
+                let model_label = hop
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        self.provider_registry
+                            .resolve(&provider_key)
+                            .map(|d| d.display_name.clone())
+                            .unwrap_or_else(|| provider_key.clone())
+                    });
+                let account_badge = hop
+                    .safe_account_display_name()
+                    .filter(|b| *b != model_label.as_str())
+                    .map(ToString::to_string);
+                thread_pane::ContextHandoffHopRecord {
+                    provider_id: provider_key,
+                    account_badge,
+                    model_label,
+                }
+            })
+            .collect()
     }
 
     fn open_install_origin_recovery_modal(&mut self, cx: &mut Context<Self>) {
@@ -41754,6 +42442,7 @@ mod tests {
                 runner_id: None,
                 root_thread_id: None,
                 forked_from: None,
+                context_handoff: None,
                 archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
                 pinned_at: None,
                 af_run: None,

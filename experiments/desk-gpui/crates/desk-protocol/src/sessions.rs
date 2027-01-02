@@ -99,6 +99,337 @@ pub struct StartSessionRequest {
     pub pinned_skills: Vec<String>,
 }
 
+pub const CONTEXT_HANDOFF_NOTICE_CODE: &str = "context_handoff";
+
+pub fn is_host_default_account_sentinel(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "default" || lower.starts_with("host:") || lower.starts_with("default:")
+}
+
+pub fn normalize_handoff_account_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || is_host_default_account_sentinel(trimmed) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn is_session_status_blocking_handoff(status: crate::types::SessionStatus) -> bool {
+    matches!(
+        status,
+        crate::types::SessionStatus::Queued
+            | crate::types::SessionStatus::Starting
+            | crate::types::SessionStatus::Running
+            | crate::types::SessionStatus::Waiting
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextHandoffBlockReason {
+    CapabilityUnavailable,
+    Offline,
+    InFlight,
+    ReadOnly,
+    SessionArchived,
+    ProjectArchived,
+    AfSessionUnsupported,
+    TurnRunning,
+}
+
+impl ContextHandoffBlockReason {
+    pub const fn message(self, is_en: bool) -> &'static str {
+        match (self, is_en) {
+            (Self::CapabilityUnavailable, false) => {
+                "이 서버에서는 컨텍스트 인계 기능을 사용할 수 없어요."
+            }
+            (Self::CapabilityUnavailable, true) => {
+                "Context handoff is not available on this server."
+            }
+            (Self::Offline, false) => "서버에 연결된 뒤 컨텍스트를 인계해 주세요.",
+            (Self::Offline, true) => "Connect to the server before handing off context.",
+            (Self::InFlight, false) => "컨텍스트 인계를 진행하는 중이에요.",
+            (Self::InFlight, true) => "A context handoff is already in progress.",
+            (Self::ReadOnly, false) => "읽기 전용 대화에서는 컨텍스트를 인계할 수 없어요.",
+            (Self::ReadOnly, true) => "Read-only sessions cannot perform context handoff.",
+            (Self::SessionArchived, false) => "보관된 대화에서는 컨텍스트를 인계할 수 없어요.",
+            (Self::SessionArchived, true) => "Archived sessions cannot perform context handoff.",
+            (Self::ProjectArchived, false) => "보관된 프로젝트에서는 컨텍스트를 인계할 수 없어요.",
+            (Self::ProjectArchived, true) => "Archived projects cannot perform context handoff.",
+            (Self::AfSessionUnsupported, false) => {
+                "자동 검증이 관리하는 대화에서는 컨텍스트를 인계할 수 없어요."
+            }
+            (Self::AfSessionUnsupported, true) => {
+                "Managed coding runs do not support in-thread context handoff."
+            }
+            (Self::TurnRunning, false) => {
+                "응답이 진행 중이라 지금 인계할 수 없어요. 응답이 끝난 뒤 다시 시도해 주세요."
+            }
+            (Self::TurnRunning, true) => {
+                "Wait for the active turn to finish before handing off context."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextHandoffGuardInput<'a> {
+    pub capabilities: Option<&'a crate::types::Capabilities>,
+    pub connected: bool,
+    pub is_read_only: bool,
+    pub is_session_archived: bool,
+    pub is_project_archived: bool,
+    pub is_af_run: bool,
+    pub status: crate::types::SessionStatus,
+    pub in_flight: bool,
+}
+
+impl Default for ContextHandoffGuardInput<'_> {
+    fn default() -> Self {
+        Self {
+            capabilities: None,
+            connected: false,
+            is_read_only: false,
+            is_session_archived: false,
+            is_project_archived: false,
+            is_af_run: false,
+            status: crate::types::SessionStatus::Idle,
+            in_flight: false,
+        }
+    }
+}
+
+pub fn check_context_handoff_guard(
+    input: ContextHandoffGuardInput<'_>,
+) -> Result<(), ContextHandoffBlockReason> {
+    if !is_session_handoff_available(input.capabilities) {
+        return Err(ContextHandoffBlockReason::CapabilityUnavailable);
+    }
+    if !input.connected {
+        return Err(ContextHandoffBlockReason::Offline);
+    }
+    if input.in_flight {
+        return Err(ContextHandoffBlockReason::InFlight);
+    }
+    if input.is_read_only {
+        return Err(ContextHandoffBlockReason::ReadOnly);
+    }
+    if input.is_session_archived {
+        return Err(ContextHandoffBlockReason::SessionArchived);
+    }
+    if input.is_project_archived {
+        return Err(ContextHandoffBlockReason::ProjectArchived);
+    }
+    if input.is_af_run {
+        return Err(ContextHandoffBlockReason::AfSessionUnsupported);
+    }
+    if is_session_status_blocking_handoff(input.status) {
+        return Err(ContextHandoffBlockReason::TurnRunning);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextHandoffHop {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_display_name: Option<String>,
+    #[serde(default)]
+    pub switched_at: String,
+}
+
+impl ContextHandoffHop {
+    pub fn safe_account_display_name(&self) -> Option<&str> {
+        let name = self
+            .account_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if is_host_default_account_sentinel(name) {
+            return None;
+        }
+        if self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|raw| !raw.is_empty() && raw == name)
+        {
+            return None;
+        }
+        Some(name)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextHandoff {
+    #[serde(default)]
+    pub seq_index: u64,
+    #[serde(default)]
+    pub sources: Vec<ContextHandoffHop>,
+    pub target: ContextHandoffHop,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextHandoffNoticeData {
+    #[serde(default)]
+    pub seq_index: u64,
+    #[serde(default)]
+    pub sources: Vec<ContextHandoffHop>,
+    pub target: ContextHandoffHop,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub fn parse_context_handoff_notice(
+    notice: &crate::transcript::NoticeItemFields,
+) -> Option<SessionContextHandoffNoticeData> {
+    if notice.code.as_deref() != Some(CONTEXT_HANDOFF_NOTICE_CODE) {
+        return None;
+    }
+    let data = notice.data.as_ref()?;
+    let parsed: SessionContextHandoffNoticeData = serde_json::from_value(data.clone()).ok()?;
+    if parsed.sources.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextHandoffRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::bots::deserialize_double_option"
+    )]
+    pub account_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl SessionContextHandoffRequest {
+    pub fn resolve_account_id_field(
+        same_provider: bool,
+        current_account_id: Option<&str>,
+        target_account_id: Option<Option<&str>>,
+    ) -> Option<Option<String>> {
+        let Some(explicit_target) = target_account_id else {
+            return None;
+        };
+        let normalized_target = normalize_handoff_account_id(explicit_target);
+        let normalized_current = normalize_handoff_account_id(current_account_id);
+        let explicit_host = explicit_target.is_none()
+            || explicit_target.is_some_and(is_host_default_account_sentinel);
+        match normalized_target {
+            Some(id) => Some(Some(id)),
+            None if explicit_host || (same_provider && normalized_current.is_some()) => Some(None),
+            None => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextHandoffResponse {
+    pub session: crate::types::Session,
+    pub context_handoff: SessionContextHandoff,
+    #[serde(default)]
+    pub item: Option<Value>,
+}
+
+pub fn is_session_handoff_available(caps: Option<&crate::types::Capabilities>) -> bool {
+    crate::types::is_capability_available(caps, crate::types::CapabilityId::SessionsHandoff)
+}
+
+pub fn format_context_handoff_error_ko(err: &crate::error::DeskError) -> String {
+    if err.is_unauthorized() {
+        return "인증이 만료되었어요. 다시 연결한 뒤 시도해 주세요.".to_string();
+    }
+    match err.api_error_code().as_deref() {
+        Some("handoff_no_change") => {
+            "지금 사용 중인 프로바이더·모델·계정과 같아 전환할 내용이 없어요.".to_string()
+        }
+        Some("secret_detected") => {
+            "인계 메모에 비밀 값이 포함되어 저장하지 못했어요. 민감한 내용을 지우고 다시 시도해 주세요."
+                .to_string()
+        }
+        Some("account_provider_mismatch") => {
+            "선택한 계정이 대상 프로바이더와 일치하지 않아요.".to_string()
+        }
+        Some("mobile_account_switch_forbidden") => {
+            "모바일·원격 기기에서는 대화 중 계정이나 프로바이더를 바꿀 수 없어요.".to_string()
+        }
+        Some("session_archived") => "보관된 대화에서는 컨텍스트를 인계할 수 없어요.".to_string(),
+        Some("project_archived") => {
+            "보관된 프로젝트에서는 컨텍스트를 인계할 수 없어요.".to_string()
+        }
+        Some("turn_running") => {
+            "응답이 진행 중이라 지금 인계할 수 없어요. 응답이 끝난 뒤 다시 시도해 주세요."
+                .to_string()
+        }
+        Some("session_read_only") => {
+            "읽기 전용 대화에서는 컨텍스트를 인계할 수 없어요.".to_string()
+        }
+        Some("af_session_unsupported") => {
+            "자동 검증이 관리하는 대화에서는 컨텍스트를 인계할 수 없어요.".to_string()
+        }
+        Some("provider_disabled") => {
+            "선택한 프로바이더가 비활성화되어 있어 인계할 수 없어요.".to_string()
+        }
+        Some("provider_update_in_progress") => {
+            "선택한 프로바이더가 업데이트 중이에요. 잠시 뒤 다시 시도해 주세요.".to_string()
+        }
+        Some("unknown_provider") => "지원하지 않는 프로바이더예요.".to_string(),
+        Some("invalid_request") => {
+            "인계 요청 값이 올바르지 않아요. 입력을 확인해 주세요.".to_string()
+        }
+        Some("provider_account_not_found") => {
+            "선택한 계정을 찾지 못했어요. 계정 목록을 새로고침해 주세요.".to_string()
+        }
+        Some("account_unavailable") => {
+            "선택한 계정이 비활성화되었거나 보관되어 사용할 수 없어요.".to_string()
+        }
+        Some("account_selection_required") => {
+            "이 프로바이더에 계정이 여러 개 있어요. 사용할 계정을 직접 골라 주세요.".to_string()
+        }
+        Some("account_identity_unverified") => {
+            "선택한 계정의 신원이 아직 확인되지 않았어요. 설정에서 계정을 확인해 주세요."
+                .to_string()
+        }
+        Some("account_login_required") => "선택한 계정에 다시 로그인이 필요해요.".to_string(),
+        Some("account_multi_login_unsupported") => {
+            "이 프로바이더는 다중 계정 로그인을 지원하지 않아요.".to_string()
+        }
+        Some("model_not_allowed") => "정책상 허용되지 않은 모델이에요.".to_string(),
+        Some("provider_not_allowed") => "정책상 허용되지 않은 프로바이더예요.".to_string(),
+        Some("policy_denied") => {
+            "현재 정책에서 허용되지 않은 프로바이더·모델·계정 조합이에요.".to_string()
+        }
+        Some("capability_unavailable") => {
+            "이 서버에서는 컨텍스트 인계 기능을 사용할 수 없어요.".to_string()
+        }
+        Some("readonly_forbidden" | "forbidden") => {
+            "이 대화에서 컨텍스트를 인계할 권한이 없어요.".to_string()
+        }
+        _ => err.refusal_message().unwrap_or_else(|| err.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSessionRequest {

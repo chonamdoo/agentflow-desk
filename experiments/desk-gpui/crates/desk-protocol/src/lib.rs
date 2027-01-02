@@ -73,6 +73,7 @@ pub mod schedule;
 pub mod schedule_words;
 pub mod search;
 pub mod secret_requests;
+pub mod session_agents;
 pub mod session_question;
 pub mod session_schedules;
 pub mod sessions;
@@ -484,6 +485,12 @@ pub use secret_requests::{
     SECRET_VALUE_MAX_BYTES, SecretRequest, SecretRequestAnswer, SecretRequestAnswered,
     SecretRequestField, SecretRequestStatus, SecretRequestValues,
 };
+pub use session_agents::{
+    AGENTS_CURSOR_STALE_CODE, INVALID_CURSOR_CODE, SESSION_AGENTS_SCHEMA,
+    SESSIONS_AGENTS_CAPABILITY_ID, SessionAgentItem, SessionAgentTarget, SessionAgentsCounts,
+    SessionAgentsObservation, SessionAgentsRealtimeEvent, SessionAgentsResponse,
+    SessionAgentsScope, format_agent_reason_label, is_session_agents_available,
+};
 pub use session_question::{
     MAX_SESSION_QUESTION_ANSWER_BYTES, MAX_SESSION_QUESTION_ANSWER_VALUES,
     MAX_SESSION_QUESTION_COUNT, MAX_SESSION_QUESTION_ID_LEN, SessionQuestionValidationError,
@@ -499,11 +506,16 @@ pub use session_schedules::{
     SessionSchedulesRealtimeEvent, is_session_schedules_available,
 };
 pub use sessions::{
-    ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
-    MAX_PINNED_SKILLS, MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse,
-    ResumeRecoveryResponse, SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome,
-    StartSessionRequest, UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary,
-    WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    ArchiveSessionRequest, ArchiveSessionResponse, CONTEXT_HANDOFF_NOTICE_CODE,
+    ContextHandoffBlockReason, ContextHandoffGuardInput, ContextHandoffHop, FileAttachmentSource,
+    ImageAttachmentSource, MAX_PINNED_SKILLS, MessageAttachment, ResumableSessionEntry,
+    ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
+    SessionContextHandoff, SessionContextHandoffNoticeData, SessionContextHandoffRequest,
+    SessionContextHandoffResponse, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
+    UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
+    WorktreeCleanupStatus, check_context_handoff_guard, format_context_handoff_error_ko,
+    is_host_default_account_sentinel, is_session_handoff_available,
+    is_session_status_blocking_handoff, normalize_handoff_account_id, parse_context_handoff_notice,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{
