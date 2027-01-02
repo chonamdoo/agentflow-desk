@@ -127,10 +127,13 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [], s
   }
 }
 
-export function designProbes({ root, scratch, scratchFor, changes = [] }) {
+export function designProbes({ root, scratch, scratchFor, changes = [] }, shellFiles = []) {
   const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
   const checker = 'docs/design/nara/check.mjs'
+  const partsFiles = ['design/tokens/shared-parts.json', 'docs/design/nara/PARTS.md']
+  const shellChanged = changes.some(({ path, oldPath }) => shellFiles.includes(path) || shellFiles.includes(oldPath))
+  const partsChanged = changes.some(({ path, oldPath }) => partsFiles.includes(path) || partsFiles.includes(oldPath))
   const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
   const commonChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:common-parts\.(?:css|js)|icons\.js|parts\.js)$/.test(file)))
@@ -140,11 +143,16 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }) {
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
       run: async signal => {
-        if (checkChanged || composerChanged || commonChanged) {
+        const modes = []
+        if (shellChanged) modes.push('shell', 'shellGeometry', 'shellStates', 'density', 'partsTable')
+        else if (partsChanged) modes.push('partsTable')
+        if (checkChanged) modes.push('pins', 'mirror')
+        if (composerChanged) modes.push('composer')
+        if (commonChanged) modes.push('common')
+        if (modes.length) {
           const base = realpathSync(root)
           const script = realpathSync(join(base, checker))
           check(script.startsWith(base + sep), 'design_path_escape')
-          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : []), ...(commonChanged ? ['common'] : [])]
           await execFileAsync(process.execPath, [script, ...modes], {
             cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
           })

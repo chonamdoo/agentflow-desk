@@ -497,7 +497,7 @@ test('design preview runs browser input and negative control probes and fails on
   const checker = 'docs/design/nara/check.mjs'
   const brokenChecker = commit(checker, 'throw new Error("checker failed")\n')
   assert.equal(run(brokenChecker,{base:head}).result.state,'held')
-  const workingChecker = commit(checker, "if (process.argv.slice(2).join(' ') !== 'pins mirror') process.exit(1)\n")
+  const workingChecker = commit(checker, "if (process.argv.slice(2).join(' ') !== 'shell shellGeometry shellStates density partsTable pins mirror') process.exit(1)\n")
   assert.equal(run(workingChecker,{base:brokenChecker}).result.state,'passed')
 
   const brokenOffline=commit('docs/design/nara/components.html','<html><body>OFFLINE_GUARD_BROKEN</body></html>\n')

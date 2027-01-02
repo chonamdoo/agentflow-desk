@@ -56,6 +56,29 @@ dialog.composerTools {
   align-items: center;
   flex: 0 0 auto;
 }
+@container composer (max-width: 480px) {
+  .compose .line {
+    flex-wrap: wrap;
+    row-gap: var(--s1_5u);
+  }
+  .compose .line .replyTargetWrap {
+    order: -1;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+  }
+  .compose .line .grow {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .compose .line .model {
+    min-width: 0;
+    flex: 0 1 auto;
+    max-width: calc(100% - 148px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
 [data-part="reply-target"] {
   display: inline-flex;
   align-items: center;

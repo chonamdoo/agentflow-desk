@@ -674,3 +674,19 @@ origin = "issue-5286"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/workflow-trial-no-direct-af-exec/positive"
 negative = ".agent-flow/checks/fixtures/workflow-trial-no-direct-af-exec/negative"
+
+[[rules]]
+id = "shared-parts-guard"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "공용 부품 등록, 플랫폼, 중복 이름 검사 범위를 유지하고 예외 확대를 차단한다"
+scope_globs = ["design/tokens/shared-parts.json"]
+command = [".agent-flow/checks/shared-parts-guard.mjs"]
+timeout_sec = 30
+origin = "ADR-0008"
+remove_when = "네 플랫폼의 컴파일러가 공용 부품 등록과 중복 선언을 모두 강제할 때"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/shared-parts-guard/positive"
+negative = ".agent-flow/checks/fixtures/shared-parts-guard/negative"

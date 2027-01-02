@@ -189,6 +189,8 @@ section > .row + .row {
 .row + .row,
 section > .row + .row,
 .accountrows > div + div {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
   border-top: 1px solid var(--line);
 }
 section > button.row:hover,
