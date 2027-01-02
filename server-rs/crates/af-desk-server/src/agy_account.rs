@@ -717,6 +717,7 @@ pub fn assess_agy_account_profile(
 pub const REVIEW_HOME_DIR: &str = "agy-gated";
 pub const REVIEW_APP_DATA_DIR: &str = "review";
 pub const PRIVATE_CHAT_DIRS_SUBDIR: &str = "chats";
+pub const PRIVATE_TEAM_TURN_DIRS_SUBDIR: &str = "team-turns";
 pub const REVIEW_SETTINGS_FILE: &str = "settings.json";
 
 pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
@@ -754,32 +755,16 @@ pub fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
 }
 
 pub fn is_valid_private_chat_gemini_dir_name(name: &str) -> bool {
-    name.strip_prefix("chat-").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    })
+    is_valid_hex_prefixed_dir_name(name, "chat-")
 }
 
 pub fn private_chat_gemini_dir(data_dir: &Path, chat_id: &str) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
 
-    let trimmed = chat_id.trim();
-    if !data_dir.is_absolute()
-        || data_dir
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-        || trimmed.is_empty()
-        || trimmed != chat_id
-        || trimmed.contains(['/', '\\', '\0'])
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.chars().any(char::is_control)
-    {
+    if !is_safe_abs_data_dir(data_dir) || !is_valid_private_id(chat_id) {
         return None;
     }
-    let digest = Sha256::digest(trimmed.as_bytes());
+    let digest = Sha256::digest(chat_id.as_bytes());
     Some(
         data_dir
             .join(REVIEW_HOME_DIR)
@@ -911,6 +896,208 @@ pub fn remove_private_chat_gemini_dir(data_dir: &Path, chat_id: &str) {
     }
 }
 
+fn is_valid_private_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed == id
+        && !trimmed.contains(['/', '\\', '\0'])
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.chars().any(char::is_control)
+}
+
+fn is_valid_hex_prefixed_dir_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+pub fn is_valid_private_team_turn_gemini_dir_name(name: &str) -> bool {
+    is_valid_hex_prefixed_dir_name(name, "turn-")
+}
+
+fn is_safe_abs_data_dir(data_dir: &Path) -> bool {
+    data_dir.is_absolute()
+        && !data_dir
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+}
+
+pub fn private_team_turn_session_dir(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    if !is_safe_abs_data_dir(data_dir) || !is_valid_private_id(session_id) {
+        return None;
+    }
+    let digest = Sha256::digest(session_id.as_bytes());
+    Some(
+        data_dir
+            .join(REVIEW_HOME_DIR)
+            .join(PRIVATE_TEAM_TURN_DIRS_SUBDIR)
+            .join(format!("chat-{digest:x}")),
+    )
+}
+
+pub fn private_team_turn_gemini_dir(
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    if !is_valid_private_id(turn_id) {
+        return None;
+    }
+    let session_dir = private_team_turn_session_dir(data_dir, session_id)?;
+    let digest = Sha256::digest(turn_id.as_bytes());
+    Some(session_dir.join(format!("turn-{digest:x}")))
+}
+
+fn verify_real_dir_chain(dirs: &[&Path]) -> std::io::Result<bool> {
+    for dir in dirs {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} must be a real directory", dir.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+pub fn prepare_private_team_turn_gemini_dir(
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+    settings: Option<&Value>,
+) -> std::io::Result<PathBuf> {
+    let target = private_team_turn_gemini_dir(data_dir, session_id, turn_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid server data dir, session id, or turn id",
+        )
+    })?;
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let turns_root = base.join(PRIVATE_TEAM_TURN_DIRS_SUBDIR);
+    let session_dir = private_team_turn_session_dir(data_dir, session_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid server data dir or session id",
+        )
+    })?;
+    std::fs::create_dir_all(data_dir)?;
+    verify_real_dir_chain(&[data_dir])?;
+    ensure_real_private_dir(&base)?;
+    ensure_real_private_dir(&turns_root)?;
+    ensure_real_private_dir(&session_dir)?;
+    prepare_private_gemini_dir(&target, settings)
+}
+
+pub fn existing_private_team_turn_gemini_dir(
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+) -> std::io::Result<Option<PathBuf>> {
+    let target = private_team_turn_gemini_dir(data_dir, session_id, turn_id).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid server data dir, session id, or turn id",
+        )
+    })?;
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let turns_root = base.join(PRIVATE_TEAM_TURN_DIRS_SUBDIR);
+    let session_dir = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid team turn dir parent",
+        )
+    })?;
+    if !verify_real_dir_chain(&[data_dir, &base, &turns_root, session_dir, &target])? {
+        return Ok(None);
+    }
+    let canon_root = std::fs::canonicalize(&turns_root)?;
+    let canon_target = std::fs::canonicalize(&target)?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "team turn dir escapes agy-gated/team-turns",
+        ));
+    }
+    Ok(Some(canon_target))
+}
+
+pub fn remove_private_team_turn_gemini_dir(
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+) -> bool {
+    let Ok(Some(dir)) = existing_private_team_turn_gemini_dir(data_dir, session_id, turn_id) else {
+        return false;
+    };
+    let removed = std::fs::remove_dir_all(&dir).is_ok();
+    if let Some(session_dir) = private_team_turn_session_dir(data_dir, session_id) {
+        let _ = std::fs::remove_dir(session_dir);
+    }
+    removed
+}
+
+pub fn remove_private_team_turns_for_session(data_dir: &Path, session_id: &str) -> usize {
+    let Some(session_dir) = private_team_turn_session_dir(data_dir, session_id) else {
+        return 0;
+    };
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let turns_root = base.join(PRIVATE_TEAM_TURN_DIRS_SUBDIR);
+    if !matches!(
+        verify_real_dir_chain(&[data_dir, &base, &turns_root, &session_dir]),
+        Ok(true)
+    ) {
+        return 0;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(&turns_root) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&session_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_valid_private_team_turn_gemini_dir_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_entry) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_entry.starts_with(&canon_root) || canon_entry == canon_root {
+            continue;
+        }
+        if std::fs::remove_dir_all(&canon_entry).is_ok() {
+            removed += 1;
+        }
+    }
+    let _ = std::fs::remove_dir(&session_dir);
+    removed
+}
+
 pub fn bind_isolated_home(
     cmd: &mut tokio::process::Command,
 ) -> Result<Option<PathBuf>, &'static str> {
@@ -939,6 +1126,15 @@ pub fn isolated_home(cmd: &tokio::process::Command) -> Result<Option<PathBuf>, &
         .filter(|p| isolated_acp_home(p).is_some())
         .ok_or("격리 계정의 프로필 경로를 확인할 수 없습니다")?;
     Ok(Some(profile))
+}
+
+pub fn is_isolated_agy_env(env: &BTreeMap<String, String>) -> bool {
+    env.get(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+        .map(String::as_str)
+        == Some("1")
+        || env
+            .get("AGY_HOME")
+            .is_some_and(|p| !p.trim().is_empty() && isolated_acp_home(Path::new(p)).is_some())
 }
 
 /// Resolved `AGY_HOME` environment details without reading or copying credential files.

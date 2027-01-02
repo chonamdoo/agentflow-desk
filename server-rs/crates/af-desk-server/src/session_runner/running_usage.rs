@@ -52,7 +52,7 @@ impl RunningUsage {
         let (stop, mut stopped) = oneshot::channel();
         let started_at = Utc::now();
         let leader = LeaderRecord::resumed(&cfg);
-        let writer = tokio::spawn(async move {
+        let writer = tokio::spawn(super::team_turn::track_turn_saves(async move {
             let mut writer = Writer {
                 cfg,
                 started_at,
@@ -76,13 +76,17 @@ impl RunningUsage {
                     return writer;
                 }
             }
-        });
+        }));
         Self { stop, writer }
     }
 
     pub async fn finish(self) -> Option<AttemptUsage> {
         let _ = self.stop.send(());
-        let writer = self.writer.await.ok()?;
+        let writer = self
+            .writer
+            .await
+            .inspect_err(|_| super::turn_db_failed())
+            .ok()?;
         let leader = writer.leader_so_far();
         Some(AttemptUsage {
             leader,
@@ -441,6 +445,7 @@ pub(super) async fn move_running_usage(
     })
     .await;
     if let Err(err) = moved {
+        crate::session_runner::turn_db_failed();
         eprintln!("Failed to move a retried attempt's usage: {err}");
     }
 }

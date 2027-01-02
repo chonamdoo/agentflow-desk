@@ -2451,6 +2451,8 @@ enum AskedFor {
 
 struct TurnState<F> {
     asked_for: AskedFor,
+    roster_root: Option<PathBuf>,
+    verbatim_command: Option<(String, Option<String>)>,
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
     asks_user: bool,
@@ -2542,6 +2544,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let effective = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
         Self {
             asked_for: AskedFor::Answer,
+            roster_root: None,
+            verbatim_command: None,
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
             asks_user: false,
@@ -3687,7 +3691,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn team_had_no_teammates(&self) -> bool {
-        matches!(&self.team, TeamWatch::Watching(team) if team.has_no_teammates())
+        match &self.team {
+            TeamWatch::Watching(team) => team.has_no_teammates(),
+            _ => match (self.roster_root.as_deref(), self.session_id.as_deref()) {
+                (Some(root), Some(lead)) => {
+                    crate::providers::agy_team::roster_has_no_teammates(root, lead)
+                }
+                _ => true,
+            },
+        }
     }
 
     fn close_approval_the_cli_gave_up(&mut self, update: &Value) {
@@ -5809,6 +5821,9 @@ where
                 } else {
                     PendingIdentityRejection::MissingUnverified
                 };
+                if let Some((_, handoff)) = &mut state.verbatim_command {
+                    *handoff = None;
+                }
                 resolved_plan = plan.clone();
                 resolved_plan.resume_session_id = None;
                 resolved_plan.fallback_prompt = None;
@@ -5844,8 +5859,11 @@ where
         });
     }
     state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
-    let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
-    let prompt_blocks = build_verified_acp_prompt_blocks(
+    let (guarded_prompt, handoff) = state
+        .verbatim_command
+        .take()
+        .unwrap_or_else(|| (guard_non_user_slash_commands(&opened.prompt), None));
+    let mut prompt_blocks = build_verified_acp_prompt_blocks(
         &guarded_prompt,
         plan,
         caps.can_image_prompt,
@@ -5853,6 +5871,11 @@ where
         state.data_dir.as_deref(),
     )
     .await?;
+    if !opened.is_resumed()
+        && let Some(context) = handoff
+    {
+        prompt_blocks.push(json!({"type": "text", "text": escape_bare_slash_tokens(&context)}));
+    }
     if opened.is_loaded_history() {
         let guard = LoadingHistoryGuard::enter(state);
         conn.drain_buffered_notifications(guard.state).await?;
@@ -6020,7 +6043,7 @@ async fn run_agy_acp_turn_with_identity_guard(
         None,
         support,
         identity_guard,
-        None,
+        AcpActivity::default(),
         |_| {},
     )
     .await
@@ -6263,10 +6286,17 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
     }
 }
 
+#[derive(Default)]
+struct AcpActivity<'a> {
+    sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    input: Option<crate::providers::drivers::SessionTurnInput<'a>>,
+}
+
 pub(crate) async fn run_acp_turn_with_activity<F>(
     command: Command,
     request: AcpTurnRequest<'_, '_>,
     activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    input: Option<crate::providers::drivers::SessionTurnInput<'_>>,
     subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
@@ -6286,7 +6316,10 @@ where
                 None,
                 support,
                 None,
-                activity_sink,
+                AcpActivity {
+                    sink: activity_sink,
+                    input,
+                },
                 on_progress,
             )
             .await
@@ -6504,7 +6537,7 @@ where
         explicit_sandbox_config,
         sandbox_support,
         None,
-        None,
+        AcpActivity::default(),
         on_progress,
     )
     .await
@@ -6628,7 +6661,7 @@ async fn run_agy_acp_turn_inner<F>(
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
     identity_guard: Option<&AgyAcpIdentityGuard>,
-    activity_sink: Option<crate::providers::drivers::ActivityLabelSink>,
+    activity: AcpActivity<'_>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -6645,6 +6678,19 @@ where
     };
     let profile = crate::agy_account::isolated_home(&command)
         .map_err(|err| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, err))?;
+    let AcpActivity {
+        sink: activity_sink,
+        input,
+    } = activity;
+    let team_turn_dir = input
+        .as_ref()
+        .and_then(|input| input.team_turn_dir.as_deref());
+    if team_turn_dir.is_some() && profile.is_some() {
+        return Err(CliTurnError::new(
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            "격리 계정에서는 턴별 팀 기록 폴더를 분리할 수 없습니다",
+        ));
+    }
     let mut connection_binding = binding_from_acp_command(
         &command,
         profile.as_deref(),
@@ -6801,7 +6847,27 @@ where
         .and_then(|host| host.data_dir.as_deref());
     let mut persistent_private_gemini_dir: Option<PathBuf> = None;
     let mut missing_private_chat_dir = false;
-    if is_sandboxed
+    if let Some(turn_dir) = team_turn_dir {
+        let data_dir = sandbox_data_dir
+            .filter(|_| is_sandboxed && !request.plan.private_store)
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    "팀 기록 폴더를 사용할 수 없습니다",
+                )
+            })?;
+        let settings = review_settings(&review_login_dirs(data_dir, None));
+        persistent_private_gemini_dir = Some(
+            crate::agy_account::prepare_private_gemini_dir(turn_dir, Some(&settings)).map_err(
+                |err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        err.to_string(),
+                    )
+                },
+            )?,
+        );
+    } else if is_sandboxed
         && profile.is_none()
         && !request.plan.private_store
         && let (Some(cid), Some(data_dir)) = (chat_id.as_deref(), sandbox_data_dir)
@@ -7059,7 +7125,9 @@ where
         }
     }
     let child_home = child_home(&command, request.clear_inherited_env);
-    let team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref())
+    let raw_team_brain = brain_dir(command.as_std().get_args(), child_home.as_deref());
+    let team_brain = raw_team_brain
+        .clone()
         .filter(|_| !crate::mcp_schema_compat::is_class_b_disabled());
     let reap_grace = pgid_reap_grace_duration();
     let AcpProcess {
@@ -7123,12 +7191,27 @@ where
     state.activity_sink = activity_sink.map(ClearingActivitySink);
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
-    if SupportedProvider::Agy
-        .descriptor()
-        .team
-        .is_command(user_words(&effective_plan.prompt))
-    {
-        state.asked_for = AskedFor::Team;
+    state.roster_root = raw_team_brain;
+    match input.as_ref().map(|input| input.prompt) {
+        Some(crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(raw)) => {
+            state.verbatim_command = Some((
+                raw.to_owned(),
+                input
+                    .filter(|_| !history_blocked)
+                    .and_then(|i| i.command_handoff.map(str::to_owned)),
+            ));
+            state.asked_for = AskedFor::Team;
+        }
+        None if request
+            .plan
+            .provider
+            .descriptor()
+            .team
+            .is_command(user_words(&effective_plan.prompt)) =>
+        {
+            state.asked_for = AskedFor::Team;
+        }
+        _ => {}
     }
     state.record_root = team_brain.clone();
     if let Some(live) = request.live_progress {
@@ -12500,41 +12583,56 @@ done
                 .is_chat_history_blocked("chat-setup-mismatch")
         );
 
-        std::fs::write(&calls, "").expect("reset calls");
-        let mut cmd2 = Command::new(&script);
-        cmd2.args(AGY_ACP_ARGS);
-        let retry = run_agy_acp_turn(
-            cmd2,
-            AcpTurnRequest {
-                plan: &turn_plan,
-                cwd: &dir,
-                heartbeat_interval: Duration::from_secs(5),
-                usage_sink: None,
-                file_sink: None,
-                evidence_sink: None,
-                launch_gate: None,
-                cancel_rx: None,
-                tool_approval: None,
-                live_progress: None,
-                sandbox_host: None,
-                clear_inherited_env: false,
-                auth_records: &records,
-                chat_id: Some("chat-setup-mismatch".to_string()),
-                cli_process_tracker: None,
-                expected_session_identity: Some(expected),
-                disabled_providers: &[],
-            },
-            |_| {},
-        )
-        .await
-        .expect("retry opens fresh session without history");
-        assert_eq!(retry.parsed.text, "ok");
-        let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
-            .expect("read calls")
-            .lines()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(retry_calls, ["new"]);
+        for verbatim in [false, true] {
+            std::fs::write(&calls, "").expect("reset calls");
+            let mut cmd2 = Command::new(&script);
+            cmd2.args(AGY_ACP_ARGS);
+            let retry = run_acp_turn_with_activity(
+                cmd2,
+                AcpTurnRequest {
+                    plan: &turn_plan,
+                    cwd: &dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    launch_gate: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
+                    auth_records: &records,
+                    chat_id: Some("chat-setup-mismatch".to_string()),
+                    cli_process_tracker: None,
+                    expected_session_identity: Some(expected.clone()),
+                    disabled_providers: &[],
+                },
+                None,
+                verbatim.then_some(crate::providers::drivers::SessionTurnInput {
+                    prompt: crate::providers::drivers::TurnPromptPayload::VerbatimTeamCommand(
+                        "/swarm retry",
+                    ),
+                    command_handoff: turn_plan.fallback_prompt.as_deref(),
+                    team_turn_dir: None,
+                }),
+                None,
+                |_| {},
+            )
+            .await
+            .expect("retry opens fresh session without history");
+            if verbatim {
+                assert_eq!(retry.reply, TurnReply::NoTeammates);
+            } else {
+                assert_eq!(retry.parsed.text, "ok");
+            }
+            let retry_calls: Vec<String> = std::fs::read_to_string(&calls)
+                .expect("read calls")
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(retry_calls, ["new"]);
+        }
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
     }
 

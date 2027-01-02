@@ -16,6 +16,8 @@ pub const UNSHIP_TRIGGER: &str = "Remove claude_team.rs and its TeamSpec in the 
 
 pub const TEAM: TeamSpec = TeamSpec {
     command: None,
+    per_turn_private_dir: false,
+    read_only_file_hint: None,
     records: Some(TeamRecordSpec {
         locate,
         digest: || Box::new(ClaudeTeammate::default()),

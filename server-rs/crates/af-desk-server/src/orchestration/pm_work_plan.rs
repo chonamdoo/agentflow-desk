@@ -74,8 +74,12 @@ impl PmWorkFields {
             ));
         }
         let requires_full_results = read_ref_list(args, "requiresFullResults")?;
+        let kind = optional_text(args, "kind", MAX_KIND_CHARS)?;
+        if kind.as_deref() == Some(af_desk_db::TEAM_COMMAND_TASK_KIND) {
+            return Err(invalid("`kind` value `team_command` is reserved"));
+        }
         Ok(Self {
-            kind: optional_text(args, "kind", MAX_KIND_CHARS)?,
+            kind,
             title: optional_text(args, "title", MAX_TITLE_CHARS)?,
             completion,
             depends_on,

@@ -59,9 +59,9 @@ def place(path):
 def send(row):
     print(json.dumps(fill(row)), flush=True)
 
-def send_answer():
+def send_answer(text="answer"):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": lead,
-            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
 
 def play(steps):
     for kind, *args in steps:
@@ -143,10 +143,25 @@ for raw in sys.stdin:
             "models": {"currentModelId": "gemini-4-neon-high",
                 "availableModels": [{"modelId": "gemini-4-neon-high"}]}})
     elif method == "session/prompt":
+        prompt_blocks = msg.get("params", {}).get("prompt", [])
+        prompt_text = "\n".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict) and b.get("type") == "text")
+        record = {
+            "argv": sys.argv[1:],
+            "prompt": prompt_text,
+            "geminiDir": str(flag("--gemini-dir", home / ".gemini")),
+            "appDataDir": str(flag("--app-data-dir", Path("antigravity-cli"))),
+        }
+        with (notes / "captured.jsonl").open("a") as out:
+            out.write(json.dumps(record) + "\n")
         steps = next_turn()
+        if "Please check the second part again" in prompt_text:
+            steps = turns[1]
+            play([["gate", "followup"]])
+        if "The server stopped before the previous turn finished." in prompt_text:
+            play([["gate", "recovered"]])
         play([step for step in steps if step[0] not in ("answer", "whole")])
         whole = next((step[1] for step in steps if step[0] == "whole"), {})
-        send_answer()
+        send_answer(next((step[1] for step in steps if step[0] == "reply_text"), "answer"))
         reply(rid, next(step[1] for step in steps if step[0] == "answer"))
     elif method == "_x.ai/hooks/list":
         reply(rid, {"result": {"hooks": [
@@ -477,6 +492,36 @@ impl Room {
         let wait = json!({"sessions": {"continueAfterRestart": false}});
         room.ask(Method::PATCH, "/api/settings", wait).await;
         room
+    }
+
+    async fn project_pm(&self, provider: &str) -> (String, String) {
+        let cwd = self.root.join("work");
+        let created = self
+            .ask(
+                Method::POST,
+                "/api/projects",
+                json!({"name": "project", "path": cwd}),
+            )
+            .await;
+        let project_id = created["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_owned();
+        let reply = self
+            .ask(
+                Method::POST,
+                "/api/sessions",
+                json!({
+                    "provider": provider, "role": "pm", "projectId": project_id, "cwd": cwd,
+                }),
+            )
+            .await;
+        let sid = reply["session"]["id"]
+            .as_str()
+            .or_else(|| reply["sessionId"].as_str())
+            .expect("pm session")
+            .to_owned();
+        (project_id, sid)
     }
 
     async fn ask(&self, method: Method, path: &str, body: Value) -> Value {
@@ -1145,6 +1190,1343 @@ async fn a_stopped_team_keeps_its_share_and_the_switch_leaves_only_the_leader() 
         assert_eq!(room.usage().await, sum, "{provider}");
         room.stop().await;
     }
+}
+
+fn dir_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path.strip_prefix(root).expect("rel").to_path_buf();
+                files.insert(rel, fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+    files
+}
+
+fn captured_prompts(root: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(raw) = note(root, "captured.jsonl") else {
+        return out;
+    };
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        if let Ok(row) = serde_json::from_str::<Value>(line) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pm_team_command_runs_verbatim_in_isolated_turn_dir_and_cleans_up_safely() {
+    use af_desk_server::agy_account::{
+        PRIVATE_TEAM_TURN_DIRS_SUBDIR, REVIEW_HOME_DIR, is_valid_private_chat_gemini_dir_name,
+        is_valid_private_team_turn_gemini_dir_name, prepare_private_team_turn_gemini_dir,
+        private_team_turn_gemini_dir, remove_private_team_turn_gemini_dir,
+        remove_private_team_turns_for_session,
+    };
+    use af_desk_server::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
+    use af_desk_server::providers::{
+        AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
+        TurnRequest, TurnTransport,
+    };
+
+    assert_eq!(SupportedProvider::Claude.descriptor().team.command, None);
+    let empty_inst = TurnInstructions::empty();
+    let claude_account = AccountRuntimeEnv::default();
+    let claude_transport = af_desk_server::providers::claude::ClaudeAdapter
+        .try_launch(&TurnRequest {
+            prompt: "/Workflow test",
+            resume_token: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &empty_inst,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &claude_account,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        })
+        .expect("claude read-only launch");
+    let TurnTransport::OneShotCli { spawn, .. } = claude_transport else {
+        panic!("expected one-shot claude transport");
+    };
+    assert!(
+        spawn
+            .args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"]),
+        "{:?}",
+        spawn.args
+    );
+    for arg in &spawn.args {
+        assert!(
+            !arg.contains("Workflow"),
+            "unexpected Workflow arg: {:?}",
+            spawn.args
+        );
+    }
+
+    let recorded = recorded();
+    let mut team_turn = agy_team(&recorded["agy_team"]);
+    team_turn.push(json!(["reply_text", "팀 리더 최종 요약 결과"]));
+    team_turn.push(agy_answer(&recorded["agy_team"]["result"]));
+    let no_members_turn = vec![
+        json!(["reply_text", "no roster"]),
+        agy_answer(&recorded["agy_team"]["result"]),
+    ];
+
+    let env: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("AFDESK_AGY_PM_SANDBOX", "1")]
+    } else {
+        &[]
+    };
+    let revised = vec![
+        json!(["reply_text", "수정한 두 번째 항목"]),
+        agy_answer(&recorded["agy_team"]["result"]),
+    ];
+    let room = Room::idle("agy", &[team_turn, revised], env).await;
+    let project_dir = room.root.join("work");
+    let user_gemini = room.root.join("home/.gemini/antigravity-cli");
+    fs::create_dir_all(&user_gemini).expect("user gemini");
+    fs::write(user_gemini.join("sentinel.txt"), "unchanged").expect("sentinel");
+    fs::write(project_dir.join("project.txt"), "clean").expect("project file");
+    let policy = "Report any missing release notes.";
+    fs::write(room.root.join("data/INSTRUCTIONS.md"), policy).expect("shared instructions");
+    let before_project = dir_snapshot(&project_dir);
+    let before_home = dir_snapshot(&room.root.join("home"));
+
+    let (_, pm_id) = room.project_pm("agy").await;
+    let verbatim = "/swarm Alpha & Beta\n  keep exact spacing — line 2!  \n";
+    let sent = room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{pm_id}/messages"),
+            json!({"input": {"text": verbatim}}),
+        )
+        .await;
+    assert_eq!(sent["teamCommand"], true, "{sent}");
+    assert_eq!(sent["pmModelCalls"], 0, "{sent}");
+    assert_eq!(sent["approved"], true, "{sent}");
+    let task_id = sent["taskId"].as_str().expect("task id").to_string();
+
+    room.reached("release").await;
+    let captured = captured_prompts(&room.root);
+    assert_eq!(
+        captured.len(),
+        1,
+        "PM model must not be called: {captured:?}"
+    );
+    let got_prompt = captured[0]["prompt"].as_str().expect("prompt");
+    assert_eq!(got_prompt, verbatim);
+    let used_gemini = fs::canonicalize(captured[0]["geminiDir"].as_str().expect("geminiDir"))
+        .expect("canon geminiDir");
+    assert_eq!(
+        fs::read_to_string(used_gemini.join("GEMINI.md")).expect("team guidance"),
+        af_desk_server::providers::agy_team::READ_ONLY_TEAM_FILE_READ_HINT
+    );
+    let team_turns_root = fs::canonicalize(
+        room.root
+            .join("data")
+            .join(REVIEW_HOME_DIR)
+            .join(PRIVATE_TEAM_TURN_DIRS_SUBDIR),
+    )
+    .expect("canon team turns root");
+    assert!(
+        used_gemini.starts_with(&team_turns_root),
+        "expected turn dir under {team_turns_root:?}, got {used_gemini:?}"
+    );
+    let turn_leaf = used_gemini
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("turn leaf");
+    let chat_leaf = used_gemini
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .expect("chat leaf");
+    assert!(is_valid_private_team_turn_gemini_dir_name(turn_leaf));
+    assert!(is_valid_private_chat_gemini_dir_name(chat_leaf));
+    assert!(
+        used_gemini.exists(),
+        "turn temp dir must exist while running"
+    );
+    room.release("release");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let (work_sid, detail) = loop {
+        let view = room
+            .get(&format!("/api/sessions/{pm_id}/work-tasks/{task_id}"))
+            .await;
+        let sid = view["task"]["sessionId"].as_str().map(str::to_string);
+        let has_request = !view["request"].is_null();
+        if let Some(sid) = sid
+            && has_request
+        {
+            break (sid, view);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "team command task did not finish with request: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+
+    assert_eq!(
+        dir_snapshot(&project_dir),
+        before_project,
+        "project dir must have 0 bytes written"
+    );
+    assert_eq!(
+        dir_snapshot(&room.root.join("home")),
+        before_home,
+        "user agy home must have 0 bytes written"
+    );
+
+    let remove_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while used_gemini.exists() {
+        assert!(
+            tokio::time::Instant::now() < remove_deadline,
+            "completed turn temp dir was not removed: {used_gemini:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(detail["request"]["type"], "result", "{detail}");
+    assert_eq!(
+        detail["request"]["content"]["content"],
+        "팀 리더 최종 요약 결과"
+    );
+    let child_items = detail["childItems"].as_array().expect("childItems");
+    assert_eq!(child_items.len(), 2, "{child_items:?}");
+    let usage = room.get(&format!("/api/usage/sessions/{work_sid}")).await;
+    assert_eq!(usage["totals"]["totalTokens"], 264_649, "{usage}");
+    assert_eq!(usage["usageComplete"], true, "{usage}");
+
+    let change = "Please check the second part again";
+    room.ask(Method::POST, &format!("/api/sessions/{work_sid}/respond"),
+        json!({"requestId": detail["request"]["id"], "response": {"kind":"approval", "decision":"deny", "message":change}})).await;
+    room.reached("followup").await;
+    let captures = captured_prompts(&room.root);
+    let next = captures.last().expect("followup capture");
+    let followup = next["prompt"].as_str().expect("followup");
+    assert!(followup.contains(change), "{followup}");
+    assert!(followup.contains(policy), "{followup}");
+    assert!(
+        followup.contains("[User Message]") || followup.contains("[Turn Context]"),
+        "{followup}"
+    );
+    assert_ne!(next["geminiDir"], captured[0]["geminiDir"]);
+    room.release("followup");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let updated = room
+            .get(&format!("/api/sessions/{pm_id}/work-tasks/{task_id}"))
+            .await;
+        if updated["request"]["type"] == "result"
+            && updated["request"]["id"] != detail["request"]["id"]
+        {
+            assert_eq!(
+                updated["request"]["content"]["content"], "수정한 두 번째 항목",
+                "{updated}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing revised result request: {updated}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let no_roster_room = Room::idle("agy", &[no_members_turn], env).await;
+    let cwd = no_roster_room.root.join("work");
+    let project = no_roster_room
+        .ask(
+            Method::POST,
+            "/api/projects",
+            json!({"name":"missing team", "path":cwd}),
+        )
+        .await;
+    no_roster_room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_unfinished BEFORE INSERT ON items
+                WHEN NEW.id LIKE 'unfinished-answer:%'
+                BEGIN SELECT RAISE(ABORT, 'unfinished answer storage unavailable'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("reject unfinished answer");
+    });
+    let no_sent = no_roster_room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "role":"pm", "provider":"agy", "projectId":project["project"]["id"], "cwd":cwd,
+                "input":{"text":"/swarm no members"}
+            }),
+        )
+        .await;
+    assert_eq!(no_sent["pmModelCalls"], 0, "{no_sent}");
+    let no_pm_id = no_sent["sessionId"].as_str().expect("pm session");
+    let no_task_id = no_sent["taskId"].as_str().expect("task id").to_string();
+    let no_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let no_view = loop {
+        let view = no_roster_room
+            .get(&format!("/api/sessions/{no_pm_id}/work-tasks/{no_task_id}"))
+            .await;
+        if view["task"]["status"] == "failed" {
+            break view;
+        }
+        assert!(
+            tokio::time::Instant::now() < no_deadline,
+            "missing members.json must fail: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert!(
+        no_view["request"].is_null(),
+        "missing members.json must not open result: {no_view}"
+    );
+    let no_pm_snap = no_roster_room
+        .get(&format!("/api/sessions/{no_pm_id}"))
+        .await;
+    let no_pm_turns = no_pm_snap["turns"].as_array().expect("no pm turns");
+    assert_eq!(
+        no_pm_turns.len(),
+        1,
+        "pm_work_wake must not wake PM on failed team command: {no_pm_snap}"
+    );
+    assert_eq!(no_pm_turns[0]["kind"], "messages", "{no_pm_snap}");
+    no_roster_room.with_db(|db| {
+        let stored = db.list_turns(no_pm_id).expect("stored PM turns");
+        assert_eq!(stored[0].kind.as_deref(), Some("pm_team_command"));
+    });
+    let no_sid = no_view["task"]["sessionId"].as_str().expect("work session");
+    let no_turn = no_roster_room.get(&format!("/api/sessions/{no_sid}")).await;
+    let tid = no_turn["turns"][0]["id"].as_str().expect("work turn");
+    let unfinished_dir =
+        private_team_turn_gemini_dir(&no_roster_room.root.join("data"), no_sid, tid)
+            .expect("turn dir");
+    assert!(unfinished_dir.is_dir(), "unfinished answer save failed");
+    no_roster_room.stop().await;
+
+    let claude_room = Room::idle("claude", &[], &[]).await;
+    let (_, c_pm_id) = claude_room.project_pm("claude").await;
+    let c_sent = claude_room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{c_pm_id}/messages"),
+            json!({"input": {"text": "/swarm should not hijack claude"}}),
+        )
+        .await;
+    assert_ne!(c_sent["teamCommand"], true, "{c_sent}");
+    claude_room.stop().await;
+
+    let data_dir = room.root.join("data");
+    assert!(private_team_turn_gemini_dir(&data_dir, "../escape", "t1").is_none());
+    assert!(private_team_turn_gemini_dir(&data_dir, "s1", "../escape").is_none());
+    assert!(private_team_turn_gemini_dir(&data_dir, "a/b", "t1").is_none());
+    assert!(private_team_turn_gemini_dir(&data_dir, "s1", "a\0b").is_none());
+
+    let outside = room.root.join("outside-sentinel");
+    fs::create_dir_all(&outside).expect("outside dir");
+    fs::write(outside.join("keep.txt"), "do-not-delete").expect("keep");
+    let sym_sid = "sym-session";
+    let sym_tid = "sym-turn";
+    let sym_target = private_team_turn_gemini_dir(&data_dir, sym_sid, sym_tid).expect("sym path");
+    fs::create_dir_all(sym_target.parent().expect("sym parent")).expect("mkdir sym parent");
+    std::os::unix::fs::symlink(&outside, &sym_target).expect("symlink");
+    assert!(!remove_private_team_turn_gemini_dir(
+        &data_dir, sym_sid, sym_tid
+    ));
+    assert_eq!(remove_private_team_turns_for_session(&data_dir, sym_sid), 0);
+    assert!(
+        outside.join("keep.txt").exists(),
+        "symlink target must remain intact"
+    );
+
+    let arch_resp = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider": "agy", "cwd": project_dir}),
+        )
+        .await;
+    let arch_sid = arch_resp["session"]["id"]
+        .as_str()
+        .or_else(|| arch_resp["sessionId"].as_str())
+        .expect("arch sid")
+        .to_string();
+    let arch_dir = prepare_private_team_turn_gemini_dir(&data_dir, &arch_sid, "turn-arch", None)
+        .expect("arch dir");
+    assert!(arch_dir.exists());
+    room.ask(
+        Method::POST,
+        &format!("/api/sessions/{arch_sid}/archive"),
+        json!({}),
+    )
+    .await;
+    assert!(!arch_dir.exists(), "archive must clean up team turn dir");
+
+    let pending = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy","cwd":project_dir}),
+        )
+        .await;
+    let pending_sid = pending["sessionId"].as_str().expect("pending sid");
+    let pending_dir = prepare_private_team_turn_gemini_dir(&data_dir, pending_sid, "pending", None)
+        .expect("pending dir");
+    room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, '{}', 0)",
+                [af_desk_db::write_usage::usage_open_turn_key(
+                    pending_sid,
+                    "pending",
+                )],
+            )?;
+            Ok(())
+        })
+        .expect("unsettled usage");
+    });
+    room.ask(
+        Method::POST,
+        &format!("/api/sessions/{pending_sid}/archive"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        pending_dir.is_dir(),
+        "unsettled usage needs the original records"
+    );
+
+    let del_resp = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider": "agy", "cwd": project_dir}),
+        )
+        .await;
+    let del_sid = del_resp["session"]["id"]
+        .as_str()
+        .or_else(|| del_resp["sessionId"].as_str())
+        .expect("del sid")
+        .to_string();
+    let del_dir = prepare_private_team_turn_gemini_dir(&data_dir, &del_sid, "turn-del", None)
+        .expect("del dir");
+    assert!(del_dir.exists());
+    room.ask(
+        Method::DELETE,
+        &format!("/api/sessions/{del_sid}"),
+        json!({}),
+    )
+    .await;
+    assert!(!del_dir.exists(), "delete must clean up team turn dir");
+
+    let msg_resp = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider": "agy", "cwd": project_dir}),
+        )
+        .await;
+    let msg_sid = msg_resp["session"]["id"]
+        .as_str()
+        .or_else(|| msg_resp["sessionId"].as_str())
+        .expect("msg sid")
+        .to_string();
+    let cut_tid = "turn-cut-preserve";
+    room.with_db(|db| {
+        let now = chrono::Utc::now().to_rfc3339();
+        let sess = db.get_session(&msg_sid).expect("session");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error) \
+                 VALUES (?1, ?2, ?3, 'interrupted', ?4, ?4, ?5)",
+                af_desk_db::rusqlite::params![
+                    msg_sid,
+                    cut_tid,
+                    sess.root_thread_id,
+                    now,
+                    json!({"code": "server_restarted", "message": "cut"}).to_string()
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("insert cut turn");
+    });
+    let cut_dir =
+        prepare_private_team_turn_gemini_dir(&data_dir, &msg_sid, cut_tid, None).expect("cut dir");
+    assert!(cut_dir.exists());
+    let resumable = room.get("/api/sessions/resumable").await;
+    assert!(
+        resumable["sessions"]
+            .as_array()
+            .expect("resumable")
+            .iter()
+            .any(|s| s["id"] == msg_sid),
+        "cut session must be resumable: {resumable}"
+    );
+    assert!(cut_dir.exists(), "temp dir must stay while resumable");
+    room.ask(
+        Method::POST,
+        &format!("/api/sessions/{msg_sid}/messages"),
+        json!({"text": "new message"}),
+    )
+    .await;
+    assert!(
+        !cut_dir.exists(),
+        "new message must clean up preserved cut dir"
+    );
+
+    room.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pm_team_command_checks_context_replays_and_interrupted_turns() {
+    use af_desk_server::agy_account::{
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, PRIVATE_TEAM_TURN_DIRS_SUBDIR, REVIEW_HOME_DIR,
+        is_isolated_agy_env, prepare_private_team_turn_gemini_dir, private_team_turn_gemini_dir,
+        private_team_turn_session_dir,
+    };
+
+    let mut iso_env = std::collections::BTreeMap::new();
+    assert!(!is_isolated_agy_env(&iso_env));
+    iso_env.insert(
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+        "1".to_string(),
+    );
+    assert!(is_isolated_agy_env(&iso_env));
+
+    {
+        use af_desk_server::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
+        use af_desk_server::providers::{
+            AccountRuntimeEnv, IsolationScope, ResolvedPermission, TurnInstructions, TurnLauncher,
+            TurnRequest, TurnTransport,
+        };
+        let empty_inst = TurnInstructions::empty();
+        let account_env = AccountRuntimeEnv::default();
+        let ro = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let framed_normal = "[Turn Context]\nBeta (/plan)\n\n[User Message]\nhello";
+        let TurnTransport::AcpSession {
+            plan: normal_plan, ..
+        } = af_desk_server::providers::agy::AgyAdapter.launch(&TurnRequest {
+            prompt: framed_normal,
+            resume_token: Some("sess-prev"),
+            model: None,
+            effort: None,
+            service_tier: None,
+            instructions: &empty_inst,
+            handoff_context: None,
+            permission: ro,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        })
+        else {
+            panic!("expected acp session");
+        };
+        let escaped_normal =
+            af_desk_server::agy_acp::guard_non_user_slash_commands(&normal_plan.prompt);
+        assert!(
+            !escaped_normal.contains("(/plan)"),
+            "context slash must be escaped: {escaped_normal}"
+        );
+        assert!(
+            escaped_normal.ends_with("\n[User Message]\nhello"),
+            "{escaped_normal}"
+        );
+
+        let fallback = normal_plan.fallback_prompt.expect("reseed framing");
+        assert!(
+            !af_desk_server::agy_acp::guard_non_user_slash_commands(&fallback).contains("(/plan)")
+        );
+    }
+
+    let recorded = recorded();
+    let mut embedded_marker_turn = agy_team(&recorded["agy_team"]);
+    embedded_marker_turn.push(json!(["reply_text", "embedded marker ok"]));
+    embedded_marker_turn.push(agy_answer(&recorded["agy_team"]["result"]));
+    let env: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("AFDESK_AGY_PM_SANDBOX", "1")]
+    } else {
+        &[]
+    };
+    let room = Room::idle("agy", &[embedded_marker_turn], env).await;
+    let project_dir = room.root.join("work");
+    let (project_id, pm_id) = room.project_pm("agy").await;
+    let ordinary = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy", "cwd":project_dir}),
+        )
+        .await;
+    let ordinary_sid = ordinary["sessionId"].as_str().expect("ordinary session");
+    for path in [
+        "/api/sessions".to_owned(),
+        format!("/api/sessions/{ordinary_sid}/messages"),
+        format!("/api/sessions/{ordinary_sid}/queue"),
+    ] {
+        let queue = format!("/api/sessions/{pm_id}/queue");
+        let queued = room
+            .ask(Method::POST, &queue, json!({"input":{"text":"pending"}}))
+            .await;
+        let pending = queued["message"]["id"].as_str().unwrap();
+        let legacy = room.with_db(|db| {
+            db.enqueue_session_message_with_sender(
+                &pm_id,
+                &json!({"text":"/swarm legacy"}),
+                None,
+                &[],
+                None,
+                None,
+            )
+            .expect("preexisting command")
+            .0
+            .id
+        });
+        for (method, path, input) in [
+            (
+                Method::POST,
+                queue.clone(),
+                json!({"input":{"text":"/swarm queue"}}),
+            ),
+            (
+                Method::PATCH,
+                format!("{queue}/{pending}"),
+                json!({"text":"/swarm edit"}),
+            ),
+            (Method::POST, format!("{queue}/{legacy}/deliver"), json!({})),
+            (
+                Method::POST,
+                format!("{queue}/{legacy}/send-now"),
+                json!({}),
+            ),
+        ] {
+            let (status, reply) = http_req(room.port, method, &path, Some(input))
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {reply}");
+            assert_eq!(
+                reply["error"]["code"], "team_command_queue_unsupported",
+                "{path}: {reply}"
+            );
+        }
+        let waiting = room.get(&queue).await;
+        assert_eq!(
+            waiting["messages"][0]["input"]["text"], "pending",
+            "{waiting}"
+        );
+        for mid in [pending, legacy.as_str()] {
+            room.ask(Method::DELETE, &format!("{queue}/{mid}"), json!({}))
+                .await;
+        }
+        let (status, response) = http_req(room.port, Method::POST, &path, Some(json!({
+            "provider":"agy", "cwd":project_dir, "input":{"text":"/swarm extras", "attachments":[{
+                "name":"a.txt","mimeType":"text/plain","dataBase64":"YQ=="
+            }]}
+        }))).await.expect("non-PM command");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(
+            response["error"]["code"], "team_command_attachments_unsupported",
+            "{response}"
+        );
+    }
+    let (status, response) = http_req(
+        room.port,
+        Method::POST,
+        &format!("/api/sessions/{pm_id}/steer"),
+        Some(json!({"text":"/swarm steer"})),
+    )
+    .await
+    .expect("steer command");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(
+        response["error"]["code"], "team_command_steer_unsupported",
+        "{response}"
+    );
+    let (att_status, att_body) = http_req(
+        room.port,
+        Method::POST,
+        &format!("/api/sessions/{pm_id}/messages"),
+        Some(json!({
+            "input": {
+                "text": "/swarm with attachment",
+                "attachments": [{
+                    "name": "note.txt",
+                    "mimeType": "text/plain",
+                    "dataBase64": "aGVsbG8="
+                }]
+            }
+        })),
+    )
+    .await
+    .expect("attachment request");
+    assert_eq!(att_status, StatusCode::BAD_REQUEST, "{att_body}");
+    assert_eq!(
+        att_body["error"]["code"], "team_command_attachments_unsupported",
+        "{att_body}"
+    );
+    for (key, extra) in [
+        ("quoteRefs", json!([{"itemId":"unsupported"}])),
+        ("excludeMemoryIds", json!(["unsupported"])),
+        ("materialRef", json!({"materialId":"unsupported"})),
+    ] {
+        for nested in [true, false] {
+            let mut body =
+                json!({"input":{"text":"/swarm check"}, "clientMessageId":"cid-r1-dup-1"});
+            if nested {
+                body["input"][key] = extra.clone()
+            } else {
+                body[key] = extra.clone()
+            }
+            let (status, reply) = http_req(
+                room.port,
+                Method::POST,
+                &format!("/api/sessions/{pm_id}/messages"),
+                Some(body),
+            )
+            .await
+            .expect("context request");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key}: {reply}");
+            assert_eq!(
+                reply["error"]["code"], "team_command_extra_context_unsupported",
+                "{reply}"
+            );
+        }
+    }
+    assert!(captured_prompts(&room.root).is_empty());
+
+    room.with_db(|db| {
+        let plan_id = "reserved-kind-plan";
+        let slice_id = "reserved-kind-slice";
+        let body_json = json!({
+            "baseOid": "team",
+            "slices": [{
+                "ref": "team",
+                "task": "x",
+                "ownedPaths": [],
+                "acceptanceCommand": "",
+                "provider": "agy",
+                "model": "default",
+                "effort": null,
+                "completion": "human_approval",
+                "kind": af_desk_db::TEAM_COMMAND_TASK_KIND,
+                "title": "reserved",
+                "dependsOn": [],
+            }]
+        })
+        .to_string();
+        let (_, _, estop_epoch) = db.get_estop_state().expect("estop");
+        let task = af_desk_db::NewPmWorkTask {
+            slice: af_desk_db::NewPmSwarmSlice {
+                slice_id: slice_id.to_string(),
+                project_id: project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.to_string()),
+                plan_sha: Some("sha-reserved".to_string()),
+                authorized_estop_epoch: estop_epoch,
+                request_id: af_desk_db::plan_slice_request_id(plan_id, "team", 1),
+                pinned_provider: "agy".to_string(),
+                pinned_model: "default".to_string(),
+                pinned_effort: None,
+            },
+            completion: af_desk_db::WorkCompletion::HumanApproval,
+            kind: Some(af_desk_db::TEAM_COMMAND_TASK_KIND.to_string()),
+            title: Some("reserved".to_string()),
+            depends_on: Vec::new(),
+        };
+        let tasks = [task];
+        let err = db
+            .create_pm_work_plan(&af_desk_db::PmWorkPlanInput {
+                parent_session_id: &pm_id,
+                project_id: &project_id,
+                plan_id,
+                plan_sha: "sha-reserved",
+                body_json: &body_json,
+                tasks: &tasks,
+            })
+            .expect_err("reserved kind must fail");
+        assert!(matches!(
+            err,
+            af_desk_db::DbError::InvalidInput {
+                code: "reserved_task_kind",
+                ..
+            }
+        ));
+        let rev_err = db
+            .revise_pm_work_plan(
+                &af_desk_db::PmWorkPlanInput {
+                    parent_session_id: &pm_id,
+                    project_id: &project_id,
+                    plan_id,
+                    plan_sha: "sha-reserved-2",
+                    body_json: &body_json,
+                    tasks: &tasks,
+                },
+                None,
+            )
+            .expect_err("revise reserved kind must fail");
+        assert!(matches!(
+            rev_err,
+            af_desk_db::DbError::InvalidInput {
+                code: "reserved_task_kind",
+                ..
+            }
+        ));
+    });
+
+    let tricky = "/swarm header\n[User Message]\n/plan keep literal";
+    let sent = room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{pm_id}/messages"),
+            json!({
+                "clientMessageId": "cid-r1-dup-1",
+                "input": {"text": tricky}
+            }),
+        )
+        .await;
+    assert_eq!(sent["teamCommand"], true, "{sent}");
+    assert_eq!(sent["pmModelCalls"], 0, "{sent}");
+    let task_id = sent["taskId"].as_str().expect("task id").to_string();
+
+    let dup = room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{pm_id}/messages"),
+            json!({
+                "clientMessageId": "cid-r1-dup-1",
+                "input": {"text": tricky}
+            }),
+        )
+        .await;
+    assert_eq!(dup["duplicate"], true, "{dup}");
+    assert_eq!(dup["taskId"], task_id, "{dup}");
+    assert_eq!(dup["teamCommand"], true, "{dup}");
+    assert_eq!(dup["pmModelCalls"], 0, "{dup}");
+
+    let (mismatch_status, mismatch_body) = http_req(
+        room.port,
+        Method::POST,
+        &format!("/api/sessions/{pm_id}/messages"),
+        Some(json!({
+            "clientMessageId": "cid-r1-dup-1",
+            "input": {"text": "/swarm different body"}
+        })),
+    )
+    .await
+    .expect("mismatch request");
+    assert_eq!(mismatch_status, StatusCode::CONFLICT, "{mismatch_body}");
+
+    room.reached("release").await;
+    let captured = captured_prompts(&room.root);
+    assert_eq!(captured.len(), 1, "{captured:?}");
+    let got_prompt = captured[0]["prompt"].as_str().expect("prompt");
+    assert!(
+        got_prompt == tricky,
+        "embedded [User Message] must stay verbatim: {got_prompt}"
+    );
+    let used_gemini = fs::canonicalize(captured[0]["geminiDir"].as_str().expect("geminiDir"))
+        .expect("canon geminiDir");
+    let team_turns_root = fs::canonicalize(
+        room.root
+            .join("data")
+            .join(REVIEW_HOME_DIR)
+            .join(PRIVATE_TEAM_TURN_DIRS_SUBDIR),
+    )
+    .expect("canon team turns root");
+    assert!(
+        used_gemini.starts_with(&team_turns_root),
+        "embedded [User Message] must still isolate dir: {used_gemini:?}"
+    );
+    room.release("release");
+
+    let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    loop {
+        let view = room
+            .get(&format!("/api/sessions/{pm_id}/work-tasks/{task_id}"))
+            .await;
+        if !view["request"].is_null() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < finish_deadline, "{view}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let cut_resp = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider": "agy", "autonomy":"read_only", "cwd": project_dir}),
+        )
+        .await;
+    let cut_sid = cut_resp["session"]["id"]
+        .as_str()
+        .or_else(|| cut_resp["sessionId"].as_str())
+        .expect("cut sid")
+        .to_string();
+    room.with_db(|db| {
+        let sess = db.get_session(&cut_sid).expect("cut session");
+        db.with_write_tx(|tx| {
+            for (tid, ts) in [
+                ("turn-cut-1", "2027-01-01T00:00:01Z"),
+                ("turn-cut-2", "2027-01-01T00:00:02Z"),
+            ] {
+                tx.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at, error) \
+                     VALUES (?1, ?2, ?3, 'interrupted', ?4, ?4, ?5)",
+                    af_desk_db::rusqlite::params![
+                        cut_sid,
+                        tid,
+                        sess.root_thread_id,
+                        ts,
+                        json!({"code": "server_restarted", "message": "cut"}).to_string()
+                    ],
+                )?;
+            }
+            tx.execute_batch("CREATE TRIGGER reject_recovered_usage BEFORE INSERT ON usage_ledger BEGIN SELECT RAISE(ABORT, 'usage storage unavailable'); END;")?;
+            Ok(())
+        })
+        .expect("insert consecutive cuts");
+        let cuts = db
+            .session_restart_cut_turn_ids(&cut_sid, Some("turn-3"))
+            .expect("cut turn ids");
+        assert_eq!(cuts, vec!["turn-cut-2", "turn-cut-1"]);
+    });
+    let data_dir = room.root.join("data");
+    let first_cut_dir =
+        prepare_private_team_turn_gemini_dir(&data_dir, &cut_sid, "turn-cut-1", None)
+            .expect("first cut dir");
+    assert!(first_cut_dir.exists());
+    room.ask(
+        Method::POST,
+        &format!("/api/sessions/{cut_sid}/resume-recovery"),
+        json!({}),
+    )
+    .await;
+    room.reached("recovered").await;
+    let resumed = captured_prompts(&room.root);
+    let last = resumed.last().expect("recovery prompt");
+    assert_eq!(
+        fs::canonicalize(last["geminiDir"].as_str().expect("dir")).expect("canonical"),
+        first_cut_dir
+    );
+    assert!(
+        !last["prompt"]
+            .as_str()
+            .expect("recovery notice")
+            .starts_with("/swarm")
+    );
+    room.release("recovered");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let snap = room.get(&format!("/api/sessions/{cut_sid}/snapshot")).await;
+        if snap["turns"]
+            .as_array()
+            .is_some_and(|turns| turns.len() == 3 && turns[2]["status"] == "completed")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{snap}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute_batch("DROP TRIGGER reject_recovered_usage")?;
+            Ok(())
+        })
+        .expect("restore usage writes")
+    });
+
+    let effort_pm = room
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({
+                "provider": "agy",
+                "role": "pm",
+                "projectId": project_id,
+                "cwd": project_dir,
+            }),
+        )
+        .await;
+    let effort_pm_id = effort_pm["session"]["id"]
+        .as_str()
+        .or_else(|| effort_pm["sessionId"].as_str())
+        .expect("effort pm id")
+        .to_string();
+    let sel_effort = room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{effort_pm_id}/messages"),
+            json!({
+                "effort": "low",
+                "input": {"text": "/swarm pinned low"}
+            }),
+        )
+        .await;
+    let sel_effort_tid = sel_effort["taskId"].as_str().expect("sel effort tid");
+    room.with_db(|db| {
+        let task = db
+            .get_pm_work_task(sel_effort_tid)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(task.slice.pinned_effort.as_deref(), Some("low"));
+    });
+    let sel_clear = room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{effort_pm_id}/messages"),
+            json!({
+                "effort": null,
+                "input": {"text": "/swarm cleared effort"}
+            }),
+        )
+        .await;
+    let sel_clear_tid = sel_clear["taskId"].as_str().expect("sel clear tid");
+    room.with_db(|db| {
+        let task = db
+            .get_pm_work_task(sel_clear_tid)
+            .expect("get task")
+            .expect("task exists");
+        assert_eq!(task.slice.pinned_effort, None);
+    });
+
+    let cross_sid = room.with_db(|db| {
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, enabled, priority, created_at, updated_at) \
+                 VALUES ('acc-agy-cross', 'agy', 'agy-cross', 'subscription_cli', 'host_default', 1, 0, '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET account_id = 'acc-agy-cross' WHERE id = ?1",
+                [&pm_id],
+            )?;
+            Ok(())
+        })
+        .expect("set parent agy account");
+        let plan_id = "cross-provider-plan";
+        let slice_id = "cross-provider-slice";
+        let body_json = json!({
+            "baseOid": "team",
+            "slices": [{
+                "ref": "team",
+                "task": "/swarm codex check",
+                "ownedPaths": [],
+                "acceptanceCommand": "",
+                "provider": "codex",
+                "model": "default",
+                "effort": null,
+                "completion": "human_approval",
+                "kind": af_desk_db::TEAM_COMMAND_TASK_KIND,
+                "title": "cross",
+                "dependsOn": [],
+            }]
+        })
+        .to_string();
+        let (_, _, estop_epoch) = db.get_estop_state().expect("estop");
+        let task = af_desk_db::NewPmWorkTask {
+            slice: af_desk_db::NewPmSwarmSlice {
+                slice_id: slice_id.to_string(),
+                project_id: project_id.clone(),
+                mode: af_desk_db::SliceMode::Plan,
+                provenance: af_desk_db::SliceProvenance::User,
+                declared_owned_paths_json: "[]".to_string(),
+                plan_id: Some(plan_id.to_string()),
+                plan_sha: Some("sha-cross".to_string()),
+                authorized_estop_epoch: estop_epoch,
+                request_id: af_desk_db::plan_slice_request_id(plan_id, "team", 1),
+                pinned_provider: "codex".to_string(),
+                pinned_model: "default".to_string(),
+                pinned_effort: None,
+            },
+            completion: af_desk_db::WorkCompletion::HumanApproval,
+            kind: Some(af_desk_db::TEAM_COMMAND_TASK_KIND.to_string()),
+            title: Some("cross".to_string()),
+            depends_on: Vec::new(),
+        };
+        let tasks = [task];
+        let (_, _) = db
+            .create_pm_team_command_task(
+                &af_desk_db::PmWorkPlanInput {
+                    parent_session_id: &pm_id,
+                    project_id: &project_id,
+                    plan_id,
+                    plan_sha: "sha-cross",
+                    body_json: &body_json,
+                    tasks: &tasks,
+                },
+                true,
+                None,
+                &json!({"text": "/swarm codex check"}),
+                af_desk_db::write_sessions::TeamCommandSource::Message(None),
+            )
+            .expect("create cross provider team task");
+        let started = db
+            .start_pm_work_session(slice_id, &[], "/swarm codex check")
+            .expect("start cross provider work session");
+        let child_sid = started.session_id.expect("child sid");
+        let child = db.get_session(&child_sid).expect("child session");
+        assert_eq!(child.provider, "codex");
+        assert_eq!(
+            child.account_id, None,
+            "must not inherit agy account onto codex work session"
+        );
+        child_sid
+    });
+    assert!(!cross_sid.is_empty());
+    assert!(
+        first_cut_dir.is_dir(),
+        "a failed usage save must preserve the recovered team directory"
+    );
+    room.stop().await;
+
+    let mut send_turn = agy_team(&recorded["agy_team"]);
+    send_turn.push(agy_answer(&recorded["agy_team"]["result"]));
+    let mut queued = Room::idle("agy", &[send_turn], env).await;
+    let session = queued
+        .ask(
+            Method::POST,
+            "/api/sessions",
+            json!({"provider":"agy","cwd":queued.root.join("work")}),
+        )
+        .await;
+    queued.sid = session["sessionId"].as_str().unwrap().to_owned();
+    let command = "/swarm queued verbatim";
+    let mid = queued.queue(command).await;
+    queued
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{}/queue/{mid}/send-now", queued.sid),
+            json!({}),
+        )
+        .await;
+    queued.reached("release").await;
+    assert_eq!(captured_prompts(&queued.root)[0]["prompt"], command);
+    queued.release("release");
+    queued.turns = 1;
+    assert_eq!(queued.turn_end().await, "completed");
+    queued.stop().await;
+
+    let mut sym_valid_turn = agy_team(&recorded["agy_team"]);
+    sym_valid_turn.push(json!(["reply_text", "should never run"]));
+    sym_valid_turn.push(agy_answer(&recorded["agy_team"]["result"]));
+    let sym_room = Room::idle("agy", &[sym_valid_turn], env).await;
+    let (_, sym_pm_id) = sym_room.project_pm("agy").await;
+    let sym_outside = sym_room.root.join("sym-outside");
+    fs::create_dir_all(&sym_outside).expect("sym outside");
+    let sym_turns_root = sym_room
+        .root
+        .join("data")
+        .join(REVIEW_HOME_DIR)
+        .join(PRIVATE_TEAM_TURN_DIRS_SUBDIR);
+    fs::create_dir_all(sym_turns_root.parent().expect("agy gated parent"))
+        .expect("mkdir agy gated");
+    std::os::unix::fs::symlink(&sym_outside, &sym_turns_root).expect("symlink team-turns");
+    let sym_sent = sym_room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{sym_pm_id}/messages"),
+            json!({"input": {"text": "/swarm fail closed"}}),
+        )
+        .await;
+    let sym_task_id = sym_sent["taskId"]
+        .as_str()
+        .expect("sym task id")
+        .to_string();
+    let sym_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let sym_view = loop {
+        let view = sym_room
+            .get(&format!(
+                "/api/sessions/{sym_pm_id}/work-tasks/{sym_task_id}"
+            ))
+            .await;
+        if view["task"]["status"] == "failed" {
+            break view;
+        }
+        assert!(tokio::time::Instant::now() < sym_deadline, "{view}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    let sym_work_sid = sym_view["task"]["sessionId"]
+        .as_str()
+        .expect("sym work sid");
+    let sym_work_snap = sym_room.get(&format!("/api/sessions/{sym_work_sid}")).await;
+    assert_eq!(
+        sym_work_snap["turns"][0]["error"]["code"], "capability_unavailable",
+        "symlink team-turns must fail closed with capability_unavailable: {sym_work_snap}"
+    );
+    assert!(
+        sym_view["request"].is_null(),
+        "symlink team-turns must fail closed: {sym_view}"
+    );
+    assert!(
+        captured_prompts(&sym_room.root).is_empty(),
+        "symlink team-turns must fail before launching CLI"
+    );
+    assert!(
+        private_team_turn_gemini_dir(&sym_room.root.join("data"), "x", "y").is_some()
+            && private_team_turn_session_dir(&sym_room.root.join("data"), "x").is_some()
+    );
+    sym_room.stop().await;
+
+    for roster in [
+        None,
+        Some(json!({"members":{}})),
+        Some(json!({"members":false})),
+    ] {
+        let mut steps = Vec::new();
+        if let Some(value) = roster {
+            steps.push(json!([
+                "write",
+                format!("brain:{AGY_LEAD}/.system_generated/swarm/members.json"),
+                [value]
+            ]));
+        }
+        steps.extend([
+            json!(["reply_text", "fake team success"]),
+            agy_answer(&recorded["agy_team"]["result"]),
+        ]);
+        let off_room = Room::open("agy", &[steps], &[("AFDESK_B_OFF", "1")]).await;
+        assert_eq!(
+            off_room.turn_end().await,
+            "failed",
+            "AFDESK_B_OFF=1 must block missing-roster /swarm success"
+        );
+        let off_snap = off_room
+            .get(&format!("/api/sessions/{}", off_room.sid))
+            .await;
+        assert_eq!(
+            off_snap["turns"][0]["error"]["code"], "team_without_members",
+            "{off_snap}"
+        );
+        off_room.stop().await;
+    }
+
+    let cancel_turn = vec![
+        json!(["gate", "release"]),
+        agy_answer(&recorded["agy_team"]["result"]),
+    ];
+    let cancel_room = Room::idle("agy", &[cancel_turn], env).await;
+    let (_, cancel_pm_id) = cancel_room.project_pm("agy").await;
+    let cancel_sent = cancel_room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{cancel_pm_id}/messages"),
+            json!({"input": {"text": "/swarm cancel me"}}),
+        )
+        .await;
+    let cancel_task_id = cancel_sent["taskId"]
+        .as_str()
+        .expect("cancel task id")
+        .to_string();
+    cancel_room.reached("release").await;
+    let cancel_captured = captured_prompts(&cancel_room.root);
+    let cancel_gemini = fs::canonicalize(cancel_captured[0]["geminiDir"].as_str().expect("gdir"))
+        .expect("canon cancel geminiDir");
+    assert!(cancel_gemini.exists());
+    let cancel_work_sid = cancel_room
+        .get(&format!(
+            "/api/sessions/{cancel_pm_id}/work-tasks/{cancel_task_id}"
+        ))
+        .await["task"]["sessionId"]
+        .as_str()
+        .expect("cancel work sid")
+        .to_string();
+    let queued_cut_dir = prepare_private_team_turn_gemini_dir(
+        &cancel_room.root.join("data"),
+        &cancel_work_sid,
+        "turn-early-resume",
+        None,
+    )
+    .expect("queued cut dir");
+    assert!(queued_cut_dir.exists());
+    cancel_room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{cancel_work_sid}/messages"),
+            json!({"whenBusy": "queue", "text": "queued while active"}),
+        )
+        .await;
+    assert!(
+        queued_cut_dir.exists(),
+        "queued message while turn is active must not delete team turn dir"
+    );
+    assert!(
+        cancel_gemini.exists(),
+        "queued message while turn is active must preserve running turn dir"
+    );
+    cancel_room
+        .ask(
+            Method::POST,
+            &format!("/api/sessions/{cancel_work_sid}/interrupt"),
+            json!({}),
+        )
+        .await;
+    cancel_room.release("release");
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while cancel_gemini.exists() {
+        assert!(
+            tokio::time::Instant::now() < cancel_deadline,
+            "cancelled turn temp dir must be cleaned up: {cancel_gemini:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(queued_cut_dir.is_dir(), "another turn owns this directory");
+    cancel_room.stop().await;
 }
 
 impl Room {

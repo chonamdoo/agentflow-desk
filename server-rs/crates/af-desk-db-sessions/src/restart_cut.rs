@@ -73,4 +73,39 @@ impl SessionsDb<'_> {
             Ok(cut.unwrap_or(false))
         })
     }
+
+    pub fn session_restart_cut_turn_ids(
+        &self,
+        session_id: &str,
+        exclude_turn_id: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let sql = concat!(
+                "SELECT cut.id FROM turns AS cut ",
+                "WHERE cut.session_id = ?1 ",
+                "  AND CASE WHEN json_valid(cut.error) THEN json_extract(cut.error, '$.code') END = 'server_restarted' ",
+                "  AND NOT EXISTS (",
+                "      SELECT 1 FROM turns AS later ",
+                "      WHERE later.session_id = cut.session_id AND later.status != 'queued' ",
+                "        AND (?2 IS NULL OR later.id != ?2) ",
+                "        AND COALESCE(CASE WHEN json_valid(later.error) THEN json_extract(later.error, '$.code') END, '') != 'server_restarted' ",
+                "        AND ",
+                later_ran_after_cut!(),
+                " ",
+                "        AND NOT EXISTS (",
+                "            SELECT 1 FROM items ",
+                "            WHERE items.session_id = later.session_id AND items.thread_id = later.thread_id ",
+                "              AND items.turn_id = later.id AND items.kind = 'user_message' ",
+                "              AND items.status = 'cancelled')) ",
+                "ORDER BY cut.completed_at DESC, cut.rowid DESC"
+            );
+            let mut stmt = conn.prepare(sql)?;
+            let ids = stmt
+                .query_map(rusqlite::params![session_id, exclude_turn_id], |row| {
+                    row.get(0)
+                })?
+                .collect::<Result<Vec<String>, _>>()?;
+            Ok(ids)
+        })
+    }
 }

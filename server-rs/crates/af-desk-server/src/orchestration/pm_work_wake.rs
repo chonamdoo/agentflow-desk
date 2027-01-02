@@ -96,6 +96,9 @@ fn work_changes(
     let mut changes = Vec::new();
     let mut plans: Vec<(&str, Vec<(&PmWorkTask, Standing)>)> = Vec::new();
     for task in &snapshot.tasks {
+        if task.is_team_command() {
+            continue;
+        }
         let standing = snapshot.standing(task);
         if needs_pm(task, &standing, stopped_by_user, pending_restart) {
             changes.push(WorkChange {

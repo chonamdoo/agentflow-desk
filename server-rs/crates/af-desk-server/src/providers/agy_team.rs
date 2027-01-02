@@ -24,6 +24,7 @@ pub const UNSHIP_TRIGGER: &str = "Remove agy_team.rs, its TeamSpec in the agy de
 
 pub const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 pub const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
+pub const READ_ONLY_TEAM_FILE_READ_HINT: &str = "This is a read-only team turn. Use file reading tools instead of shell commands because shell commands are denied and will stop the turn.";
 const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
 const DEFAULT_GEMINI_DIR: &str = ".gemini";
 const BRAIN_DIR: &str = "brain";
@@ -39,6 +40,8 @@ const TEAMMATE_ERROR: &str =
 
 pub const TEAM: TeamSpec = TeamSpec {
     command: Some("/swarm"),
+    per_turn_private_dir: true,
+    read_only_file_hint: Some(READ_ONLY_TEAM_FILE_READ_HINT),
     records: Some(TeamRecordSpec {
         locate,
         digest: || Box::new(AgyTeammate::default()),
@@ -414,8 +417,8 @@ impl AgyTeam {
     }
 
     pub fn has_no_teammates(&self) -> bool {
-        self.roster != Roster::Unreadable
-            && !self.mates.values().any(|mate| {
+        self.roster != Roster::Present
+            || !self.mates.values().any(|mate| {
                 let may_have_come =
                     mate.attendance == Attendance::ThisTurn || mate.reading == Reading::Lost;
                 may_have_come && TeammateKind::of_role(Some(&mate.role)) == TeammateKind::Member
@@ -557,6 +560,15 @@ struct Rostered {
     name: String,
     role: String,
     model: Option<String>,
+}
+
+pub fn roster_has_no_teammates(brain: &Path, lead: &str) -> bool {
+    match rostered(brain, lead) {
+        Ok(members) => !members
+            .iter()
+            .any(|mate| TeammateKind::of_role(Some(&mate.role)) == TeammateKind::Member),
+        Err(RecordError::Missing | RecordError::Unreadable) => true,
+    }
 }
 
 fn rostered(root: &Path, lead: &str) -> Result<Vec<Rostered>, RecordError> {

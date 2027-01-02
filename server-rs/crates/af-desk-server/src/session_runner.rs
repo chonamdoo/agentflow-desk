@@ -65,8 +65,8 @@ use crate::providers::ProviderError;
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
-    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
-    run_turn_with_live_progress_and_control,
+    self, LiveProgressStreamConfig, ProviderCli, SessionTurnInput, TurnExecutionControl,
+    TurnHandles, TurnPromptPayload, run_session_turn,
 };
 use crate::providers::live_progress::{
     NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry, SubagentState,
@@ -112,6 +112,11 @@ mod bracket_fallback;
 mod known_secrets;
 mod live_tool_calls;
 mod running_usage;
+mod team_turn;
+pub use team_turn::clear_idle_team_turn_dirs;
+pub(crate) use team_turn::turn_db_failed;
+use team_turn::{TeamTurnDirGuard, maybe_open_team_command_result_request, resolve_team_turn_dir};
+pub use team_turn::{check_queued_team_command, team_command_text};
 
 use known_secrets::KnownSecrets;
 use live_tool_calls::{LiveToolCalls, queued_tool_calls, record_redactor, redact_text};
@@ -2538,6 +2543,7 @@ pub struct QueuedTurnPolicyCheck<'a> {
 }
 
 pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), DbError> {
+    check_queued_team_command(check.session, check.provider, check.input, "queue")?;
     let settings = read_settings_json(check.data_dir);
     let raw = resolve_raw_session_autonomy_on_db(check.db, &settings, check.session);
     let autonomy = crate::policy_shadow::build_session_autonomy_input(
@@ -8544,6 +8550,7 @@ async fn persist_interrupted_files(
     })
     .await
     {
+        turn_db_failed();
         eprintln!("Failed to record interrupted turn file activity: {err}");
     }
     sync_db_events_and_notify(db, realtime).await;
@@ -8636,6 +8643,7 @@ async fn fail_turn_and_notify_extra(
     })
     .await
     {
+        turn_db_failed();
         eprintln!("Failed to record session turn failure: {err}");
     }
     if code == "auth_required" {
@@ -9583,6 +9591,7 @@ pub async fn persist_usage_snapshot(
     })
     .await
     {
+        turn_db_failed();
         eprintln!("Failed to persist turn usage: {err}");
         return;
     }
@@ -9908,6 +9917,8 @@ impl TurnSettlement {
 }
 
 struct GatedSessionAttemptCtx<'a> {
+    prompt: TurnPromptPayload<'a>,
+    command_handoff: Option<String>,
     cli_settled: &'a CliSettledSignal,
     db: &'a Arc<DeskDb>,
     state: &'a SessionRuntimeState,
@@ -10321,6 +10332,13 @@ async fn run_gated_session_turn_attempt(
         authorized_estop_epoch: ctx.authorized_estop_epoch,
         seed_entries: initial_todos.clone(),
     });
+    let team_turn_dir = match resolve_team_turn_dir(ctx, transport).await {
+        Ok(dir) => dir,
+        Err(err) => {
+            revoke_skill_mcp();
+            return GatedSessionAttemptOutcome::Finished(Box::new(Err(err)));
+        }
+    };
     let team_records = SupportedProvider::from_id(ctx.provider_label)
         .ok()
         .and_then(|provider| {
@@ -10331,9 +10349,17 @@ async fn run_gated_session_turn_attempt(
                 ctx.data_dir,
             )
         });
-    let record_root = team_records
+    let record_root = team_turn_dir
         .as_ref()
-        .map(|records| records.root().to_path_buf());
+        .map(|dir| {
+            dir.join(crate::agy_account::REVIEW_APP_DATA_DIR)
+                .join("brain")
+        })
+        .or_else(|| {
+            team_records
+                .as_ref()
+                .map(|records| records.root().to_path_buf())
+        });
     let team_records = match team_records {
         Some(records) => follow_after_earlier_turns(ctx, records).await,
         None => None,
@@ -10442,7 +10468,7 @@ async fn run_gated_session_turn_attempt(
         .unzip();
     let transport = question_transport.as_ref().unwrap_or(transport);
     let mut outcome = {
-        let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
+        let mut cli_fut = std::pin::pin!(run_session_turn(
             cli,
             transport,
             handles,
@@ -10457,6 +10483,11 @@ async fn run_gated_session_turn_attempt(
                 chat_id: Some(ctx.session_id.to_string()),
                 cli_process_tracker: Some(cli_tracker),
                 expected_session_identity,
+            },
+            SessionTurnInput {
+                prompt: ctx.prompt,
+                command_handoff: ctx.command_handoff.as_deref(),
+                team_turn_dir
             },
             |signal| {
                 if let Some(recorder) = ctx.first_output {
@@ -10506,7 +10537,9 @@ async fn run_gated_session_turn_attempt(
                         d.record_unfinished_turn_answer(&sid, &tid, &answer)
                     })
                     .await;
-                    if saved.is_ok() {
+                    if saved.is_err() {
+                        turn_db_failed();
+                    } else {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     }
                 }
@@ -10550,10 +10583,14 @@ async fn run_gated_session_turn_attempt(
     if !answered && let Some(material) = ctx.material {
         material.withdraw_unused_start(ctx.db, evidence_sink).await;
     }
+    let drain_error = live_progress_drain_error(&drain_report);
+    if drain_error.is_some() {
+        turn_db_failed();
+    }
     match outcome {
         GatedSessionAttemptOutcome::Finished(boxed) => match *boxed {
             Ok(output) => {
-                if let Some(err) = live_progress_drain_error(&drain_report) {
+                if let Some(err) = drain_error {
                     GatedSessionAttemptOutcome::Finished(Box::new(Err(err)))
                 } else {
                     GatedSessionAttemptOutcome::Finished(Box::new(Ok(output)))
@@ -11231,7 +11268,7 @@ fn spawn_live_todo_plan_worker(
     cfg: LiveTodoPlanConfig,
 ) -> LiveTodoPlanWorker {
     let (tx, mut rx) = tokio::sync::mpsc::channel(LIVE_TODO_PLAN_QUEUE_CAP);
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(team_turn::track_turn_saves(async move {
         let mut op_seq: u64 = 0;
         while let Some(change) = rx.recv().await {
             op_seq = op_seq.saturating_add(1);
@@ -11294,21 +11331,25 @@ fn spawn_live_todo_plan_worker(
                     );
                 }
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::SkippedAborted)) => {
+                    turn_db_failed();
                     eprintln!(
                         "Skipped live session todo plan after abort/timeout for {session_id}:{turn_id}"
                     );
                 }
                 Ok(Ok(crate::session_todos::LiveTodoPlanPersistOutcome::Error(err))) => {
+                    turn_db_failed();
                     eprintln!(
                         "Failed to persist live session todo plan for {session_id}:{turn_id}: {err}"
                     );
                 }
                 Ok(Err(err)) => {
+                    turn_db_failed();
                     eprintln!(
                         "Failed to run live session todo plan task for {session_id}:{turn_id}: {err}"
                     );
                 }
                 Err(_) => {
+                    turn_db_failed();
                     eprintln!(
                         "Timed out persisting live session todo plan for {session_id}:{turn_id}"
                     );
@@ -11321,7 +11362,7 @@ fn spawn_live_todo_plan_worker(
                 )) => {}
             }
         }
-    });
+    }));
     LiveTodoPlanWorker { tx, handle }
 }
 
@@ -12204,7 +12245,7 @@ fn spawn_live_progress_consumer(
     let handled = Arc::new(AtomicUsize::new(0));
     let handled_by_task = Arc::clone(&handled);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(team_turn::track_turn_saves(async move {
         let todo_worker = todo_plan_config.map(|cfg| {
             spawn_live_todo_plan_worker(
                 Arc::clone(&db),
@@ -12306,6 +12347,7 @@ fn spawn_live_progress_consumer(
                 .is_err()
             {
                 abort_handle.abort();
+                turn_db_failed();
                 eprintln!(
                     "Timed out draining live session todo plan worker for {}:{}",
                     projector.session_id, projector.turn_id
@@ -12313,7 +12355,7 @@ fn spawn_live_progress_consumer(
             }
         }
         report
-    });
+    }));
     (tx, handle, handled)
 }
 
@@ -12703,6 +12745,7 @@ pub fn spawn_session_turn_holding_workspace(
         authorized_estop_epoch: i64,
         mut cancel_rx: oneshot::Receiver<()>,
         cli_settled: &CliSettledSignal,
+        drain: &mut bool,
     ) {
         let SpawnTurnParams {
             db,
@@ -12782,7 +12825,7 @@ pub fn spawn_session_turn_holding_workspace(
             if cc_decision == crate::completion_checks::AutoTurnStartDecision::Denied {
                 crate::held_queue::clear_owner_send_now(&session.id, &turn_id);
                 if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -12815,8 +12858,7 @@ pub fn spawn_session_turn_holding_workspace(
                     crate::held_queue::PreStartStartResult::FallthroughDrain => {
                         if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
                         {
-                            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                                .await;
+                            *drain = true;
                         }
                         return;
                     }
@@ -12880,7 +12922,7 @@ pub fn spawn_session_turn_holding_workspace(
             if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                 fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
                     .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                *drain = true;
             }
             return;
         }
@@ -12920,7 +12962,7 @@ pub fn spawn_session_turn_holding_workspace(
                         None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13030,7 +13072,7 @@ pub fn spawn_session_turn_holding_workspace(
                         None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13124,7 +13166,7 @@ pub fn spawn_session_turn_holding_workspace(
                     None,
                 )
                 .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                *drain = true;
             }
             return;
         }
@@ -13186,7 +13228,7 @@ pub fn spawn_session_turn_holding_workspace(
                     None,
                 )
                 .await;
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                *drain = true;
             }
             return;
         }
@@ -13209,7 +13251,7 @@ pub fn spawn_session_turn_holding_workspace(
                     .await;
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, code, &message, None, None).await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13268,7 +13310,7 @@ pub fn spawn_session_turn_holding_workspace(
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, error.code, &message, None, None)
                         .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13446,8 +13488,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -13509,8 +13550,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -13537,7 +13577,7 @@ pub fn spawn_session_turn_holding_workspace(
                     .await;
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, code, &msg, None, None).await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13583,7 +13623,7 @@ pub fn spawn_session_turn_holding_workspace(
                         None,
                     )
                     .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13624,7 +13664,7 @@ pub fn spawn_session_turn_holding_workspace(
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
                         .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13648,7 +13688,7 @@ pub fn spawn_session_turn_holding_workspace(
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
                         .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    *drain = true;
                 }
                 return;
             }
@@ -13752,8 +13792,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -13791,6 +13830,8 @@ pub fn spawn_session_turn_holding_workspace(
         let mut session_skill_mcp = prepared_turn.skill_mcp;
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
+        let payload = TurnPromptPayload::classify(provider, &prompt);
+        let framed = matches!(payload, TurnPromptPayload::Framed);
         let mut instructions = prepared_turn.instructions;
         let mut prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let mut token_saver_delivery = prepared_turn.token_saver_delivery;
@@ -13877,8 +13918,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -14023,8 +14063,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -14089,8 +14128,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -14221,14 +14259,7 @@ pub fn spawn_session_turn_holding_workspace(
                                     None,
                                 )
                                 .await;
-                                drain_next_queued_turn(
-                                    &db,
-                                    &state,
-                                    &realtime,
-                                    &data_dir,
-                                    &session.id,
-                                )
-                                .await;
+                                *drain = true;
                             }
                             return;
                         }
@@ -14628,8 +14659,7 @@ pub fn spawn_session_turn_holding_workspace(
                             None,
                         )
                         .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                     return;
                 }
@@ -14679,7 +14709,7 @@ pub fn spawn_session_turn_holding_workspace(
             provider.try_launch_in(
                 Some(&data_dir),
                 &TurnRequest {
-                    prompt: launch_prompt,
+                    prompt: payload.for_launch(launch_prompt),
                     resume_token: session.resume_token.as_deref(),
                     model: effective_session_model.as_deref(),
                     effort: session.effort.as_deref(),
@@ -14730,7 +14760,8 @@ pub fn spawn_session_turn_holding_workspace(
                 model: effective_session_model.as_deref(),
             },
         );
-        let recall_enabled = crate::approved_recall::approved_recall_enabled(&data_dir);
+        let recall_enabled = matches!(payload, TurnPromptPayload::Framed)
+            && crate::approved_recall::approved_recall_enabled(&data_dir);
         let memory_free_transport = (recall_enabled && !is_queued_recovery)
             .then(|| {
                 launch_session_turn(&effective_prompt)
@@ -14828,8 +14859,7 @@ pub fn spawn_session_turn_holding_workspace(
                     let session_lock = state.session_lock(&session.id);
                     let _drain_guard = session_lock.lock().await;
                     if !has_active_turn(&state, &session.id) {
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
+                        *drain = true;
                     }
                 }
                 return;
@@ -14922,7 +14952,16 @@ pub fn spawn_session_turn_holding_workspace(
         let first_output_recorder =
             TurnFirstOutputRecorder::new(stage_timing.mark_execution_started());
         let first_prefix_sha256 = prefix_sha256.clone();
-        let attempt_ctx = GatedSessionAttemptCtx {
+        let command_handoff = |context: &Option<String>| {
+            if framed || session.purpose == af_desk_db::WORK_SESSION_PURPOSE {
+                None
+            } else {
+                context.clone()
+            }
+        };
+        let mut attempt_ctx = GatedSessionAttemptCtx {
+            command_handoff: command_handoff(&handoff_context),
+            prompt: payload,
             cli_settled,
             db: &db,
             state: &state,
@@ -15065,7 +15104,7 @@ pub fn spawn_session_turn_holding_workspace(
                             .try_launch_in(
                                 Some(&data_dir),
                                 &TurnRequest {
-                                    prompt: &effective_prompt,
+                                    prompt: payload.for_launch(&effective_prompt),
                                     resume_token: session.resume_token.as_deref(),
                                     model: effective_session_model.as_deref(),
                                     effort: session.effort.as_deref(),
@@ -15423,7 +15462,7 @@ pub fn spawn_session_turn_holding_workspace(
                     if let Ok(reseed_base) = provider.try_launch_in(
                         Some(&data_dir),
                         &TurnRequest {
-                            prompt: &effective_prompt,
+                            prompt: payload.for_launch(&effective_prompt),
                             resume_token: None,
                             model: effective_session_model.as_deref(),
                             effort: session.effort.as_deref(),
@@ -15482,6 +15521,7 @@ pub fn spawn_session_turn_holding_workspace(
                         ));
                         let (reseed_fut_cli, reseed_fut_transport) =
                             role_extras.exec_target(&cli, &active_transport);
+                        attempt_ctx.command_handoff = command_handoff(&handoff_context);
                         maybe_outcome = match run_gated_session_turn_attempt(
                             &attempt_ctx,
                             &reseed_fut_cli,
@@ -15653,7 +15693,7 @@ pub fn spawn_session_turn_holding_workspace(
                 let Ok(retry_base) = provider.try_launch_in(
                     Some(&data_dir),
                     &TurnRequest {
-                        prompt: &effective_prompt,
+                        prompt: payload.for_launch(&effective_prompt),
                         resume_token: (!stale_resume_cleared)
                             .then_some(session.resume_token.as_deref())
                             .flatten(),
@@ -15873,7 +15913,7 @@ pub fn spawn_session_turn_holding_workspace(
                 policy_stop_reason,
                 Some(crate::policy_shadow::StopEnforceError::TeamBudgetSpent)
             ) {
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                *drain = true;
             }
             return;
         };
@@ -16416,7 +16456,7 @@ pub fn spawn_session_turn_holding_workspace(
                             let Ok(b_base) = provider.try_launch_in(
                                 Some(&data_dir),
                                 &TurnRequest {
-                                    prompt: &effective_prompt,
+                                    prompt: payload.for_launch(&effective_prompt),
                                     resume_token: None,
                                     model: effective_session_model.as_deref(),
                                     effort: active_session.effort.as_deref(),
@@ -16467,6 +16507,7 @@ pub fn spawn_session_turn_holding_workspace(
                             ));
                             let retry_turn_id = format!("{turn_id}:retry:{_attempt_idx}");
                             let b_attempt_ctx = GatedSessionAttemptCtx {
+                                command_handoff: command_handoff(&handoff_context),
                                 requested_account: b_resolved_id.as_deref(),
                                 session: active_session,
                                 usage_meta: SessionTurnUsageMeta {
@@ -16969,7 +17010,7 @@ pub fn spawn_session_turn_holding_workspace(
                 maybe_stop_err,
                 Some(crate::policy_shadow::StopEnforceError::TeamBudgetSpent)
             ) {
-                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                *drain = true;
             }
             return;
         }
@@ -17036,7 +17077,9 @@ pub fn spawn_session_turn_holding_workspace(
                         d.record_unfinished_turn_answer(&sid_ans, &tid_ans, &ans_text)
                     })
                     .await;
-                    if saved.is_ok() {
+                    if saved.is_err() {
+                        turn_db_failed();
+                    } else {
                         sync_db_events_and_notify(&db, &realtime).await;
                     }
                 }
@@ -17137,26 +17180,29 @@ pub fn spawn_session_turn_holding_workspace(
                     )
                 };
 
-                if let Some(ts_delivery) = token_saver_delivery {
-                    ts_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(style_delivery) = response_style_delivery {
-                    style_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(core_delivery) = core_instructions_delivery {
-                    core_delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(delivery) = work_items_delivery {
-                    delivery.commit_delivered(delivered_resume_token);
-                }
-                if let Some(delivery) = ai_plan_delivery {
-                    delivery.commit_delivered(delivered_resume_token);
+                if framed {
+                    if let Some(ts_delivery) = token_saver_delivery {
+                        ts_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(style_delivery) = response_style_delivery {
+                        style_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(core_delivery) = core_instructions_delivery {
+                        core_delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(delivery) = work_items_delivery {
+                        delivery.commit_delivered(delivered_resume_token);
+                    }
+                    if let Some(delivery) = ai_plan_delivery {
+                        delivery.commit_delivered(delivered_resume_token);
+                    }
                 }
                 let prompt_dispatched = evidence_sink
                     .lock()
                     .ok()
                     .is_some_and(|ev| ev.prompt_dispatched);
-                if prompt_dispatched
+                if framed
+                    && prompt_dispatched
                     && persist_loaded_receipt
                     && !loaded_receipt.is_empty()
                     && !has_one_shot_quotes
@@ -17467,6 +17513,7 @@ pub fn spawn_session_turn_holding_workspace(
                     )
                     .await
                     {
+                        turn_db_failed();
                         fail_turn_and_notify(
                             &db,
                             &realtime,
@@ -17490,6 +17537,9 @@ pub fn spawn_session_turn_holding_workspace(
                             .as_ref()
                             .and_then(|ask_turn| ask_turn.build_finalize(&final_text));
                         let pm_delegation_isolated = pm_delegation_check.then_some(true);
+                        let team_result = (reply == TurnReply::Answered
+                            && session.purpose == af_desk_db::WORK_SESSION_PURPOSE)
+                            .then(|| final_text.clone());
                         let (committed, identity_matches) =
                             complete_turn_and_notify_with_pm_isolation(
                                 &db,
@@ -17507,6 +17557,18 @@ pub fn spawn_session_turn_holding_workspace(
                             .await;
                         if let Some(pending) = pending_turn_results.take() {
                             pending.commit().await;
+                        }
+                        if !committed {
+                            turn_db_failed();
+                        } else if let Some(text) = team_result {
+                            maybe_open_team_command_result_request(
+                                &db,
+                                &realtime,
+                                &session.id,
+                                framed,
+                                &text,
+                            )
+                            .await;
                         }
                         if committed && let Some(ref mut ask_turn) = human_check_turn {
                             ask_turn.disarm();
@@ -17889,7 +17951,7 @@ pub fn spawn_session_turn_holding_workspace(
             }
         }
         if !has_active_turn(&state, &session.id) {
-            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            *drain = true;
         }
     }
 
@@ -17899,15 +17961,29 @@ pub fn spawn_session_turn_holding_workspace(
             tx: cli_settled_tx,
             cleanups: Vec::new(),
         }));
-        run_registered_turn(
-            params,
-            provenance,
-            held_workspace,
-            authorized_estop_epoch,
-            cancel_rx,
-            &cli_settled,
-        )
-        .await;
+        let guard = TeamTurnDirGuard::new(&params);
+        let db = Arc::clone(&params.db);
+        let state = Arc::clone(&params.state);
+        let data_dir = params.data_dir.clone();
+        let realtime = Arc::clone(&params.realtime);
+        let sid = params.session.id.clone();
+        let mut drain = false;
+        guard
+            .run(run_registered_turn(
+                params,
+                provenance,
+                held_workspace,
+                authorized_estop_epoch,
+                cancel_rx,
+                &cli_settled,
+                &mut drain,
+            ))
+            .await;
+        if drain {
+            let lock = state.session_lock(&sid);
+            let _lease = lock.lock().await;
+            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &sid).await;
+        }
         if let Some(settlement) = cli_settled
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
