@@ -49,6 +49,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityReason
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityStyle
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -277,19 +279,26 @@ internal fun ChatAttachmentSheet(
                 )
             }
             if (showSideChat) {
-                AttachmentSheetOption(
-                    icon = Icons.Rounded.FormatQuote,
-                    title = "잠깐 물어보기",
-                    subtitle = sideChatSubtitle,
-                    enabled = sideChatEnabled && onOpenSideChat != null,
-                    modifier = Modifier.testTag("composer-side-chat-option"),
-                    onClick = {
-                        if (sideChatEnabled && onOpenSideChat != null) {
+                if (sideChatEnabled && onOpenSideChat != null) {
+                    AttachmentSheetOption(
+                        icon = Icons.Rounded.FormatQuote,
+                        title = "잠깐 물어보기",
+                        subtitle = sideChatSubtitle,
+                        enabled = true,
+                        modifier = Modifier.testTag("composer-side-chat-option"),
+                        onClick = {
                             onDismiss()
                             onOpenSideChat()
-                        }
-                    },
-                )
+                        },
+                    )
+                } else {
+                    NaraUnsupportedCapabilityReason(
+                        label = "잠깐 물어보기",
+                        reason = sideChatSubtitle,
+                        style = NaraUnsupportedCapabilityStyle.ROW,
+                        testTag = "composer-side-chat-option",
+                    )
+                }
             }
         }
     }

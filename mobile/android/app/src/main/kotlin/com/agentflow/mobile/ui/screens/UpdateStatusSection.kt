@@ -49,6 +49,7 @@ fun UpdateStatusSection(
     onRequestProviderCliUpdate: (ProviderId) -> Unit = {},
     onOpenCliUpdatesSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    isOnline: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveScope = host?.scope ?: updatesState.activeScope
@@ -97,6 +98,7 @@ fun UpdateStatusSection(
                 scope = effectiveScope,
                 isLoading = updatesState.isLoading,
                 isRefreshing = updatesState.isRefreshing,
+                isOnline = isOnline,
                 onRefreshUpdates = onRefreshUpdates,
             )
         }
@@ -117,12 +119,13 @@ fun UpdateStatusSection(
                 updatesState = updatesState,
                 onRefreshUpdates = onRefreshUpdates,
                 showRefreshButton = false,
+                isOnline = isOnline,
             )
             if (overview.serverUpdate?.checkConfigured == false && overview.serverUpdateError.isNullOrBlank()) {
                 SecondaryActionButton(
                     label = if (updatesState.isRefreshing) "상태 확인 중" else "CLI 상태 다시 확인",
                     onClick = onRefreshUpdates,
-                    enabled = !updatesState.isRefreshing,
+                    enabled = isOnline && !updatesState.isRefreshing,
                     icon = DsIcons.Retry,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -195,6 +198,7 @@ private fun ServerUpdateCard(
     scope: String?,
     isLoading: Boolean,
     isRefreshing: Boolean,
+    isOnline: Boolean = true,
     onRefreshUpdates: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -225,6 +229,7 @@ private fun ServerUpdateCard(
                 color = tokens.fg,
             )
             val (pillText, pillTone) = when {
+                !isOnline -> "오프라인" to StatusTone.NEEDS
                 status == null && isLoading -> "확인 중" to StatusTone.IDLE
                 !loadError.isNullOrBlank() -> "확인 실패" to StatusTone.FAILED
                 status?.phase == ServerUpdatePhase.FAILED || !status?.installError.isNullOrBlank() ->
@@ -242,6 +247,15 @@ private fun ServerUpdateCard(
                 else -> "확인 대기" to StatusTone.IDLE
             }
             StatusPill(pillText, pillTone)
+        }
+
+        if (!isOnline) {
+            NoticeBox(
+                title = "연결이 끊겨 최신 서버 상태를 확인할 수 없어요",
+                body = "오프라인에서는 마지막 확인 결과를 최신 버전으로 간주하지 않아요. 다시 연결한 뒤 상태를 새로 고쳐 주세요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("update-server-offline-notice"),
+            )
         }
 
         if (!loadError.isNullOrBlank()) {
@@ -343,7 +357,7 @@ private fun ServerUpdateCard(
             SecondaryActionButton(
                 label = if (isRefreshing) "업데이트 확인 중" else "업데이트 상태 다시 확인",
                 onClick = onRefreshUpdates,
-                enabled = !isRefreshing,
+                enabled = isOnline && !isRefreshing,
                 icon = DsIcons.Retry,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -358,6 +372,7 @@ private fun ProviderCliUpdateCard(
     tool: ProviderCliToolStatus,
     scope: String?,
     cliUpdateCapability: CapabilityDecision,
+    isOnline: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val (resolvedAccess, policyBlockMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
@@ -409,17 +424,21 @@ private fun ProviderCliUpdateCard(
         }
         KeyValueRow(
             "새 판 확인",
-            when (tool.checkStatus) {
-                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE ->
-                    tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "새 버전 있음 ($it)" } ?: "새 버전 있음"
-                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UP_TO_DATE ->
-                    tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "최신 ($it)" } ?: "최신"
-                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNSUPPORTED_INSTALL_METHOD ->
-                    "지원하지 않는 설치 방식"
-                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNAVAILABLE ->
-                    tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가"
-                com.agentflow.mobile.core.model.CliUpdateCheckStatus.CHECK_ON_HOST ->
-                    "컴퓨터에서 확인"
+            if (!isOnline) {
+                "오프라인 (확인 불가)"
+            } else {
+                when (tool.checkStatus) {
+                    com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE ->
+                        tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "새 버전 있음 ($it)" } ?: "새 버전 있음"
+                    com.agentflow.mobile.core.model.CliUpdateCheckStatus.UP_TO_DATE ->
+                        tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "최신 ($it)" } ?: "최신"
+                    com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNSUPPORTED_INSTALL_METHOD ->
+                        "지원하지 않는 설치 방식"
+                    com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNAVAILABLE ->
+                        tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가"
+                    com.agentflow.mobile.core.model.CliUpdateCheckStatus.CHECK_ON_HOST ->
+                        "컴퓨터에서 확인"
+                }
             },
         )
         UpdateAccessPolicy.installMethodLabelKo(tool.installMethod)?.let { methodLabel ->
@@ -607,6 +626,7 @@ fun ProviderCliUpdatesReadOnlySection(
     onRefreshUpdates: () -> Unit,
     showRefreshButton: Boolean = true,
     modifier: Modifier = Modifier,
+    isOnline: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveScope = host?.scope ?: updatesState.activeScope
@@ -625,6 +645,14 @@ fun ProviderCliUpdatesReadOnlySection(
             color = tokens.fg3,
             modifier = Modifier.testTag("provider-cli-readonly-banner"),
         )
+        if (host == null || !isOnline) {
+            NoticeBox(
+                title = "연결이 끊겨 최신 CLI 상태를 확인할 수 없어요",
+                body = "오프라인에서는 마지막 확인 상태를 최신으로 간주하지 않아요. 연결이 복구된 뒤 다시 확인해 주세요.",
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("provider-cli-offline-notice"),
+            )
+        }
         overview.setupError?.let { setupError ->
             NoticeBox(
                 title = if (overview.hasProviderHealthyCache) {
@@ -681,6 +709,7 @@ fun ProviderCliUpdatesReadOnlySection(
                     tool = tool,
                     scope = effectiveScope,
                     cliUpdateCapability = overview.providersCliUpdateCapability,
+                    isOnline = isOnline,
                 )
             }
         }
@@ -688,7 +717,7 @@ fun ProviderCliUpdatesReadOnlySection(
             SecondaryActionButton(
                 label = if (updatesState.isRefreshing) "상태 확인 중" else "CLI 상태 다시 확인",
                 onClick = onRefreshUpdates,
-                enabled = !updatesState.isRefreshing,
+                enabled = isOnline && !updatesState.isRefreshing,
                 icon = DsIcons.Retry,
                 modifier = Modifier
                     .fillMaxWidth()

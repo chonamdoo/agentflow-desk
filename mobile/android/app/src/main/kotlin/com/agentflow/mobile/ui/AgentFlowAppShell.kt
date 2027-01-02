@@ -213,6 +213,28 @@ internal fun HomeUiState.hostPermissionScope(reported: String): String = when {
     else -> reported
 }
 
+internal fun resolveHostOnline(
+    connected: Boolean,
+    authExpired: Boolean,
+    connectionLost: Boolean,
+    isHostOffline: Boolean,
+): Boolean = connected && !authExpired && !connectionLost && !isHostOffline
+
+internal fun resolveSettingsReachable(
+    hostOnline: Boolean,
+    snapshotLoaded: Boolean,
+    homeErrorMessage: String?,
+    lastProbeHostUrl: String?,
+    activeHostUrl: String?,
+    lastProbeReachable: Boolean?,
+): Boolean {
+    if (!hostOnline) return false
+    val activeProbeReachable = lastProbeReachable.takeIf {
+        activeHostUrl != null && lastProbeHostUrl == activeHostUrl
+    }
+    return activeProbeReachable ?: (snapshotLoaded && homeErrorMessage == null)
+}
+
 internal fun navigateToQaDetail(
     backStack: MutableList<NavKey>,
     target: AppDestination.QaDetail,
@@ -709,7 +731,19 @@ fun AgentFlowAppShell(
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
-    val hostResourcesOffline = !connected || homeState.authExpired || homeState.connectionLost || homeState.isHostOffline
+    val hostOnline = resolveHostOnline(
+        connected = connected,
+        authExpired = homeState.authExpired,
+        connectionLost = homeState.connectionLost,
+        isHostOffline = homeState.isHostOffline,
+    )
+    val hostResourcesOffline = !hostOnline
+    LaunchedEffect(activeHost?.baseUrl, hostOnline, snapshot?.generatedAt) {
+        val url = activeHost?.baseUrl
+        if (url != null && hostOnline && snapshot != null && homeState.errorMessage == null) {
+            connectionViewModel.clearFailedProbeForOnlineHost(url)
+        }
+    }
     LaunchedEffect(hostResourcesOffline) {
         hostResourcesViewModel.setOffline(hostResourcesOffline)
         if (!hostResourcesOffline) hostResourcesViewModel.refresh()
@@ -3356,14 +3390,25 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Settings> { route ->
                     val activeHostUrl = homeState.activeHost?.baseUrl
-                    LaunchedEffect(activeHostUrl) {
+                    LaunchedEffect(activeHostUrl, hostOnline) {
                         if (activeHostUrl != null) {
+                            if (hostOnline && snapshot != null && homeState.errorMessage == null) {
+                                connectionViewModel.clearFailedProbeForOnlineHost(activeHostUrl)
+                            }
                             connectionViewModel.probeActiveHost()
-                            settingsViewModel.loadAccountFailover()
+                            if (hostOnline) {
+                                settingsViewModel.loadAccountFailover()
+                            }
                         }
                     }
-                    val reachable = (snapshot != null && homeState.errorMessage == null) ||
-                        connectionState.isHostReachable(activeHostUrl)
+                    val reachable = resolveSettingsReachable(
+                        hostOnline = hostOnline,
+                        snapshotLoaded = snapshot != null,
+                        homeErrorMessage = homeState.errorMessage,
+                        lastProbeHostUrl = connectionState.lastProbeHostUrl,
+                        activeHostUrl = activeHostUrl,
+                        lastProbeReachable = connectionState.lastProbe?.reachable,
+                    )
                     val accountManagementState by accountManagementViewModel.state.collectAsStateWithLifecycle()
                     LaunchedEffect(
                         homeState.activeHost,
@@ -3575,6 +3620,7 @@ fun AgentFlowAppShell(
                         host = activeHost,
                         updatesState = hostUpdatesState,
                         onRefreshUpdates = { updatesViewModel.load(refresh = true) },
+                        isOnline = hostOnline && !hostUpdatesState.authExpired,
                     )
                 }
                 entry<AppDestination.Pairing> {

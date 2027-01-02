@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.*
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
@@ -15,6 +16,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraFormToggleRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityReason
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUnsupportedCapabilityStyle
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -157,8 +160,7 @@ fun AccountFailoverSectionPanel(
             NoticeBox(title = "연결 계정 정보를 불러오지 못했습니다", body = error, tone = NoticeTone.WARN)
             TextButton(onClick = onRetryLoad, modifier = Modifier.testTag("accounts-retry")) { Text("다시 확인") }
         }
-        val rotationSlices = state.slices.filter { it.autoRotateSupported }
-        if (rotationSlices.isNotEmpty()) AccountRotationCard(rotationSlices)
+        if (state.slices.isNotEmpty()) AccountRotationCard(state.slices)
         for (slice in state.slices) {
             key(slice.provider.wire) {
                 ProviderConnectedAccountsCard(
@@ -262,29 +264,43 @@ private fun AccountRotationCard(slices: List<ProviderFailoverSlice>, modifier: M
             Text(AccountRotationCopy.SUMMARY, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             slices.forEach { slice ->
                 key(slice.provider.wire) {
-                    NaraFormToggleRow(
-                        label = slice.providerName,
-                        checked = slice.policy.ownerAutoRotate,
-                        onCheckedChange = {},
-                        modifier = Modifier.testTag("account-rotation-${slice.provider.wire}"),
-                        lockedOnPhone = true,
-                    )
-                    if (slice.policy.ownerAutoRotate) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = NaraTouchMetrics.touchTarget)
-                                .padding(horizontal = AgentFlowSpacing.s1u)
-                                .testTag("account-rotation-threshold-${slice.provider.wire}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(AccountRotationCopy.THRESHOLD_TITLE, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, modifier = Modifier.weight(1f))
-                            Text(
-                                AccountRotationCopy.thresholdLabel(slice.policy.proactiveSwitchRemainingPct),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg3,
-                            )
+                    if (slice.autoRotateSupported) {
+                        NaraFormToggleRow(
+                            label = slice.providerName,
+                            checked = slice.policy.ownerAutoRotate,
+                            onCheckedChange = {},
+                            modifier = Modifier.testTag("account-rotation-${slice.provider.wire}"),
+                            lockedOnPhone = true,
+                        )
+                        if (slice.policy.ownerAutoRotate) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                                    .padding(horizontal = AgentFlowSpacing.s1u)
+                                    .testTag("account-rotation-threshold-${slice.provider.wire}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(AccountRotationCopy.THRESHOLD_TITLE, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, modifier = Modifier.weight(1f))
+                                Text(
+                                    AccountRotationCopy.thresholdLabel(slice.policy.proactiveSwitchRemainingPct),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg3,
+                                )
+                            }
                         }
+                    } else {
+                        val unsupportedReason = if (!slice.usesLogin) {
+                            "로그인 계정을 쓰지 않아 자동 전환을 지원하지 않아요."
+                        } else {
+                            "이 프로바이더는 다중 계정 자동 전환을 지원하지 않아요."
+                        }
+                        NaraUnsupportedCapabilityReason(
+                            label = slice.providerName,
+                            reason = unsupportedReason,
+                            style = NaraUnsupportedCapabilityStyle.ROW,
+                            testTag = "account-rotation-unsupported-${slice.provider.wire}",
+                        )
                     }
                 }
             }
@@ -344,10 +360,23 @@ private fun ProviderConnectedAccountsCard(
             slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
             else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
         }
-        SettingsRow(
-            title = "${slice.providerName} (${accounts.size})",
-            subtitle = capabilitySubtitle,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ProviderBrandBadge(
+                providerId = slice.provider.wire,
+                displayName = slice.providerName,
+                size = 24.dp,
+                showTile = true,
+            )
+            SettingsRow(
+                title = "${slice.providerName} (${accounts.size})",
+                subtitle = capabilitySubtitle,
+                modifier = Modifier.weight(1f),
+            )
+        }
         slice.errorMessage?.let { NoticeBox(title = it, body = "", tone = NoticeTone.DANGER) }
         if (slice.showsNoUsableAccounts) {
             NoticeBox(
@@ -423,11 +452,25 @@ private fun ProviderConnectedAccountsCard(
                 }
             }
         }
-        if (management != null && slice.usesLogin && slice.accountCapabilities.supportsMultiAccount) {
-            TextButton(
-                onClick = { management.onAdd(slice) },
-                modifier = Modifier.testTag("connected-account-add-${slice.provider.wire}"),
-            ) { Text(AccountManagementCopy.ADD) }
+        if (management != null) {
+            if (slice.usesLogin && slice.accountCapabilities.supportsMultiAccount) {
+                TextButton(
+                    onClick = { management.onAdd(slice) },
+                    modifier = Modifier.testTag("connected-account-add-${slice.provider.wire}"),
+                ) { Text(AccountManagementCopy.ADD) }
+            } else {
+                val addUnsupportedReason = if (!slice.usesLogin) {
+                    "로그인 계정을 쓰지 않는 프로바이더예요."
+                } else {
+                    "이 프로바이더는 단일 로그인만 지원해 계정을 추가할 수 없어요."
+                }
+                NaraUnsupportedCapabilityReason(
+                    label = AccountManagementCopy.ADD,
+                    reason = addUnsupportedReason,
+                    style = NaraUnsupportedCapabilityStyle.ROW,
+                    testTag = "connected-account-add-unsupported-${slice.provider.wire}",
+                )
+            }
         }
     }
 }
