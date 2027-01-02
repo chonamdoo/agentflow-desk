@@ -1148,11 +1148,11 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     child_env: &child_env,
                     extra_env: None,
                 };
-                let Ok(models) = provider.discover_models(&ctx).await else {
+                let Ok(batch) = provider.discover_models(&ctx).await else {
                     return None;
                 };
                 let mut ids = BTreeSet::new();
-                for item in models {
+                for item in batch.models {
                     if let Some(id) = item
                         .get("id")
                         .and_then(Value::as_str)

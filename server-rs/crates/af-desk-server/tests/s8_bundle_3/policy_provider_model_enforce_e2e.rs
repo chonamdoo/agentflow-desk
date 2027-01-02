@@ -2737,15 +2737,19 @@ async fn session_patch_target_check_holds_under_concurrency_and_skips_title_only
 const ALL_PROVIDERS_FAKE_SCRIPT: &str = r#"#!/bin/sh
 afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
 printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "__LOG__"
-case "$1" in
-  acp)
+acp_mode=
+case "$1" in acp) acp_mode=1 ;; esac
+case " $* " in *" agent --no-leader stdio "*) acp_mode=1 ;; esac
+if [ -n "$acp_mode" ]; then
     while IFS= read -r line; do
-      id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p; s/^{"jsonrpc":"2.0","id":\([0-9][0-9]*\),.*/\1/p')
       case "$line" in
         *'"method":"initialize"'*)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
         *'"method":"session/new"'*)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-p4-1"}}\n' "$id" ;;
+        *'"method":"_x.ai/hooks/list"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"result":{"hooks":[{"name":"plugin/desk-ask-first/hooks:pre_tool_use[0].hooks[0]","matcher":"^Bash$","disabled":false},{"name":"plugin/desk-ask-first/hooks:pre_tool_use[1].hooks[0]","matcher":"^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$","disabled":false}]}}}\n' "$id" ;;
         *'"method":"session/prompt"'*)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-p4-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy ok"}}}}\n'
           printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
@@ -2759,8 +2763,7 @@ case "$1" in
       esac
     done
     exit 0
-    ;;
-esac
+fi
 case "$*" in
   *"exec"*)
     printf '%s\n' '{"type":"thread.started","thread_id":"codex-th-1"}'
@@ -3868,6 +3871,24 @@ async fn fresh_install_allows_all_visible_models_and_recomputes_stale_context_wi
             .await;
         assert_eq!(st, StatusCode::OK, "{provider}: {refreshed}");
         assert_eq!(refreshed["status"], "live", "{provider}: {refreshed}");
+        if provider == "grok" {
+            assert_eq!(refreshed["omittedModelCount"], 1, "{provider}: {refreshed}");
+            assert_eq!(
+                refreshed["omittedModelReasons"],
+                json!([{ "reason": "unsupported_model", "count": 1, "samples": ["default"] }]),
+                "{provider}: {refreshed}"
+            );
+        } else {
+            assert_eq!(refreshed["omittedModelCount"], 0, "{provider}: {refreshed}");
+            assert!(
+                refreshed.get("omittedModelReasons").is_none(),
+                "{provider}: {refreshed}"
+            );
+        }
+        assert!(
+            refreshed.get("discoveryFailureKind").is_none(),
+            "{provider}: {refreshed}"
+        );
     }
 
     let (st, snap) = fx.req(Method::GET, "/api/snapshot", None).await;

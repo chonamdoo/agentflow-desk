@@ -20,9 +20,11 @@ use crate::cli_turn_types::{
 };
 use crate::mcp_http::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::model_discovery::{
-    CODEX_MAX_PAGES, ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env,
-    non_empty_str, read_json_line_matching, read_stderr_string, resolve_discovery_binary,
-    subscription_child_env, terminate_child,
+    CODEX_MAX_PAGES, ChildDiscoveryEnv, DISCOVERY_TIMEOUT, DiscoveryBatch, DiscoveryFailure,
+    DiscoveryReader, MAX_DISCOVERY_ITEMS, OmittedModelCollector, OmittedModelReason,
+    apply_child_discovery_env, non_empty_str, read_discovery_json_line_matching,
+    read_json_line_matching, resolve_discovery_binary, run_discovery_rpc, subscription_child_env,
+    terminate_child, validate_discovered_model_id,
 };
 use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, is_safe_service_tier_token,
@@ -1709,7 +1711,10 @@ impl SetupProbe for CodexAdapter {
 }
 
 impl ModelDiscoverer for CodexAdapter {
-    async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
+    async fn discover(
+        &self,
+        ctx: &DiscoveryContext<'_>,
+    ) -> Result<DiscoveryBatch, DiscoveryFailure> {
         discover_codex_models(ctx.bin_path, ctx.child_env).await
     }
 }
@@ -2239,6 +2244,15 @@ pub fn ingest_codex_value(
 
 /// Parses one Codex `model/list` JSON-RPC result page into picker model JSON objects and optional `nextCursor`.
 pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option<String>), String> {
+    let mut seen = HashSet::new();
+    let (batch, next_cursor) = parse_codex_model_list_page_with_omissions(result, &mut seen)?;
+    Ok((batch.models, next_cursor))
+}
+
+pub fn parse_codex_model_list_page_with_omissions(
+    result: &Value,
+    seen: &mut HashSet<String>,
+) -> Result<(DiscoveryBatch, Option<String>), String> {
     let items = result
         .get("data")
         .or_else(|| result.get("models"))
@@ -2246,16 +2260,31 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
         .ok_or_else(|| "Missing data array in codex model/list response".to_string())?;
 
     let mut out = Vec::new();
-    for raw in items {
-        if raw.get("hidden").and_then(Value::as_bool) == Some(true) {
+    let mut omitted = OmittedModelCollector::default();
+    if items.len() > MAX_DISCOVERY_ITEMS {
+        omitted.record_many(
+            OmittedModelReason::PolicyBlocked,
+            items.len() - MAX_DISCOVERY_ITEMS,
+        );
+    }
+    for raw in items.iter().take(MAX_DISCOVERY_ITEMS) {
+        if !raw.is_object() {
+            omitted.record(OmittedModelReason::InvalidEntry, None);
             continue;
         }
-        let Some(model_id) =
-            non_empty_str(raw.get("model")).filter(|s| af_protocol::policy::is_valid_model_id(s))
-        else {
+        if raw.get("hidden").and_then(Value::as_bool) == Some(true) {
+            let sample = raw.get("model").and_then(Value::as_str);
+            omitted.record(OmittedModelReason::UnsupportedModel, sample);
+            continue;
+        }
+        let Some(model_id) = validate_discovered_model_id(
+            raw.get("model").and_then(Value::as_str),
+            seen,
+            &mut omitted,
+        ) else {
             continue;
         };
-        let label = non_empty_str(raw.get("displayName")).unwrap_or(model_id);
+        let label = non_empty_str(raw.get("displayName")).unwrap_or(&model_id);
         let efforts: Vec<String> = raw
             .get("supportedReasoningEfforts")
             .and_then(Value::as_array)
@@ -2323,7 +2352,7 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
             .unwrap_or_default();
 
         let mut obj = Map::new();
-        obj.insert("id".to_string(), Value::String(model_id.to_string()));
+        obj.insert("id".to_string(), Value::String(model_id.clone()));
         obj.insert("label".to_string(), Value::String(label.to_string()));
         if let Some(desc) = non_empty_str(raw.get("description")) {
             obj.insert("description".to_string(), Value::String(desc.to_string()));
@@ -2342,7 +2371,13 @@ pub fn parse_codex_model_list_page(result: &Value) -> Result<(Vec<Value>, Option
     }
 
     let next_cursor = non_empty_str(result.get("nextCursor")).map(ToString::to_string);
-    Ok((out, next_cursor))
+    Ok((
+        DiscoveryBatch {
+            models: out,
+            omitted,
+        },
+        next_cursor,
+    ))
 }
 
 pub async fn initialize_codex_metadata(
@@ -2408,46 +2443,86 @@ pub(crate) async fn initialize_codex_metadata_with_home(
     Ok(())
 }
 
+async fn initialize_codex_discovery(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut DiscoveryReader,
+    subscription_only: bool,
+    expected_codex_home: Option<&Path>,
+) -> Result<(), String> {
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"af-desk\",\"version\":\"0.1\"}}}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+    let init = read_discovery_json_line_matching(lines, |v| v["id"] == 1).await?;
+    if let Some(error) = init.get("error") {
+        return Err(non_empty_str(error.get("message"))
+            .unwrap_or("Codex initialize failed")
+            .to_owned());
+    }
+    if let Some(expected) = expected_codex_home {
+        let Some(reported) = init
+            .pointer("/result/codexHome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "Codex CLI did not report codexHome for isolated profile verification".to_owned(),
+            );
+        };
+        if !crate::providers::codex_auth::canonical_paths_match(expected, Path::new(reported)) {
+            return Err(
+                "Codex CLI resolved a different CODEX_HOME than the isolated profile".to_owned(),
+            );
+        }
+    }
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    if subscription_only {
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        let response = read_discovery_json_line_matching(lines, |v| v["id"] == 42).await?;
+        let a = &response["result"]["account"];
+        if a["type"] != "chatgpt"
+            || non_empty_str(a.get("planType")).is_none_or(|p| matches!(p, "free" | "unknown"))
+        {
+            return Err("Authentication required".to_owned());
+        }
+    }
+    Ok(())
+}
+
 async fn discover_codex_models(
     bin_path: &Path,
     child_env: &ChildDiscoveryEnv,
-) -> Result<Vec<Value>, String> {
+) -> Result<DiscoveryBatch, DiscoveryFailure> {
     let mut cmd = crate::git_env::command_tokio_without_git_env(bin_path);
-    cmd.arg("app-server")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.arg("app-server");
     apply_child_discovery_env(&mut cmd, child_env);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Failed to spawn {}: {err}", bin_path.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open stdin for codex discovery".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open stdout for codex discovery".to_string())?;
-    let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
 
     let expected_codex_home = child_env
         .extra
         .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
         .map(Path::new);
-    let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-        let mut lines = BufReader::new(stdout).lines();
-        initialize_codex_metadata_with_home(
+    run_discovery_rpc(&mut cmd, DISCOVERY_TIMEOUT, async |mut stdin, lines| {
+        initialize_codex_discovery(
             &mut stdin,
-            &mut lines,
+            lines,
             child_env.subscription_only,
             expected_codex_home,
         )
         .await?;
         let mut all_models = Vec::new();
+        let mut all_omitted = OmittedModelCollector::default();
+        let mut seen = HashSet::new();
         let mut cursor: Option<String> = None;
+        let mut has_more = false;
         for page in 0..CODEX_MAX_PAGES {
             let req_id = (page as i64) + 2;
             let params = match &cursor {
@@ -2463,16 +2538,9 @@ async fn discover_codex_models(
             stdin
                 .write_all(format!("{list_req}\n").as_bytes())
                 .await
-                .map_err(|err| format!("Failed writing codex model/list request: {err}"))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|err| format!("Failed flushing codex model/list request: {err}"))?;
-
-            let resp = read_json_line_matching(&mut lines, |val| {
-                val.get("id").and_then(Value::as_i64) == Some(req_id)
-            })
-            .await?;
+                .map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            let resp = read_discovery_json_line_matching(lines, |val| val["id"] == req_id).await?;
             if let Some(err_obj) = resp.get("error") {
                 let msg =
                     non_empty_str(err_obj.get("message")).unwrap_or("Codex model/list failed");
@@ -2481,34 +2549,31 @@ async fn discover_codex_models(
             let result = resp
                 .get("result")
                 .ok_or_else(|| "Missing result in codex model/list response".to_string())?;
-            let (page_models, next_cursor) = parse_codex_model_list_page(result)?;
-            all_models.extend(page_models);
+            let (page_batch, next_cursor) =
+                parse_codex_model_list_page_with_omissions(result, &mut seen)?;
+            all_models.extend(page_batch.models);
+            all_omitted.merge(page_batch.omitted);
             match next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
+                Some(next) => {
+                    cursor = Some(next);
+                    has_more = true;
+                }
+                None => {
+                    has_more = false;
+                    break;
+                }
             }
         }
-
-        if all_models.is_empty() {
-            return Err("Codex model/list returned zero usable models".to_string());
+        if has_more {
+            all_omitted.record(OmittedModelReason::PolicyBlocked, None);
         }
-        Ok(all_models)
+
+        Ok(DiscoveryBatch {
+            models: all_models,
+            omitted: all_omitted,
+        })
     })
-    .await;
-
-    drop(stdin);
-    terminate_child(&mut child).await;
-    let stderr = stderr_task.await.unwrap_or_default();
-
-    match outcome {
-        Ok(Ok(models)) => Ok(models),
-        Ok(Err(err)) => Err(if stderr.is_empty() {
-            err
-        } else {
-            format!("{err}: {stderr}")
-        }),
-        Err(_) => Err("Timed out discovering codex models".to_string()),
-    }
+    .await
 }
 
 const CODEX_ARCHIVE_RPC_TIMEOUT: Duration = Duration::from_secs(5);

@@ -9,9 +9,12 @@ use serde_json::{Value, json};
 
 use crate::agy_acp::{
     ACP_CLIENT_NAME, ACP_CLIENT_TITLE, ACP_CLIENT_VERSION, ACP_PROTOCOL_VERSION, AGY_ACP_ARGS,
-    AGY_ACP_STRIP_ENV_KEYS, MAX_ACP_ERROR_CHARS,
+    AGY_ACP_STRIP_ENV_KEYS,
 };
-use crate::model_discovery::DISCOVERY_TIMEOUT;
+use crate::model_discovery::{
+    DISCOVERY_TIMEOUT, DiscoveryFailure, MAX_DISCOVERY_ITEMS, OmittedModelCollector,
+    OmittedModelReason, is_placeholder_model_key, validate_discovered_model_id,
+};
 use crate::providers::ProviderAdapter;
 use crate::providers::agy::AgyAdapter;
 pub use crate::providers::agy_usage_probe::{
@@ -37,19 +40,14 @@ pub(crate) const MODEL_CONFIG_ID: &str = "model";
 pub(crate) const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
 pub(crate) const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const MAX_ACP_DISCOVERY_LINES: usize = 2048;
-pub(crate) const MAX_ACP_DISCOVERY_MODELS: usize = 64;
-pub(crate) const MAX_ACP_MODEL_ID_CHARS: usize = 128;
 pub(crate) const MAX_ACP_MODEL_LABEL_CHARS: usize = 160;
 pub(crate) const MAX_ACP_EFFORTS_PER_MODEL: usize = 16;
 pub(crate) const MAX_ACP_EFFORT_TOKEN_CHARS: usize = 32;
 
-const MODEL_PLACEHOLDER_PREFIX: &str = "MODEL_PLACEHOLDER_";
 const KNOWN_EFFORT_SUFFIXES: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub fn sanitize_discovery_error(raw: &str) -> String {
-    let stripped = strip_untrusted_control_and_bidi_chars(raw, false);
-    let redacted = redact_sensitive_text_untruncated(stripped.trim());
-    truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string()
+    DiscoveryFailure::classify(raw).message().to_owned()
 }
 
 pub fn verify_acp_discovery_protocol_version(init: &Value) -> Result<(), String> {
@@ -152,13 +150,6 @@ pub struct AgyThoughtLevelSpec {
     pub default_effort: Option<String>,
 }
 
-fn is_placeholder_model_key(value: &str) -> bool {
-    value
-        .trim()
-        .get(..MODEL_PLACEHOLDER_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MODEL_PLACEHOLDER_PREFIX))
-}
-
 fn config_option_matches(option: &Value, config_id: &str) -> bool {
     option
         .get("id")
@@ -176,29 +167,6 @@ fn find_config_option<'a>(setup: &'a Value, config_id: &str) -> Option<&'a Value
         return Some(option);
     }
     config_option_matches(setup, config_id).then_some(setup)
-}
-
-fn sanitize_acp_model_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || is_placeholder_model_key(trimmed)
-        || trimmed.chars().count() > MAX_ACP_MODEL_ID_CHARS
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || strip_untrusted_control_and_bidi_chars(trimmed, false) != trimmed
-        || trimmed.contains('@')
-        || trimmed.contains("://")
-        || trimmed.contains("[REDACTED")
-    {
-        return None;
-    }
-    let scan = scan_secret_spans(trimmed);
-    if scan.fail_closed || !scan.spans.is_empty() {
-        return None;
-    }
-    if redact_sensitive_text_untruncated(trimmed) != trimmed {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 fn sanitize_acp_model_label(raw: Option<&str>, fallback_id: &str) -> String {
@@ -238,22 +206,20 @@ fn sanitize_acp_effort_token(raw: &str) -> Option<String> {
 fn push_base_model(
     out: &mut Vec<AgyDiscoveredBaseModel>,
     seen: &mut HashSet<String>,
+    omitted: &mut OmittedModelCollector,
     entry: &Value,
 ) {
-    if out.len() >= MAX_ACP_DISCOVERY_MODELS {
+    if !entry.is_object() {
+        omitted.record(OmittedModelReason::InvalidEntry, None);
         return;
     }
-    let Some(id) = entry
+    let raw_id = entry
         .get("value")
         .or_else(|| entry.get("id"))
-        .and_then(Value::as_str)
-        .and_then(sanitize_acp_model_id)
-    else {
+        .and_then(Value::as_str);
+    let Some(id) = validate_discovered_model_id(raw_id, seen, omitted) else {
         return;
     };
-    if !seen.insert(id.clone()) {
-        return;
-    }
     let label = sanitize_acp_model_label(
         entry
             .get("name")
@@ -266,24 +232,42 @@ fn push_base_model(
 }
 
 pub fn extract_acp_base_models(setup: &Value) -> Vec<AgyDiscoveredBaseModel> {
-    let Some(option) = find_config_option(setup, MODEL_CONFIG_ID) else {
-        return Vec::new();
-    };
-    let Some(entries) = option.get("options").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+    extract_acp_base_models_with_omissions(setup).0
+}
+
+pub fn extract_acp_base_models_with_omissions(
+    setup: &Value,
+) -> (Vec<AgyDiscoveredBaseModel>, OmittedModelCollector) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut omitted = OmittedModelCollector::default();
+    let Some(option) = find_config_option(setup, MODEL_CONFIG_ID) else {
+        return (out, omitted);
+    };
+    let Some(entries) = option.get("options").and_then(Value::as_array) else {
+        return (out, omitted);
+    };
+    let mut processed = 0usize;
     for entry in entries {
         if let Some(nested) = entry.get("options").and_then(Value::as_array) {
             for child in nested {
-                push_base_model(&mut out, &mut seen, child);
+                if processed >= MAX_DISCOVERY_ITEMS {
+                    omitted.record(OmittedModelReason::PolicyBlocked, None);
+                    continue;
+                }
+                processed += 1;
+                push_base_model(&mut out, &mut seen, &mut omitted, child);
             }
         } else {
-            push_base_model(&mut out, &mut seen, entry);
+            if processed >= MAX_DISCOVERY_ITEMS {
+                omitted.record(OmittedModelReason::PolicyBlocked, None);
+                continue;
+            }
+            processed += 1;
+            push_base_model(&mut out, &mut seen, &mut omitted, entry);
         }
     }
-    out
+    (out, omitted)
 }
 
 pub fn extract_acp_config_current_value(setup: &Value, config_id: &str) -> Option<String> {

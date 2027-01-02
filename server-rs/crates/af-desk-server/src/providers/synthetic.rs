@@ -343,8 +343,14 @@ impl SetupProbe for SyntheticAdapter {
 }
 
 impl ModelDiscoverer for SyntheticAdapter {
-    async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-        Ok(vec![only_model(SYNTHETIC_MODEL_ID, "Synthetic 1")])
+    async fn discover(
+        &self,
+        _ctx: &DiscoveryContext<'_>,
+    ) -> Result<crate::model_discovery::DiscoveryBatch, crate::model_discovery::DiscoveryFailure>
+    {
+        Ok(crate::model_discovery::DiscoveryBatch::from_models(vec![
+            only_model(SYNTHETIC_MODEL_ID, "Synthetic 1"),
+        ]))
     }
 }
 
@@ -492,11 +498,14 @@ impl SetupProbe for SyntheticLocalAdapter {
 }
 
 impl ModelDiscoverer for SyntheticLocalAdapter {
-    async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-        Ok(vec![only_model(
-            SYNTHETIC_LOCAL_MODEL_ID,
-            "Synthetic Local 1",
-        )])
+    async fn discover(
+        &self,
+        _ctx: &DiscoveryContext<'_>,
+    ) -> Result<crate::model_discovery::DiscoveryBatch, crate::model_discovery::DiscoveryFailure>
+    {
+        Ok(crate::model_discovery::DiscoveryBatch::from_models(vec![
+            only_model(SYNTHETIC_LOCAL_MODEL_ID, "Synthetic Local 1"),
+        ]))
     }
 }
 
@@ -516,15 +525,15 @@ impl QuotaProbe for SyntheticLocalAdapter {
 pub(crate) async fn discover_models_for_test(
     provider: SupportedProvider,
     ctx: &DiscoveryContext<'_>,
-) -> Result<Vec<Value>, String> {
+) -> Result<crate::model_discovery::DiscoveryBatch, crate::model_discovery::DiscoveryFailure> {
     if provider == SupportedProvider::Synthetic {
         SyntheticAdapter.discover(ctx).await
     } else if provider == SupportedProvider::SyntheticLocal {
         SyntheticLocalAdapter.discover(ctx).await
     } else {
-        Err(format!(
+        Err(crate::model_discovery::DiscoveryFailure::classify(format!(
             "discover_models_for_test only supports synthetic providers, got {}",
             provider.id()
-        ))
+        )))
     }
 }

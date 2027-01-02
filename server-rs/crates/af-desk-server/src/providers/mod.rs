@@ -507,7 +507,10 @@ macro_rules! supported_providers {
             pub async fn discover_models(
                 self,
                 ctx: &DiscoveryContext<'_>,
-            ) -> Result<Vec<Value>, String> {
+            ) -> Result<
+                crate::model_discovery::DiscoveryBatch,
+                crate::model_discovery::DiscoveryFailure,
+            > {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => $adapter.discover(ctx).await),+
                 }
@@ -2340,7 +2343,12 @@ pub trait ModelDiscoverer {
     fn discover(
         &self,
         ctx: &DiscoveryContext<'_>,
-    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    ) -> impl Future<
+        Output = Result<
+            crate::model_discovery::DiscoveryBatch,
+            crate::model_discovery::DiscoveryFailure,
+        >,
+    > + Send;
 }
 
 /// Probes live quota / rate-limit windows for a provider account when supported.
@@ -4586,8 +4594,14 @@ pub(crate) mod tests {
             }
         }
         impl ModelDiscoverer for FourthDisabledAdapter {
-            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-                Ok(Vec::new())
+            async fn discover(
+                &self,
+                _ctx: &DiscoveryContext<'_>,
+            ) -> Result<
+                crate::model_discovery::DiscoveryBatch,
+                crate::model_discovery::DiscoveryFailure,
+            > {
+                Ok(crate::model_discovery::DiscoveryBatch::default())
             }
         }
         impl QuotaProbe for FourthDisabledAdapter {
@@ -4663,8 +4677,14 @@ pub(crate) mod tests {
             }
         }
         impl ModelDiscoverer for FourthMultiAdapter {
-            async fn discover(&self, _ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-                Ok(Vec::new())
+            async fn discover(
+                &self,
+                _ctx: &DiscoveryContext<'_>,
+            ) -> Result<
+                crate::model_discovery::DiscoveryBatch,
+                crate::model_discovery::DiscoveryFailure,
+            > {
+                Ok(crate::model_discovery::DiscoveryBatch::default())
             }
         }
         impl QuotaProbe for FourthMultiAdapter {
