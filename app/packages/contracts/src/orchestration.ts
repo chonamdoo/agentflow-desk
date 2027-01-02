@@ -93,6 +93,7 @@ export const Notice = z.discriminatedUnion("type", [
       inboxItemId: Id,
       kind: InboxItemKind,
       question: z.string(),
+      securityWarning: z.string().optional(),
       /**
        * The MCP server whose form this question is (an elicitation): it waits for the user,
        * like an approval, and the PM can't answer it.

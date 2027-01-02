@@ -559,7 +559,12 @@ async fn execute_stop_critical_section(
                 let raw_state = match dispatch_res {
                     Ok(reply_rx) => match tokio::time::timeout(timeout, reply_rx).await {
                         Ok(Ok(StopTaskWireOutcome::Success)) => SubagentStopState::Requested,
-                        Ok(Ok(StopTaskWireOutcome::Error | StopTaskWireOutcome::Disconnected))
+                        Ok(Ok(
+                            StopTaskWireOutcome::AlreadyFinished
+                            | StopTaskWireOutcome::NotFound
+                            | StopTaskWireOutcome::Error
+                            | StopTaskWireOutcome::Disconnected,
+                        ))
                         | Ok(Err(_))
                         | Err(_) => SubagentStopState::Unknown,
                     },

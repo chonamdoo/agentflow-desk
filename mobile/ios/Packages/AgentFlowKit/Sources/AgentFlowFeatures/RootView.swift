@@ -1854,6 +1854,30 @@ public struct RootView: View {
             } else {
                 EmptyStateCard(title: "프로젝트를 찾을 수 없어요", detail: "목록에서 사라진 프로젝트예요.")
             }
+        case .projectPermission(let targetProjectId):
+            if let project = stores.projects.state.projects.first(where: { $0.id == targetProjectId }) {
+                ProjectPermissionSettingsView(
+                    project: project,
+                    store: stores.projects,
+                    connection: stores.connection,
+                    open: { session, targetProject in
+                        router.push(
+                            .projectSession(
+                                projectId: targetProject.id,
+                                sessionId: session.id,
+                                projectName: targetProject.name,
+                                initialTitle: session.title
+                            )
+                        )
+                    },
+                    onNewSession: { targetProject in
+                        router.push(.newProjectSession(projectId: targetProject.id, projectName: targetProject.name))
+                    }
+                )
+                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+            } else {
+                EmptyStateCard(title: "프로젝트를 찾을 수 없어요", detail: "목록에서 사라진 프로젝트예요.")
+            }
         case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
                 .filter { projectId.isEmpty || $0.id == projectId }
@@ -1931,6 +1955,25 @@ public struct RootView: View {
                 },
                 onOpenProjectDiff: { targetProjectId in
                     router.push(.projectDiff(projectId: targetProjectId))
+                },
+                onUnblockWorkTask: { target, targetProjectId in
+                    switch target {
+                    case .inbox:
+                        router.confirmationsPath.removeAll()
+                        router.selectedTab = .confirmations
+                    case .projectPermission:
+                        let resolvedProject = (targetProjectId?.isEmpty == false) ? targetProjectId! : projectId
+                        if !resolvedProject.isEmpty {
+                            router.push(.projectPermission(projectId: resolvedProject))
+                        } else {
+                            router.projectsPath.removeAll()
+                            router.selectedTab = .projects
+                        }
+                    case .permissionLimits:
+                        router.push(.permissionSettings)
+                    case .unknown:
+                        break
+                    }
                 },
                 onOpenHostSwitcher: {
                     openOverviewHostSwitcher()
@@ -2322,7 +2365,7 @@ public struct RootView: View {
                 )
             }
             .onAppear { stores.notifications.send(.load) }
-        case .settings, .workflowSettings, .connectionSettings, .deviceSettings:
+        case .settings, .workflowSettings, .connectionSettings, .deviceSettings, .permissionSettings:
             let settings = SettingsView(
                 connection: stores.connection,
                 bots: stores.bots,
@@ -2493,6 +2536,34 @@ private struct HostHealthRecoveryModifier: ViewModifier {
                     stores.connection.send(.checkHealth)
                 }
             }
+    }
+}
+
+struct ProjectPermissionSettingsView: View {
+    let project: ProjectSummary
+    let store: ProjectsStore
+    let connection: ConnectionStore
+    let open: (ProjectSessionSummary, ProjectSummary) -> Void
+    let onNewSession: (ProjectSummary) -> Void
+    @State private var page: ProjectPage = .environment
+
+    var body: some View {
+        ScrollView {
+            ProjectWorkspace(
+                project: project,
+                store: store,
+                connection: connection,
+                open: open,
+                onNewSession: onNewSession,
+                page: $page
+            )
+            .padding(AgentFlowSpace.u4)
+        }
+        .navigationTitle("\(project.name) 권한 설정")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .accessibilityIdentifier("project-permission-settings-screen")
     }
 }
 

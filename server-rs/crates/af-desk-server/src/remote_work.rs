@@ -427,12 +427,10 @@ fn check_db_scope_conflicts(
         .map(|p| (p.plan_id.clone(), p))
         .collect();
     let leases = db
-        .list_remote_work_leases(host_id, None)
+        .list_active_remote_work_leases(host_id)
         .map_err(db_err_to_triple)?;
     for active in leases {
-        if active.lease_id == candidate_lease_id
-            || !matches!(active.state.as_str(), "leased" | "running")
-        {
+        if active.lease_id == candidate_lease_id {
             continue;
         }
         let same_project = plans
@@ -533,12 +531,11 @@ fn visible_worker_leases(
         .map(|plan| (plan.plan_id.clone(), plan))
         .collect();
     let leases = db
-        .list_remote_work_leases(host_id, None)
+        .list_remote_work_leases_for_target_node(host_id, session.device_id())
         .map_err(db_err_to_triple)?
         .into_iter()
         .filter(|lease| {
-            lease.target_node_id == session.device_id()
-                && executor_matches_scope(lease.executor, session.permission_scope())
+            executor_matches_scope(lease.executor, session.permission_scope())
                 && plans.contains_key(&lease.plan_id)
         })
         .collect();
@@ -750,10 +747,8 @@ async fn handle_owner_remote_work(
                     hub.list_cloud_capabilities(),
                 )
             };
-            db.sweep_expired_remote_work_leases(&host_id, now_ms)
-                .map_err(db_err_to_triple)?;
-            let leases = db
-                .list_remote_work_leases(&host_id, None)
+            let lease_counts = db
+                .count_remote_work_leases(&host_id)
                 .map_err(db_err_to_triple)?;
             let worker_items: Vec<Value> = workers
                 .into_iter()
@@ -791,12 +786,6 @@ async fn handle_owner_remote_work(
                     })
                 })
                 .collect();
-            let active_count = leases
-                .iter()
-                .filter(|l| matches!(l.state.as_str(), "leased" | "running"))
-                .count();
-            let unknown_count = leases.iter().filter(|l| l.state == "unknown").count();
-            let queued_count = leases.iter().filter(|l| l.state == "queued").count();
             Ok(json!({
                 "enabled": enabled,
                 "hostId": host_id,
@@ -804,10 +793,10 @@ async fn handle_owner_remote_work(
                 "workers": worker_items,
                 "cloudWorkers": cloud_items,
                 "leaseCounts": {
-                    "total": leases.len(),
-                    "active": active_count,
-                    "queued": queued_count,
-                    "unknown": unknown_count,
+                    "total": lease_counts.total,
+                    "active": lease_counts.active,
+                    "queued": lease_counts.queued,
+                    "unknown": lease_counts.unknown,
                 },
                 "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
             }))

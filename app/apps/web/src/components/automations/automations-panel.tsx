@@ -17,6 +17,7 @@ import { AutomationRow, triggerIcon } from "./automation-row";
 import { ToggleSwitch } from "./form-bits";
 import { TRIGGER_TYPE_LABEL } from "./meta";
 import { RunConflictCard } from "./run-conflict";
+import { formatStarterSetToast } from "./templates-gallery";
 import { useAutomationActions } from "./use-automation-actions";
 
 const TRIGGER_FILTERS: { id: AutomationTrigger["type"] | "all"; label: string }[] = [
@@ -119,15 +120,33 @@ export function AutomationsPanel({
   const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
   const projectSettings = useProjectAutomationSettings(projectId);
   const projectOn = projectSettings.data?.enabled ?? true;
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
   const automationsQuery = useAutomations(projectId);
   const { data } = automationsQuery;
   const loadFailed = listQueryFailed(automationsQuery);
   const actions = useAutomationActions(projectId);
   const [triggerFilter, setTriggerFilter] = useState<AutomationTrigger["type"] | "all">("all");
   const starter = useMutation({
-    mutationFn: () => client.automations.starterSet(projectId, false),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: automationKeys.all }),
+    mutationFn: () => {
+      const existingKnown = data !== undefined;
+      const existingIds = new Set(
+        (data?.automations ?? [])
+          .filter((item) => item.automation.target.type === "project")
+          .map((item) => item.automation.id),
+      );
+      return client.automations
+        .starterSet(projectId, false)
+        .then((res) => ({ automations: res.automations, existingIds, existingKnown }));
+    },
+    onSuccess: ({ automations, existingIds, existingKnown }) => {
+      void queryClient.invalidateQueries({ queryKey: automationKeys.all });
+      toast.success(formatStarterSetToast(automations, existingIds, existingKnown, isKo));
+    },
+    onError: (e) =>
+      toast.error(isKo ? "기본 묶음을 추가하지 못했어요" : "Couldn't add the starter set", {
+        description: e.message,
+      }),
   });
   const items = data?.automations ?? [];
   const sorted = [...items].sort(
@@ -204,10 +223,11 @@ export function AutomationsPanel({
                   size="sm"
                   variant="outline"
                   className="btn sm"
+                  data-testid="panel-add-starter-set-btn"
                   onClick={() => starter.mutate()}
                   disabled={starter.isPending}
                 >
-                  <Sparkles /> Add the starter set
+                  <Sparkles /> {isKo ? "기본 묶음 추가" : "Add the starter set"}
                 </Button>
                 <Button size="sm" variant="outline" className="btn sm" asChild>
                   <Link
@@ -215,13 +235,15 @@ export function AutomationsPanel({
                     params={{ projectId }}
                     search={{ tab: "templates" }}
                   >
-                    Browse templates
+                    {isKo ? "템플릿 둘러보기" : "Browse templates"}
                   </Link>
                 </Button>
               </div>
             }
           >
-            Scheduled audits, dependency updates, triage and more. Everything starts off.
+            {isKo
+              ? "예약 점검, 의존성 업데이트, 분류 등을 꺼진 상태로 추가해요."
+              : "Scheduled audits, dependency updates, triage and more. Everything starts off."}
           </EmptyState>
         </div>
       ) : (

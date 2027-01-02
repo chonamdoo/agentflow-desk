@@ -277,6 +277,16 @@ impl VerifiedRemoteSession {
         self.permission_scope.clone()
     }
 
+    pub fn caller_identity(&self) -> crate::auth::CallerIdentity {
+        crate::auth::CallerIdentity {
+            permission_scope: self.permission_scope.clone(),
+            device_id: Some(self.device_id.clone()),
+            connection_id: Some(self.connection_id.clone()),
+            connection_generation: Some(self.connection_generation),
+            label: None,
+        }
+    }
+
     pub fn allows_project(&self, project_id: &str) -> bool {
         if project_id.trim().is_empty() {
             return false;
@@ -1139,18 +1149,57 @@ fn collect_body_project_ids(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+fn is_allowed_binary_remote_upload(method: &Method, path: &str, scope: &str) -> bool {
+    scope == REMOTE_SCOPE_QA_NODE && crate::body_limit::is_qa_artifact_upload_route(method, path)
+}
+
+fn is_json_content_type(raw: &http::HeaderValue) -> bool {
+    let Ok(header_str) = raw.to_str() else {
+        return false;
+    };
+    let media_type = header_str
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "application/json" {
+        return true;
+    }
+    if let Some(subtype) = media_type
+        .strip_prefix("application/")
+        .and_then(|rest| rest.strip_suffix("+json"))
+    {
+        return !subtype.is_empty()
+            && !subtype.contains('/')
+            && !subtype.bytes().any(|b| b.is_ascii_whitespace());
+    }
+    false
+}
+
+fn has_valid_json_content_type_headers(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    is_json_content_type(first)
+}
+
 pub fn enforce_body_project_scope(
     session: &VerifiedRemoteSession,
     body: &[u8],
 ) -> Result<(), RemoteIngressError> {
-    if (!session.project_scope_restricted && session.allowed_project_ids.is_empty())
-        || body.is_empty()
-    {
+    if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
     }
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let json = serde_json::from_slice::<serde_json::Value>(body)
+        .map_err(|_| RemoteIngressError::InvalidFrame("invalid_json_body".to_owned()))?;
+    if !session.project_scope_restricted && session.allowed_project_ids.is_empty() {
         return Ok(());
-    };
+    }
     let mut ids = Vec::new();
     collect_body_project_ids(&json, &mut ids);
     for project_id in ids {
@@ -1159,6 +1208,27 @@ pub fn enforce_body_project_scope(
         }
     }
     Ok(())
+}
+
+pub fn enforce_body_project_scope_for_request(
+    session: &VerifiedRemoteSession,
+    method: &Method,
+    path: &str,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> Result<(), RemoteIngressError> {
+    if is_allowed_binary_remote_upload(method, path, session.permission_scope()) {
+        return Ok(());
+    }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    if !has_valid_json_content_type_headers(headers) {
+        return Err(RemoteIngressError::InvalidFrame(
+            "unsupported_content_type".to_owned(),
+        ));
+    }
+    enforce_body_project_scope(session, body)
 }
 
 pub fn enforce_project_scope(
@@ -2992,6 +3062,60 @@ impl EncryptedRemoteSessionHub {
         })
     }
 
+    pub fn active_mobile_device_sessions(
+        &self,
+        now_ms: u64,
+    ) -> Vec<crate::http_primitives::VerifiedMobileSession> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
+        self.registry
+            .records()
+            .filter(|rec| {
+                rec.revoked_at_ms.is_none()
+                    && rec.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                    && crate::http_primitives::is_valid_mobile_scope(&rec.permission_scope)
+            })
+            .map(|rec| crate::http_primitives::VerifiedMobileSession {
+                session_id: rec.device_id.clone(),
+                label: rec.device_id.clone(),
+                scope: rec.permission_scope.clone(),
+                bound_host: self.config.host_id.clone(),
+                node_id: None,
+                allowed_project_ids: rec.allowed_project_ids.clone(),
+                project_scope_restricted: rec.project_scope_restricted,
+                allowed_platforms: Vec::new(),
+            })
+            .collect()
+    }
+
+    pub fn active_mobile_device_session_by_id(
+        &self,
+        device_id: &str,
+        now_ms: u64,
+    ) -> Option<crate::http_primitives::VerifiedMobileSession> {
+        if !self.config.enabled {
+            return None;
+        }
+        let rec = self.registry.get(device_id)?;
+        if rec.revoked_at_ms.is_some()
+            || rec.expires_at_ms.is_some_and(|exp| exp <= now_ms)
+            || !crate::http_primitives::is_valid_mobile_scope(&rec.permission_scope)
+        {
+            return None;
+        }
+        Some(crate::http_primitives::VerifiedMobileSession {
+            session_id: rec.device_id.clone(),
+            label: rec.device_id.clone(),
+            scope: rec.permission_scope.clone(),
+            bound_host: self.config.host_id.clone(),
+            node_id: None,
+            allowed_project_ids: rec.allowed_project_ids.clone(),
+            project_scope_restricted: rec.project_scope_restricted,
+            allowed_platforms: Vec::new(),
+        })
+    }
+
     pub fn revoke_device_durable(
         &mut self,
         db: &af_desk_db::migrate::DeskDb,
@@ -3038,6 +3162,10 @@ impl EncryptedRemoteSessionHub {
                 transport_closed: false,
             }
         };
+        db.disconnect_mobile_devices_and_hold(&[device_id.to_owned()])
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        db.delete_mobile_push_token(device_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
         Ok((db_report, hub_report))
     }
 
@@ -3102,6 +3230,10 @@ impl EncryptedRemoteSessionHub {
             }
         }
         self.hydrate_from_durable_store(db, now_ms)?;
+        if row.permission_scope != REMOTE_SCOPE_MOBILE_STANDARD {
+            db.hold_mobile_device_queued_work(&[device_id])
+                .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        }
         Ok((row, invalidated))
     }
 
@@ -7564,6 +7696,142 @@ mod tests {
         );
         assert!(allowed_sess.allows_project("proj-a"));
         assert!(!allowed_sess.allows_project("proj-b"));
+        let _ = hub;
+    }
+
+    #[test]
+    fn enforce_body_project_scope_fails_closed_on_non_json_and_allows_qa_binary_upload() {
+        let now_ms = 1_000u64;
+        let (hub, sessions) = handshake_hub_and_sessions_for_test(
+            &[
+                (
+                    "phone-scoped",
+                    REMOTE_SCOPE_MOBILE_STANDARD,
+                    vec!["proj-a".to_owned()],
+                ),
+                ("qa-node-1", REMOTE_SCOPE_QA_NODE, vec!["proj-a".to_owned()]),
+            ],
+            now_ms,
+        );
+        let phone = &sessions[0].1;
+        let qa = &sessions[1].1;
+
+        assert_eq!(
+            enforce_body_project_scope(phone, b"projectId=proj-b"),
+            Err(RemoteIngressError::InvalidFrame(
+                "invalid_json_body".to_owned()
+            ))
+        );
+
+        let mut text_plain = http::HeaderMap::new();
+        text_plain.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain"),
+        );
+        assert_eq!(
+            enforce_body_project_scope_for_request(
+                phone,
+                &Method::POST,
+                "/api/sessions",
+                &text_plain,
+                br#"{"projectId":"proj-a"}"#,
+            ),
+            Err(RemoteIngressError::InvalidFrame(
+                "unsupported_content_type".to_owned()
+            ))
+        );
+
+        let mut duplicate_ct = http::HeaderMap::new();
+        duplicate_ct.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        duplicate_ct.append(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain"),
+        );
+        assert_eq!(
+            enforce_body_project_scope_for_request(
+                phone,
+                &Method::POST,
+                "/api/sessions",
+                &duplicate_ct,
+                br#"{"projectId":"proj-a"}"#,
+            ),
+            Err(RemoteIngressError::InvalidFrame(
+                "unsupported_content_type".to_owned()
+            ))
+        );
+
+        for invalid_ct in [
+            http::HeaderValue::from_static("application/+json"),
+            http::HeaderValue::from_static("application/a/b+json"),
+            http::HeaderValue::from_bytes(b"application/\xff+json").unwrap(),
+        ] {
+            let mut invalid_headers = http::HeaderMap::new();
+            invalid_headers.insert(http::header::CONTENT_TYPE, invalid_ct);
+            assert_eq!(
+                enforce_body_project_scope_for_request(
+                    phone,
+                    &Method::POST,
+                    "/api/sessions",
+                    &invalid_headers,
+                    br#"{"projectId":"proj-a"}"#,
+                ),
+                Err(RemoteIngressError::InvalidFrame(
+                    "unsupported_content_type".to_owned()
+                ))
+            );
+        }
+
+        for valid_ct in [
+            "application/json; charset=utf-8",
+            "APPLICATION/VND.API+JSON; charset=utf-8",
+        ] {
+            let mut valid_headers = http::HeaderMap::new();
+            valid_headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_str(valid_ct).unwrap(),
+            );
+            assert_eq!(
+                enforce_body_project_scope_for_request(
+                    phone,
+                    &Method::POST,
+                    "/api/sessions",
+                    &valid_headers,
+                    br#"{"projectId":"proj-a"}"#,
+                ),
+                Ok(())
+            );
+        }
+
+        let mut png_headers = http::HeaderMap::new();
+        png_headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("image/png"),
+        );
+        assert_eq!(
+            enforce_body_project_scope_for_request(
+                qa,
+                &Method::PUT,
+                "/api/qa-node/jobs/req-1/ios/1/artifacts/art-1",
+                &png_headers,
+                b"\x89PNG\r\n\x1a\nraw-bytes",
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            enforce_body_project_scope_for_request(
+                phone,
+                &Method::PUT,
+                "/api/qa-node/jobs/req-1/ios/1/artifacts/art-1",
+                &png_headers,
+                b"\x89PNG\r\n\x1a\nraw-bytes",
+            ),
+            Err(RemoteIngressError::InvalidFrame(
+                "unsupported_content_type".to_owned()
+            ))
+        );
         let _ = hub;
     }
 }

@@ -17,6 +17,28 @@ struct SwarmPlanCompositionDTO: Decodable, Sendable {
     }
 }
 
+struct SwarmPlanWarningDTO: Decodable, Sendable {
+    let code: String
+    let message: String
+    let unblock: String?
+
+    func toDomain() -> SwarmPlanWarning {
+        let target = unblock
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : PmWorkTaskUnblockTarget(rawValue: $0) }
+        return SwarmPlanWarning(code: code, message: message, unblock: target)
+    }
+}
+
+struct SwarmPlanSliceBlockedDTO: Decodable, Sendable {
+    let code: String
+    let message: String
+
+    func toDomain() -> SwarmPlanSliceBlocked {
+        SwarmPlanSliceBlocked(code: code, message: message)
+    }
+}
+
 struct SwarmPlanSliceDTO: Decodable, Sendable {
     let ref: String
     let sliceId: String?
@@ -32,6 +54,8 @@ struct SwarmPlanSliceDTO: Decodable, Sendable {
     let composition: SwarmPlanCompositionDTO?
     let retryable: Bool?
     let completion: String?
+    let startable: Bool?
+    let blocked: SwarmPlanSliceBlockedDTO?
 
     func toDomain() -> SwarmPlanSlice {
         let resolvedState = state ?? "proposed"
@@ -49,7 +73,9 @@ struct SwarmPlanSliceDTO: Decodable, Sendable {
             state: resolvedState,
             status: status ?? resolvedState,
             retryable: retryable ?? false,
-            completion: completion
+            completion: completion,
+            startable: startable,
+            blocked: blocked?.toDomain()
         )
     }
 }
@@ -62,6 +88,7 @@ struct SwarmPlanBatchDTO: Decodable, Sendable {
     let baseOid: String?
     let boardAvailable: Bool?
     let slices: [SwarmPlanSliceDTO]?
+    let warnings: [SwarmPlanWarningDTO]?
 
     func toDomain() -> SwarmPlanBatch {
         SwarmPlanBatch(
@@ -71,7 +98,8 @@ struct SwarmPlanBatchDTO: Decodable, Sendable {
             state: state,
             baseOid: baseOid ?? "",
             boardAvailable: boardAvailable,
-            slices: (slices ?? []).map { $0.toDomain() }
+            slices: (slices ?? []).map { $0.toDomain() },
+            warnings: (warnings ?? []).map { $0.toDomain() }
         )
     }
 }

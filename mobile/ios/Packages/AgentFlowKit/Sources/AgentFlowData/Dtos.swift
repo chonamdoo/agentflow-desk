@@ -3156,6 +3156,29 @@ extension DtoMapper {
                 hasAttachments: hasAttachments,
                 sideChatDeliveryStatus: deliveryStatus
             )
+        case "notice":
+            let text = [
+                obj["message"]?.stringValue,
+                obj["text"]?.stringValue
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            guard let text else { return nil }
+            let rawLevel = obj["level"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let level = (rawLevel?.isEmpty == false) ? rawLevel : nil
+            return ProjectSessionMessage(
+                id: id,
+                threadId: cleanThreadId,
+                turnId: cleanTurnId,
+                role: .system,
+                content: text,
+                createdAt: createdAt,
+                turnState: resolvedTurnState,
+                isNotice: true,
+                noticeLevel: level
+            )
         case "error":
             let text = [
                 obj["error"]?.objectValue?["message"]?.stringValue,
@@ -3383,6 +3406,17 @@ extension DtoMapper {
             ?? id
         let status = SessionSubagentLifecycleStatus(rawOptional: obj["status"]?.stringValue)
         let agentType = obj["agentType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = obj["model"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waiting: String? = {
+            if let raw = obj["waiting"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            if let kind = obj["waiting"]?.objectValue?["kind"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty {
+                return kind
+            }
+            return nil
+        }()
+        let unconfirmed = obj["unconfirmed"]?.boolValue == true
         let description = obj["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary = obj["summary"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let statsObj = obj["stats"]?.objectValue
@@ -3407,6 +3441,9 @@ extension DtoMapper {
             childThreadId: childThreadId,
             status: status,
             agentType: (agentType?.isEmpty == false) ? agentType : nil,
+            model: (model?.isEmpty == false) ? model : nil,
+            waiting: waiting,
+            unconfirmed: unconfirmed,
             description: (description?.isEmpty == false) ? description : nil,
             summary: (summary?.isEmpty == false) ? summary : nil,
             stats: stats,
@@ -3681,9 +3718,22 @@ public struct ModelsSettingsDTO: Codable, Sendable {
     }
 }
 
+public struct AutonomySettingsDTO: Codable, Sendable, Equatable {
+    public let ownerCap: String?
+    public let unattendedCap: String?
+    public let `default`: String?
+
+    public init(ownerCap: String? = nil, unattendedCap: String? = nil, default: String? = nil) {
+        self.ownerCap = ownerCap
+        self.unattendedCap = unattendedCap
+        self.`default` = `default`
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
+    public let autonomy: AutonomySettingsDTO?
     public let compaction: CompactionSettingsDTO?
     public let followups: FollowupsSettingsDTO?
     public let models: ModelsSettingsDTO?
@@ -3691,12 +3741,14 @@ public struct DeskSettingsDTO: Codable, Sendable {
     public init(
         providers: ProvidersSettingsDTO? = nil,
         mobile: MobileSettingsDTO? = nil,
+        autonomy: AutonomySettingsDTO? = nil,
         compaction: CompactionSettingsDTO? = nil,
         followups: FollowupsSettingsDTO? = nil,
         models: ModelsSettingsDTO? = nil
     ) {
         self.providers = providers
         self.mobile = mobile
+        self.autonomy = autonomy
         self.compaction = compaction
         self.followups = followups
         self.models = models

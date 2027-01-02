@@ -558,6 +558,7 @@ public struct BotLiveRunView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
+    @Environment(\.composerUsageSource) private var composerUsageSource
     private let botId: String
     private let botName: String
     private let runId: String?
@@ -683,6 +684,8 @@ public struct BotLiveRunView: View {
     @State private var deleteAlertPresented = false
     @State private var pauseConfirmPresented = false
     @State private var showsBotSettings = false
+    @State private var botPinnedSkills: [ComposerDirectoryEntry] = []
+    @State private var botPinnedSkillsLoadedFor: String?
     @State private var dashboardMemoryViewModel = BotDashboardMemoryViewModel()
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
@@ -2628,6 +2631,58 @@ public struct BotLiveRunView: View {
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
 
+                    if !botPinnedSkills.isEmpty {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            Text("고정된 스킬")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg2)
+                            ForEach(botPinnedSkills, id: \.self) { skill in
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        Text(skill.name)
+                                            .font(AgentFlowFont.ui.weight(.medium))
+                                            .foregroundStyle(palette.fg)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        if skill.withdrawn != nil {
+                                            Text("철회됨")
+                                                .font(AgentFlowFont.xxxs.weight(.semibold))
+                                                .foregroundStyle(palette.failed)
+                                                .padding(.horizontal, AgentFlowSpace.u1_5)
+                                                .padding(.vertical, AgentFlowSpace.u0_5)
+                                                .background(Capsule().fill(palette.s2))
+                                                .accessibilityIdentifier("bot-skill-withdrawn-badge-\(skill.name)")
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    if let withdrawn = skill.withdrawn {
+                                        Text(withdrawn.reason)
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .accessibilityIdentifier("bot-skill-withdrawn-reason-\(skill.name)")
+                                        if let replacement = withdrawn.replacement, !replacement.isEmpty {
+                                            Text("대체 안내: \(replacement)")
+                                                .font(AgentFlowFont.xxxs)
+                                                .foregroundStyle(palette.fg3)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .accessibilityIdentifier("bot-skill-withdrawn-replacement-\(skill.name)")
+                                        }
+                                    }
+                                }
+                                .padding(AgentFlowSpace.u2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .fill(palette.s1)
+                                )
+                            }
+                        }
+                        .padding(AgentFlowSpace.u3)
+                        .agentFlowCard()
+                        .accessibilityIdentifier("bot-settings-pinned-skills")
+                    }
+
                     if let onOpenSchedules {
                         Button(canManageSchedules ? "예약 일정 관리" : "예약 일정 보기") {
                             showsBotSettings = false
@@ -2639,6 +2694,25 @@ public struct BotLiveRunView: View {
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.vertical, AgentFlowSpace.u3)
+            }
+            .task(id: "\(botId)|\(composerUsageSource?.profile.id ?? "offline")|\(composerUsageSource?.generation ?? 0)") {
+                let scopeKey = "\(botId)|\(composerUsageSource?.profile.id ?? "offline")|\(composerUsageSource?.generation ?? 0)"
+                if botPinnedSkillsLoadedFor != scopeKey {
+                    botPinnedSkills = []
+                }
+                guard let workspace = composerUsageSource?.workspace else {
+                    botPinnedSkillsLoadedFor = scopeKey
+                    return
+                }
+                do {
+                    let loaded = try await workspace.composerEntries(for: .bot(botId), slash: true)
+                    guard !Task.isCancelled else { return }
+                    botPinnedSkills = loaded
+                    botPinnedSkillsLoadedFor = scopeKey
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    botPinnedSkillsLoadedFor = scopeKey
+                }
             }
             .screenBackground(palette)
             .navigationTitle("\(botName) 설정")

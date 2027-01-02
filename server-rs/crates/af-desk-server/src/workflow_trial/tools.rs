@@ -2,7 +2,7 @@ use af_desk_db::workflow_trials::compute_canonical_sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const TOOL_CATALOG_VERSION: i64 = 2;
+pub const TOOL_CATALOG_VERSION: i64 = 3;
 
 pub struct ToolDescriptor {
     pub tool_id: &'static str,
@@ -70,6 +70,13 @@ pub const CLOSED_TOOL_CATALOG: &[ToolDescriptor] = &[
         reason: Some("stage1_model_free_stub"),
     },
     ToolDescriptor {
+        tool_id: "personal.send",
+        action_class: Some("send"),
+        base_decision: "ask",
+        trial_mode: "simulated",
+        reason: Some("owner_approval_required"),
+    },
+    ToolDescriptor {
         tool_id: "af.delegate",
         action_class: Some("af_delegate"),
         base_decision: "ask",
@@ -132,11 +139,12 @@ pub fn required_tool_for_step(step: &Value) -> Option<&'static str> {
             _ => None,
         },
         "check" | "decide_rule" | "tabular_query" | "extract" | "code" => Some("data.compute"),
-        "ai" => Some("model.text"),
+        "ai" | "bounded_repair" => Some("model.text"),
         "bot_turn" => Some("model.bot_turn"),
         "review" => Some("model.review"),
         "ask_owner" => Some("owner.ask"),
         "delegate_af" => Some("af.delegate"),
+        "effect_send" => Some("personal.send"),
         "connector_read" => Some("model.read"),
         _ => None,
     }
@@ -178,7 +186,7 @@ pub fn tool_effect_class(step: &Value, model_trial: bool) -> Option<EffectClass>
         "file" if step.get("mode")?.as_str()? == "write" => Some(EffectClass::FileWrite),
         "delegate_af" => Some(EffectClass::DelegateAf),
         "effect_send" => Some(EffectClass::EffectSend),
-        "bot_turn" => Some(EffectClass::ModelCall),
+        "bot_turn" | "bounded_repair" => Some(EffectClass::ModelCall),
         "ai" if model_trial => Some(EffectClass::ModelCall),
         _ => None,
     }

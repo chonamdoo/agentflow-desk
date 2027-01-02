@@ -450,10 +450,16 @@ struct OverviewRightPanelView: View {
         let diffTotals = model.diffTotals
         let githubCount = model.githubLinks.linkedCount
         let liveDeviceName = model.liveSurfaceModel.activeDeviceName
-        let subagents = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+        let sessionMatchesActive = activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId
+        let subagents = sessionMatchesActive
             ? stores.projectSession.state.observedSubagents
             : []
-        let activeSubagentCount = subagents.count { $0.status == .running || $0.status == .queued }
+        let parentTurnActive = sessionMatchesActive && (
+            stores.projectSession.state.isTurnInFlight
+                || stores.projectSession.state.isSending
+                || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
+        )
+        let activeSubagentCount = subagents.count { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
         let failedSubagentCount = subagents.count { $0.status == .failed }
         let agentsTrailing: String = {
             if subagents.isEmpty { return "0명" }
@@ -875,11 +881,18 @@ struct OverviewRightPanelView: View {
                 onClose: { closeSheet(.schedules) }
             )
         case .agents:
-            let observed = (activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId)
+            let sessionMatchesActive = activeSession != nil && stores.projectSession.state.sessionId == activeSession?.sessionId
+            let observed = sessionMatchesActive
                 ? stores.projectSession.state.observedSubagents
                 : []
+            let parentTurnActive = sessionMatchesActive && (
+                stores.projectSession.state.isTurnInFlight
+                    || stores.projectSession.state.isSending
+                    || (stores.projectSession.state.session == nil && matchedSession?.isActiveTurn == true)
+            )
             OverviewAgentsSheet(
                 subagents: observed,
+                parentTurnActive: parentTurnActive,
                 onClose: { closeSheet(.agents) }
             )
         case .servers:
@@ -1855,13 +1868,14 @@ struct OverviewAgentsSheet: View {
 
     @Environment(\.colorScheme) private var colorScheme
     let subagents: [SessionObservedSubagent]
+    var parentTurnActive: Bool = true
     let onClose: () -> Void
     @State private var filter: Filter = .active
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let activeItems = subagents.filter { $0.status == .running || $0.status == .queued }
-        let pastItems = subagents.filter { $0.status != .running && $0.status != .queued }
+        let activeItems = subagents.filter { $0.isActivelyRunning(parentTurnActive: parentTurnActive) }
+        let pastItems = subagents.filter { !$0.isActivelyRunning(parentTurnActive: parentTurnActive) }
         let shown = filter == .active ? activeItems : pastItems
         NaraSheet(title: "작업 중인 에이전트", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -1883,27 +1897,27 @@ struct OverviewAgentsSheet: View {
                         let title = agent.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                             ? agent.description!
                             : (agent.agentType ?? "에이전트")
-                        let detail = agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let statusLabel: String = switch agent.status {
-                        case .running: "진행 중"
-                        case .queued: "대기 중"
-                        case .completed: "완료"
-                        case .failed: "실패"
-                        case .stopped, .interrupted: "중단"
-                        case .disconnected: "연결 끊김"
-                        case .unknown: "확인 중"
-                        }
-                        let botState: BotCharacterState = switch agent.status {
-                        case .running, .queued: .working
-                        case .failed: .blocked
-                        case .stopped, .interrupted: .cancelled
-                        default: .idle
-                        }
+                        let detailParts = [
+                            agent.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+                            agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ].compactMap { $0 }.filter { !$0.isEmpty }
+                        let detail = detailParts.isEmpty ? nil : detailParts.joined(separator: " · ")
+                        let isUnconfirmed = agent.isEffectivelyUnconfirmed(parentTurnActive: parentTurnActive)
+                        let statusLabel = agent.effectiveStatusLabelKo(parentTurnActive: parentTurnActive)
+                        let botState: BotCharacterState = {
+                            if isUnconfirmed { return .idle }
+                            switch agent.status {
+                            case .running, .queued: return .working
+                            case .failed: return .blocked
+                            case .stopped, .interrupted: return .cancelled
+                            default: return .idle
+                            }
+                        }()
                         NaraRow(
                             title: title,
                             subtitle: detail,
                             trailingText: statusLabel,
-                            state: agent.status == .failed ? .failed : (agent.status == .completed ? .done : .normal)
+                            state: agent.status == .failed ? .failed : (!isUnconfirmed && agent.status == .completed ? .done : .normal)
                         ) {
                             BotCharacterView(
                                 seed: agent.id,

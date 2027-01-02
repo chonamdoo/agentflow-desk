@@ -50,7 +50,18 @@ pub struct ProviderLoginStartContext {
     pub account_id: String,
     pub owner_session: String,
     pub auth_generation: u64,
+    pub profile_dir: Option<PathBuf>,
     pub spec: ProviderLoginSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginAttemptBindingCheck<'a> {
+    Unchecked,
+    Valid {
+        provider_id: &'a str,
+        profile_dir: Option<&'a std::path::Path>,
+    },
+    Invalid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +102,8 @@ pub struct ProviderLoginStartOptions {
 pub struct ActiveLoopbackSession {
     pub attempt_id: String,
     pub account_id: String,
+    pub provider_id: String,
+    pub profile_dir: Option<PathBuf>,
     pub owner_session: String,
     pub auth_generation: u64,
     pub assigned_port: u16,
@@ -103,6 +116,8 @@ impl std::fmt::Debug for ActiveLoopbackSession {
         f.debug_struct("ActiveLoopbackSession")
             .field("attempt_id", &self.attempt_id)
             .field("account_id", &self.account_id)
+            .field("provider_id", &self.provider_id)
+            .field("profile_dir", &self.profile_dir)
             .field("owner_session", &self.owner_session)
             .field("auth_generation", &self.auth_generation)
             .field("assigned_port", &self.assigned_port)
@@ -1192,6 +1207,8 @@ struct RequestDedupKey {
     owner_session: String,
     account_id: String,
     auth_generation: u64,
+    provider_id: String,
+    profile_dir: Option<PathBuf>,
     request_id: String,
 }
 
@@ -1218,6 +1235,8 @@ enum CallbackRelayState {
 struct AttemptRecord {
     attempt_id: String,
     account_id: String,
+    provider_id: String,
+    profile_dir: Option<PathBuf>,
     owner_session: String,
     request_id: String,
     auth_generation: u64,
@@ -1534,6 +1553,8 @@ impl ProviderLoginSessionManager {
         Ok(ActiveLoopbackSession {
             attempt_id: rec.attempt_id.clone(),
             account_id: rec.account_id.clone(),
+            provider_id: rec.provider_id.clone(),
+            profile_dir: rec.profile_dir.clone(),
             owner_session: rec.owner_session.clone(),
             auth_generation: rec.auth_generation,
             assigned_port: listener.port,
@@ -1577,6 +1598,33 @@ impl ProviderLoginSessionManager {
             return Err(ProviderLoginError::Conflict("login_session_not_active"));
         }
         Ok(())
+    }
+
+    pub async fn cancel_stale_for_relay(
+        &self,
+        attempt_id: &str,
+        owner_session: &str,
+        reason: &str,
+        message: &str,
+    ) {
+        let reap_target = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match inner.attempts.get(attempt_id) {
+                Some(rec) if rec.owner_session == owner_session && !rec.state.is_terminal() => {
+                    inner.mark_terminal(
+                        attempt_id,
+                        ProviderLoginAttemptState::Cancelled,
+                        Some(reason.to_owned()),
+                        Some(message.to_owned()),
+                        Some(true),
+                    )
+                }
+                _ => None,
+            }
+        };
+        if let Some(handle) = reap_target {
+            self.wait_single_reap(handle).await;
+        }
     }
 
     pub async fn start(
@@ -1623,6 +1671,8 @@ impl ProviderLoginSessionManager {
                     owner_session: ctx.owner_session.clone(),
                     account_id: ctx.account_id.clone(),
                     auth_generation: ctx.auth_generation,
+                    provider_id: ctx.spec.provider_id.clone(),
+                    profile_dir: ctx.profile_dir.clone(),
                     request_id: request_id.clone(),
                 };
                 if let Some(existing_id) = inner.by_request_id.get(&dedup_key).cloned()
@@ -1641,15 +1691,26 @@ impl ProviderLoginSessionManager {
                         && let Some(active) = inner.attempts.get(&active_id)
                         && !active.state.is_terminal()
                     {
-                        if active.auth_generation != ctx.auth_generation {
+                        if active.auth_generation != ctx.auth_generation
+                            || active.provider_id != ctx.spec.provider_id
+                            || active.profile_dir != ctx.profile_dir
+                        {
+                            let (reason, msg) = if active.auth_generation != ctx.auth_generation {
+                                (
+                                    "auth_generation_changed",
+                                    "Previous login attempt was superseded by a new auth generation.",
+                                )
+                            } else {
+                                (
+                                    "profile_dir_changed",
+                                    "Previous login attempt was superseded by an account binding change.",
+                                )
+                            };
                             stale_to_reap = inner.mark_terminal(
                                 &active_id,
                                 ProviderLoginAttemptState::Cancelled,
-                                Some("auth_generation_changed".to_owned()),
-                                Some(
-                                    "Previous login attempt was superseded by a new auth generation."
-                                        .to_owned(),
-                                ),
+                                Some(reason.to_owned()),
+                                Some(msg.to_owned()),
                                 Some(true),
                             );
                         } else if active.owner_session != ctx.owner_session {
@@ -1674,6 +1735,8 @@ impl ProviderLoginSessionManager {
                         let record = AttemptRecord {
                             attempt_id: attempt_id.clone(),
                             account_id: ctx.account_id.clone(),
+                            provider_id: ctx.spec.provider_id.clone(),
+                            profile_dir: ctx.profile_dir.clone(),
                             owner_session: ctx.owner_session.clone(),
                             request_id: request_id.clone(),
                             auth_generation: ctx.auth_generation,
@@ -1870,6 +1933,24 @@ impl ProviderLoginSessionManager {
         owner_session: &str,
         current_auth_generation: u64,
     ) -> Result<ProviderLoginSessionResponse, ProviderLoginError> {
+        self.status_with_binding(
+            account_id,
+            attempt_id,
+            owner_session,
+            current_auth_generation,
+            LoginAttemptBindingCheck::Unchecked,
+        )
+        .await
+    }
+
+    pub async fn status_with_binding(
+        &self,
+        account_id: &str,
+        attempt_id: &str,
+        owner_session: &str,
+        current_auth_generation: u64,
+        binding: LoginAttemptBindingCheck<'_>,
+    ) -> Result<ProviderLoginSessionResponse, ProviderLoginError> {
         let now = Instant::now();
         let (expired, stale_reap, outcome) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1882,17 +1963,36 @@ impl ProviderLoginSessionManager {
                 Some(rec) if rec.owner_session != owner_session => {
                     (None, Err(ProviderLoginError::Forbidden))
                 }
-                Some(rec) if rec.auth_generation != current_auth_generation => {
+                Some(rec)
+                    if rec.auth_generation != current_auth_generation
+                        || matches!(binding, LoginAttemptBindingCheck::Invalid)
+                        || matches!(
+                            binding,
+                            LoginAttemptBindingCheck::Valid {
+                                provider_id,
+                                profile_dir,
+                            } if rec.provider_id != provider_id
+                                || rec.profile_dir.as_deref() != profile_dir
+                        ) =>
+                {
+                    let (reason, message) = if rec.auth_generation != current_auth_generation {
+                        (
+                            "auth_generation_changed",
+                            "Login attempt is stale because auth generation changed.",
+                        )
+                    } else {
+                        (
+                            "profile_dir_changed",
+                            "Login attempt is stale because the account binding changed.",
+                        )
+                    };
                     let should_cancel = !rec.state.is_terminal();
                     let stale = if should_cancel {
                         inner.mark_terminal(
                             attempt_id,
                             ProviderLoginAttemptState::Cancelled,
-                            Some("auth_generation_changed".to_owned()),
-                            Some(
-                                "Login attempt is stale because auth generation changed."
-                                    .to_owned(),
-                            ),
+                            Some(reason.to_owned()),
+                            Some(message.to_owned()),
                             Some(true),
                         )
                     } else {
@@ -2506,6 +2606,7 @@ mod tests {
             account_id: account_id.to_owned(),
             owner_session: owner.to_owned(),
             auth_generation: auth_gen,
+            profile_dir: None,
             spec: ProviderLoginSpec {
                 provider_id: "provider-alpha".to_owned(),
                 official_login_enabled,
@@ -4003,5 +4104,140 @@ mod tests {
             )
             .await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_with_binding_cancels_attempt_as_stale_when_profile_dir_or_provider_changes() {
+        let runner = Arc::new(FakeRunner::new(
+            true,
+            ProviderLoginVerificationState::Verified,
+        ));
+        let mgr = ProviderLoginSessionManager::new(
+            runner,
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            1_500,
+        );
+        let original_dir = PathBuf::from("/tmp/af-profile-a");
+        let changed_dir = PathBuf::from("/tmp/af-profile-b");
+
+        let mut ctx = make_ctx("acc-bind-1", "desktop_owner:local-human", 1, true);
+        ctx.profile_dir = Some(original_dir.clone());
+        let started = mgr
+            .start(ctx, "req-bind-1".to_owned(), None)
+            .await
+            .expect("start");
+
+        let ok = mgr
+            .status_with_binding(
+                "acc-bind-1",
+                &started.attempt_id,
+                "desktop_owner:local-human",
+                1,
+                LoginAttemptBindingCheck::Valid {
+                    provider_id: "provider-alpha",
+                    profile_dir: Some(original_dir.as_path()),
+                },
+            )
+            .await
+            .expect("matching binding stays active");
+        assert_eq!(ok.state, ProviderLoginAttemptState::AwaitingUser);
+
+        let err = mgr
+            .status_with_binding(
+                "acc-bind-1",
+                &started.attempt_id,
+                "desktop_owner:local-human",
+                1,
+                LoginAttemptBindingCheck::Valid {
+                    provider_id: "provider-alpha",
+                    profile_dir: Some(changed_dir.as_path()),
+                },
+            )
+            .await
+            .expect_err("changed profile_dir must be stale");
+        assert_eq!(err, ProviderLoginError::StaleAttempt);
+
+        let after = mgr
+            .status(
+                "acc-bind-1",
+                &started.attempt_id,
+                "desktop_owner:local-human",
+                1,
+            )
+            .await
+            .expect("cancelled terminal state remains readable");
+        assert_eq!(after.state, ProviderLoginAttemptState::Cancelled);
+        assert_eq!(after.reason_code.as_deref(), Some("profile_dir_changed"));
+
+        let mut ctx2 = make_ctx("acc-bind-2", "desktop_owner:local-human", 1, true);
+        ctx2.profile_dir = Some(original_dir.clone());
+        let started2 = mgr
+            .start(ctx2, "req-bind-2".to_owned(), None)
+            .await
+            .expect("start second");
+        let err_provider = mgr
+            .status_with_binding(
+                "acc-bind-2",
+                &started2.attempt_id,
+                "desktop_owner:local-human",
+                1,
+                LoginAttemptBindingCheck::Valid {
+                    provider_id: "provider-beta",
+                    profile_dir: Some(original_dir.as_path()),
+                },
+            )
+            .await
+            .expect_err("changed provider_id must be stale");
+        assert_eq!(err_provider, ProviderLoginError::StaleAttempt);
+
+        let mut ctx3 = make_ctx("acc-bind-3", "desktop_owner:local-human", 1, true);
+        ctx3.profile_dir = Some(original_dir.clone());
+        let started3 = mgr
+            .start(ctx3, "req-bind-3".to_owned(), None)
+            .await
+            .expect("start third");
+
+        let mut ctx3_changed = make_ctx("acc-bind-3", "desktop_owner:local-human", 1, true);
+        ctx3_changed.profile_dir = Some(changed_dir.clone());
+        let superseded = mgr
+            .start(ctx3_changed, "req-bind-3".to_owned(), None)
+            .await
+            .expect("changed binding starts fresh attempt instead of reusing stale");
+        assert_ne!(superseded.attempt_id, started3.attempt_id);
+        assert_eq!(superseded.deduplicated, Some(false));
+
+        let old3 = mgr
+            .status(
+                "acc-bind-3",
+                &started3.attempt_id,
+                "desktop_owner:local-human",
+                1,
+            )
+            .await
+            .expect("old superseded attempt");
+        assert_eq!(old3.state, ProviderLoginAttemptState::Cancelled);
+        assert_eq!(old3.reason_code.as_deref(), Some("profile_dir_changed"));
+
+        mgr.cancel_stale_for_relay(
+            &superseded.attempt_id,
+            "desktop_owner:local-human",
+            "profile_dir_changed",
+            "Cancelled on relay binding drift.",
+        )
+        .await;
+        let relayed_cancelled = mgr
+            .status(
+                "acc-bind-3",
+                &superseded.attempt_id,
+                "desktop_owner:local-human",
+                1,
+            )
+            .await
+            .expect("relay cancelled attempt");
+        assert_eq!(
+            relayed_cancelled.state,
+            ProviderLoginAttemptState::Cancelled
+        );
     }
 }

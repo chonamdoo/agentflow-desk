@@ -785,7 +785,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
-    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     pub cli_process_tracker: Option<CliProcessTracker>,
 }
 
@@ -827,7 +827,7 @@ pub struct TurnExecutionControl {
     pub evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub live_progress: Option<LiveProgressStreamConfig>,
-    pub subagent_control: Option<crate::turn_control_wire::ClaudeControlChannelReceiver>,
+    pub subagent_control: Option<crate::turn_control_wire::SubagentControlReceiver>,
     pub chat_id: Option<String>,
     pub cli_process_tracker: Option<CliProcessTracker>,
     pub expected_session_identity: Option<crate::agy_account::AgyAccountIdentity>,
@@ -1024,6 +1024,7 @@ where
                     disabled_providers: handles.disabled_providers,
                 },
                 handles.activity_sink,
+                subagent_control,
                 on_progress,
             ))
             .await
@@ -3422,8 +3423,8 @@ impl Drop for StdinAliveGuard {
 }
 
 async fn recv_stop_cmd_opt(
-    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::ClaudeStopTaskCommand>>,
-) -> Option<crate::turn_control_wire::ClaudeStopTaskCommand> {
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::turn_control_wire::StopTaskCommand>>,
+) -> Option<crate::turn_control_wire::StopTaskCommand> {
     match rx.as_mut() {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,

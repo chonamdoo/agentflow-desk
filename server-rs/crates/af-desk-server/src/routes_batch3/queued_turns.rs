@@ -86,10 +86,12 @@ pub(super) fn verified_sender_device_for_ctx(
     Option<af_desk_db::held_queue::VerifiedSenderDevice>,
     crate::auth::MobileDeviceVerifyError,
 > {
-    let mobile =
-        crate::auth::verified_mobile_device_for_caller(ctx.actor, ctx.bearer_token, |tok| {
-            ctx.b2.verify_cds_token(tok)
-        })?;
+    let mobile = crate::auth::verified_mobile_device_for_ingress(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |tok| ctx.b2.verify_cds_token(tok),
+    )?;
     Ok(crate::policy_shadow::verified_sender_device(
         mobile.as_ref(),
     ))

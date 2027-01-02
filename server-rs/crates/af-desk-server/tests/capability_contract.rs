@@ -133,6 +133,7 @@ const EXPECTED_IDS: &[&str] = &[
     "notifications.turn_completed_category",
     "bots.workflow_trials",
     "bots.workflow_trial_repair",
+    "bots.workflow_bounded_repair",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];

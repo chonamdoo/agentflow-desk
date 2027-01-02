@@ -341,6 +341,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "update.currentVersion": "현재 버전은 {current}입니다.",
   "update.onVersion": "현재 버전은 {current}입니다. 업데이트는 잠시 걸리며 Nara가 재시작됩니다.",
   "approval.needed": "승인 필요",
+  "approval.securityWarningLabel": "보안 경고",
   "approval.approve": "승인",
   "approval.approveOnceConfirm": "이번 한 번 승인",
   "approval.alwaysAllowSession": "이 세션에서 항상 허용",

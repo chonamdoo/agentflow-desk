@@ -148,6 +148,22 @@ impl ProjectSkillVerifyError {
     }
 }
 
+pub fn project_verify_error_reason(err: ProjectSkillVerifyError) -> &'static str {
+    match err {
+        ProjectSkillVerifyError::RootUnavailable => "project_skills_root_unavailable",
+        ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Security(_)) => {
+            "project_skills_excluded_security"
+        }
+        ProjectSkillVerifyError::Excluded(ProjectSkillExclusionKind::Capacity(_)) => {
+            "project_skills_excluded_capacity"
+        }
+        ProjectSkillVerifyError::Revoked
+        | ProjectSkillVerifyError::VersionChanged
+        | ProjectSkillVerifyError::IntegrityMismatch
+        | ProjectSkillVerifyError::UnknownFile => "project_skills_reapproval_required",
+    }
+}
+
 pub struct Candidate {
     pub approval: Approval,
     pub skill: ResolvedAutoSkill,

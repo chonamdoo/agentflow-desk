@@ -147,6 +147,8 @@ pub use af_desk_sessions::vault;
 pub use af_desk_sessions::visual_choice;
 pub use af_desk_sessions::wake_coalesce;
 pub use af_desk_sessions::work_items;
+pub mod workflow_link_target;
+pub mod workflow_link_transport;
 pub use af_desk_sessions::workspace_isolation;
 pub use af_desk_sessions::worktree_conflict;
 pub use af_desk_sessions::worktree_identity;

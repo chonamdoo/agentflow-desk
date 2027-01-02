@@ -271,14 +271,22 @@ struct ComposerDirectorySuggestions: View {
         var seen = Set<ComposerDirectoryEntry>()
         for raw in files.map({ ComposerDirectoryEntry(name: $0, kind: .file) }) + remote {
             guard let name = ComposerDirectoryQuery.normalized(raw.name, skill: query.slash) else { continue }
-            let entry = ComposerDirectoryEntry(name: name, kind: raw.kind)
+            let entry = ComposerDirectoryEntry(name: name, kind: raw.kind, withdrawn: raw.withdrawn)
             guard query.matches(entry), seen.insert(entry).inserted else { continue }
             let draft = text
+            let withdrawnNotice: String? = entry.withdrawn.map { info in
+                if let replacement = info.replacement, !replacement.isEmpty {
+                    return "\(info.reason) 대체 안내: \(replacement)"
+                }
+                return info.reason
+            }
             result.append(ComposerCandidate(
                 id: "composer-\(entry.kind.rawValue)-\(name)",
                 prefix: query.slash ? "/" : "@",
                 title: name,
-                detail: Self.detail(for: entry, attached: files.contains(name))
+                detail: Self.detail(for: entry, attached: files.contains(name)),
+                badge: entry.withdrawn != nil ? "철회됨" : nil,
+                notice: withdrawnNotice
             ) {
                 guard draft == text, let updated = query.inserting(name, in: text, kind: entry.kind) else { return }
                 choosingSkill = false

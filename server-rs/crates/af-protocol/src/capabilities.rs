@@ -136,6 +136,7 @@ define_capability_ids!(
     NotificationsTurnCompletedCategory => "notifications.turn_completed_category",
     BotsWorkflowTrials => "bots.workflow_trials",
     BotsWorkflowTrialRepair => "bots.workflow_trial_repair",
+    BotsWorkflowBoundedRepair => "bots.workflow_bounded_repair",
 );
 
 impl CapabilityId {

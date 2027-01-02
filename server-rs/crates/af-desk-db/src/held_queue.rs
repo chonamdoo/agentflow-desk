@@ -1129,6 +1129,33 @@ impl DeskDb {
         })
     }
 
+    pub fn hold_mobile_device_queued_work(&self, device_ids: &[String]) -> Result<bool, DbError> {
+        let normalized: Vec<String> = device_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut turn_targets = Vec::new();
+                let mut msg_targets = Vec::new();
+                for device_id in &normalized {
+                    let (turns, msgs) = collect_unheld_device_targets_on_tx(tx, Some(device_id))?;
+                    turn_targets.extend(turns);
+                    msg_targets.extend(msgs);
+                }
+                hold_turns_and_messages_on_tx(tx, turn_targets, msg_targets, &now)
+            })
+        })
+    }
+
     pub fn disconnect_mobile_devices_and_hold(
         &self,
         device_ids: &[String],
@@ -1171,10 +1198,24 @@ impl DeskDb {
         &self,
         known_device_ids: &[String],
     ) -> Result<bool, DbError> {
-        let normalized: Vec<String> = known_device_ids
+        self.disconnect_all_mobile_devices_except_and_hold(known_device_ids, &[])
+    }
+
+    pub fn disconnect_all_mobile_devices_except_and_hold(
+        &self,
+        known_device_ids: &[String],
+        preserve_device_ids: &[String],
+    ) -> Result<bool, DbError> {
+        let preserve: BTreeSet<String> = preserve_device_ids
             .iter()
             .map(|id| id.trim())
             .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let normalized: Vec<String> = known_device_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && !preserve.contains(*id))
             .map(ToString::to_string)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -1192,14 +1233,85 @@ impl DeskDb {
                         params![device_id, now],
                     )?;
                 }
-                tx.execute(
-                    "UPDATE mobile_device_state
-                     SET state = 'revoked',
-                         revoked_at = COALESCE(revoked_at, ?1)
+                if preserve.is_empty() {
+                    tx.execute(
+                        "UPDATE mobile_device_state
+                         SET state = 'revoked',
+                             revoked_at = COALESCE(revoked_at, ?1)
+                         WHERE state <> 'revoked' OR revoked_at IS NULL",
+                        [&now],
+                    )?;
+                    let (turn_targets, msg_targets) =
+                        collect_unheld_device_targets_on_tx(tx, None)?;
+                    return hold_turns_and_messages_on_tx(tx, turn_targets, msg_targets, &now);
+                }
+                let mut existing_stmt = tx.prepare(
+                    "SELECT device_id
+                     FROM mobile_device_state
                      WHERE state <> 'revoked' OR revoked_at IS NULL",
-                    [&now],
                 )?;
-                let (turn_targets, msg_targets) = collect_unheld_device_targets_on_tx(tx, None)?;
+                let to_revoke: Vec<String> = existing_stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|id| !preserve.contains(id))
+                    .collect();
+                drop(existing_stmt);
+                for device_id in &to_revoke {
+                    tx.execute(
+                        "UPDATE mobile_device_state
+                         SET state = 'revoked',
+                             revoked_at = COALESCE(revoked_at, ?1)
+                         WHERE device_id = ?2",
+                        params![&now, device_id],
+                    )?;
+                }
+                let mut turn_stmt = tx.prepare(
+                    "SELECT t.session_id, t.id, t.sender_device_id
+                     FROM turns t
+                     JOIN sessions s ON s.id = t.session_id AND s.deleted_at IS NULL
+                     WHERE t.sender_device_id IS NOT NULL
+                       AND t.status = 'queued'
+                       AND (t.held_state IS NULL OR t.held_state = ?1)
+                       AND COALESCE(t.kind, '') = 'messages'
+                     ORDER BY t.session_id ASC, t.started_at ASC, t.rowid ASC",
+                )?;
+                let turn_targets: Vec<(String, String)> = turn_stmt
+                    .query_map([HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|(_, _, dev_id)| !preserve.contains(dev_id))
+                    .map(|(sid, tid, _)| (sid, tid))
+                    .collect();
+                drop(turn_stmt);
+                let mut msg_stmt = tx.prepare(
+                    "SELECT q.session_id, q.id, q.sender_device_id
+                     FROM queued_messages q
+                     JOIN sessions s ON s.id = q.session_id AND s.deleted_at IS NULL
+                     WHERE q.sender_device_id IS NOT NULL
+                       AND (q.held_state IS NULL OR q.held_state = ?1)
+                     ORDER BY q.session_id ASC, q.created_at ASC, q.rowid ASC",
+                )?;
+                let msg_targets: Vec<(String, String)> = msg_stmt
+                    .query_map([HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .filter(|(_, _, dev_id)| !preserve.contains(dev_id))
+                    .map(|(sid, mid, _)| (sid, mid))
+                    .collect();
+                drop(msg_stmt);
                 hold_turns_and_messages_on_tx(tx, turn_targets, msg_targets, &now)
             })
         })
