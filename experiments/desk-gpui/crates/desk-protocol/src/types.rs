@@ -1819,6 +1819,19 @@ pub enum WsServerMessage {
         #[serde(default)]
         at: String,
     },
+    #[serde(rename = "session_schedules")]
+    SessionSchedules {
+        #[serde(default)]
+        action: String,
+        #[serde(default, rename = "projectId")]
+        project_id: Option<String>,
+        #[serde(default, rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        revision: String,
+        #[serde(default)]
+        at: String,
+    },
     Pong {
         id: String,
     },

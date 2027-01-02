@@ -256,6 +256,9 @@ pub enum RealtimeNotice {
         composition_id: Option<String>,
         action: Option<String>,
     },
+    SessionUpdated {
+        session_id: String,
+    },
     SessionArchived {
         session_id: String,
         project_id: Option<String>,
@@ -300,6 +303,7 @@ pub enum RealtimeNotice {
     },
     SwarmBatchUpdated(crate::orchestration::SwarmBatchRealtimeEvent),
     WorkTasksUpdated(crate::pm_work_tasks::WorkTasksRealtimeEvent),
+    SessionSchedulesUpdated(crate::session_schedules::SessionSchedulesRealtimeEvent),
     FactoryChanged {
         project_id: String,
     },
@@ -1045,6 +1049,27 @@ impl RealtimeLoop {
                     let _ = self.notice_tx.send(RealtimeNotice::WorkTasksUpdated(ev));
                 }
             }
+            WsServerMessage::SessionSchedules {
+                action,
+                project_id,
+                session_id,
+                revision,
+                at,
+            } => {
+                if let Some(ev) =
+                    crate::session_schedules::SessionSchedulesRealtimeEvent::parse_trusted(
+                        &action,
+                        project_id.as_deref(),
+                        &session_id,
+                        &revision,
+                        &at,
+                    )
+                {
+                    let _ = self
+                        .notice_tx
+                        .send(RealtimeNotice::SessionSchedulesUpdated(ev));
+                }
+            }
             WsServerMessage::Update { .. }
             | WsServerMessage::Pong { .. }
             | WsServerMessage::Unknown => {}
@@ -1601,6 +1626,23 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
         "session.deleted" => extract_deleted_session_notice(raw).into_iter().collect(),
         "session.updated" if is_archived_session_payload(payload) => {
             extract_archived_session_notice(raw).into_iter().collect()
+        }
+        "session.updated" | "session.unarchived" => {
+            let session_id = payload
+                .get("session")
+                .and_then(|s| extract_non_empty_str(s, &["id", "sessionId", "session_id"]))
+                .or_else(|| extract_non_empty_str(payload, &["sessionId", "session_id", "id"]))
+                .or_else(|| {
+                    raw.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            session_id
+                .map(|session_id| RealtimeNotice::SessionUpdated { session_id })
+                .into_iter()
+                .collect()
         }
         "session.flow.updated" => {
             let session_id =
