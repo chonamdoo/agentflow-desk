@@ -9,16 +9,17 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
-use crate::qa_tooling::idb_companion_present;
-#[cfg(not(any(test, feature = "test-support")))]
-use crate::qa_tooling::tool_path;
+use crate::qa_tooling::{
+    idb_companion_present, ios_input_tooling_present, is_remote_automation_timeout, tool_path,
+};
 
 use super::{
     CAPTURE_TIMEOUT, CaptureMode, CommandOutcome, DUMP_TIMEOUT, ERROR_THRESHOLD,
-    IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF,
-    apply_screen_restriction, capture_mode, clear_forced_pause, image, publish_decoded_frame,
-    record_capture_failure, run_bounded_stdout_command, run_bounded_stdout_command_cancellable,
-    run_status_command, sleep_or_cancel, validate,
+    IDLE_POLL_INTERVAL, INPUT_TIMEOUT, IOS_AXE_TAP_TIMEOUT, IOS_AXE_TEXT_TIMEOUT,
+    MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
+    clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
+    run_bounded_stdout_command, run_bounded_stdout_command_cancellable, run_status_command,
+    run_status_command_with_stdin, sleep_or_cancel, validate,
 };
 
 fn remove_dir_with_retry(path: &Path) {
@@ -453,6 +454,52 @@ pub(super) async fn run_capture_loop(
     temp_dir.cleanup().await;
 }
 
+pub(super) enum IosInputBackend {
+    Idb(PathBuf),
+    Axe(PathBuf),
+}
+
+struct IosInputCommand<'a> {
+    args: Vec<String>,
+    stdin: Option<&'a [u8]>,
+}
+
+pub(super) fn select_ios_input_backend(
+    #[cfg(any(test, feature = "test-support"))] tool_overrides: &Arc<
+        Mutex<std::collections::BTreeMap<String, PathBuf>>,
+    >,
+) -> Option<IosInputBackend> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let (idb_override, axe_override) = {
+            let map = tool_overrides.lock().unwrap_or_else(|e| e.into_inner());
+            (map.get("idb").cloned(), map.get("axe").cloned())
+        };
+        let idb = match idb_override {
+            Some(path) => crate::qa_tooling::is_executable_file(&path).then_some(path),
+            None => idb_companion_present().then(|| tool_path("idb")),
+        };
+        if let Some(path) = idb {
+            return Some(IosInputBackend::Idb(path));
+        }
+        let axe = match axe_override {
+            Some(path) => crate::qa_tooling::is_executable_file(&path).then_some(path),
+            None => ios_input_tooling_present().then(|| tool_path("axe")),
+        };
+        axe.map(IosInputBackend::Axe)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        if idb_companion_present() {
+            Some(IosInputBackend::Idb(tool_path("idb")))
+        } else if ios_input_tooling_present() {
+            Some(IosInputBackend::Axe(tool_path("axe")))
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) async fn dispatch_input(
     udid: &str,
     dimensions: Option<(u32, u32)>,
@@ -474,17 +521,21 @@ pub(super) async fn dispatch_input(
             "Back navigation is not supported on iOS simulator.".to_owned(),
         ));
     }
-    #[cfg(any(test, feature = "test-support"))]
-    let has_idb = super::LiveSurfaceBridgeManager::has_tool_override(tool_overrides, "idb")
-        || idb_companion_present();
-    #[cfg(not(any(test, feature = "test-support")))]
-    let has_idb = idb_companion_present();
-    if !has_idb {
+    if matches!(action, LiveSurfaceInputAction::Scroll { .. }) {
         return Err((
             "unsupported_action".to_owned(),
-            "iOS simulator input helper (idb) is not installed.".to_owned(),
+            "Scroll wheel input is not supported on iOS simulator.".to_owned(),
         ));
     }
+    let Some(backend) = select_ios_input_backend(
+        #[cfg(any(test, feature = "test-support"))]
+        tool_overrides,
+    ) else {
+        return Err((
+            "unsupported_action".to_owned(),
+            "iOS simulator input helper (idb or axe) is not installed.".to_owned(),
+        ));
+    };
     let scale = if matches!(
         action,
         LiveSurfaceInputAction::Tap { .. } | LiveSurfaceInputAction::Swipe { .. }
@@ -499,14 +550,190 @@ pub(super) async fn dispatch_input(
     } else {
         1.0
     };
-    #[cfg(any(test, feature = "test-support"))]
-    let idb = super::LiveSurfaceBridgeManager::resolve_tool(tool_overrides, "idb");
-    #[cfg(not(any(test, feature = "test-support")))]
-    let idb = tool_path("idb");
-    let args = build_idb_args(udid, dimensions, scale, action)?;
-    run_status_command(&idb, &args, INPUT_TIMEOUT)
-        .await
-        .map_err(|err| ("dispatch_failed".to_owned(), err))
+    match backend {
+        IosInputBackend::Idb(idb) => {
+            let args = build_idb_args(udid, dimensions, scale, action)?;
+            run_status_command(&idb, &args, INPUT_TIMEOUT)
+                .await
+                .map_err(|err| ("dispatch_failed".to_owned(), err))
+        }
+        IosInputBackend::Axe(axe) => {
+            let cmd = build_axe_command(udid, dimensions, scale, action)?;
+            let timeout = match action {
+                LiveSurfaceInputAction::Text { .. } => IOS_AXE_TEXT_TIMEOUT,
+                _ => IOS_AXE_TAP_TIMEOUT,
+            };
+            match run_status_command_with_stdin(&axe, &cmd.args, cmd.stdin, timeout).await {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if matches!(action, LiveSurfaceInputAction::Tap { .. })
+                        && is_remote_automation_timeout(&err.stderr) =>
+                {
+                    let LiveSurfaceInputAction::Tap { point } = action else {
+                        return Err(("dispatch_failed".to_owned(), err.message));
+                    };
+                    let touch_args = build_axe_touch_args(udid, dimensions, scale, point)?;
+                    run_status_command_with_stdin(&axe, &touch_args, None, IOS_AXE_TAP_TIMEOUT)
+                        .await
+                        .map_err(|touch_err| ("dispatch_failed".to_owned(), touch_err.message))
+                }
+                Err(err) => Err(("dispatch_failed".to_owned(), err.message)),
+            }
+        }
+    }
+}
+
+fn build_axe_command<'a>(
+    udid: &str,
+    dimensions: Option<(u32, u32)>,
+    scale: f64,
+    action: &'a LiveSurfaceInputAction,
+) -> Result<IosInputCommand<'a>, (String, String)> {
+    let eff_scale = if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        return Err((
+            "geometry_unavailable".to_owned(),
+            "Invalid iOS display scale.".to_owned(),
+        ));
+    };
+    match action {
+        LiveSurfaceInputAction::Tap { point } => {
+            let (x, y) = ios_point_args(dimensions, scale, point)?;
+            Ok(IosInputCommand {
+                args: vec![
+                    "tap".to_owned(),
+                    "-x".to_owned(),
+                    x,
+                    "-y".to_owned(),
+                    y,
+                    "--udid".to_owned(),
+                    udid.to_owned(),
+                ],
+                stdin: None,
+            })
+        }
+        LiveSurfaceInputAction::Swipe {
+            start,
+            end,
+            duration_ms,
+        } => {
+            let (w, h) = dimensions.ok_or_else(|| {
+                (
+                    "geometry_unavailable".to_owned(),
+                    "Frame dimensions are not yet known.".to_owned(),
+                )
+            })?;
+            let clamped = validate::clamp_swipe_duration_ms(*duration_ms);
+            let secs = (f64::from(clamped) / 1000.0).max(0.05);
+            let sx = f64::from(validate::normalized_to_pixel(start.x, w));
+            let sy = f64::from(validate::normalized_to_pixel(start.y, h));
+            let ex = f64::from(validate::normalized_to_pixel(end.x, w));
+            let ey = f64::from(validate::normalized_to_pixel(end.y, h));
+            Ok(IosInputCommand {
+                args: vec![
+                    "swipe".to_owned(),
+                    "--start-x".to_owned(),
+                    format_point(sx / eff_scale),
+                    "--start-y".to_owned(),
+                    format_point(sy / eff_scale),
+                    "--end-x".to_owned(),
+                    format_point(ex / eff_scale),
+                    "--end-y".to_owned(),
+                    format_point(ey / eff_scale),
+                    "--duration".to_owned(),
+                    format!("{secs:.3}"),
+                    "--udid".to_owned(),
+                    udid.to_owned(),
+                ],
+                stdin: None,
+            })
+        }
+        LiveSurfaceInputAction::Key { key } => match key {
+            LiveSurfaceKey::Home => Ok(IosInputCommand {
+                args: vec![
+                    "button".to_owned(),
+                    "home".to_owned(),
+                    "--udid".to_owned(),
+                    udid.to_owned(),
+                ],
+                stdin: None,
+            }),
+            LiveSurfaceKey::Enter => Ok(IosInputCommand {
+                args: vec![
+                    "key".to_owned(),
+                    "40".to_owned(),
+                    "--udid".to_owned(),
+                    udid.to_owned(),
+                ],
+                stdin: None,
+            }),
+            LiveSurfaceKey::Back => Err((
+                "unsupported_action".to_owned(),
+                "Back navigation is not supported on iOS simulator.".to_owned(),
+            )),
+        },
+        LiveSurfaceInputAction::Text { text, .. } => {
+            validate::validate_ios_axe_text(text).map_err(|(code, msg)| (code.to_owned(), msg))?;
+            Ok(IosInputCommand {
+                args: vec![
+                    "type".to_owned(),
+                    "--stdin".to_owned(),
+                    "--udid".to_owned(),
+                    udid.to_owned(),
+                ],
+                stdin: Some(text.as_bytes()),
+            })
+        }
+        LiveSurfaceInputAction::Scroll { .. } => Err((
+            "unsupported_action".to_owned(),
+            "Scroll wheel input is not supported on iOS simulator.".to_owned(),
+        )),
+    }
+}
+
+fn ios_point_args(
+    dimensions: Option<(u32, u32)>,
+    scale: f64,
+    point: &af_protocol::live_surface::LiveSurfaceNormalizedPoint,
+) -> Result<(String, String), (String, String)> {
+    let eff_scale = if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        return Err((
+            "geometry_unavailable".to_owned(),
+            "Invalid iOS display scale.".to_owned(),
+        ));
+    };
+    let (w, h) = dimensions.ok_or_else(|| {
+        (
+            "geometry_unavailable".to_owned(),
+            "Frame dimensions are not yet known.".to_owned(),
+        )
+    })?;
+    let px = f64::from(validate::normalized_to_pixel(point.x, w));
+    let py = f64::from(validate::normalized_to_pixel(point.y, h));
+    Ok((format_point(px / eff_scale), format_point(py / eff_scale)))
+}
+
+fn build_axe_touch_args(
+    udid: &str,
+    dimensions: Option<(u32, u32)>,
+    scale: f64,
+    point: &af_protocol::live_surface::LiveSurfaceNormalizedPoint,
+) -> Result<Vec<String>, (String, String)> {
+    let (x, y) = ios_point_args(dimensions, scale, point)?;
+    Ok(vec![
+        "touch".to_owned(),
+        "-x".to_owned(),
+        x,
+        "-y".to_owned(),
+        y,
+        "--down".to_owned(),
+        "--up".to_owned(),
+        "--udid".to_owned(),
+        udid.to_owned(),
+    ])
 }
 
 fn build_idb_args(
