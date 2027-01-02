@@ -1,5 +1,5 @@
 @testable import AgentFlowData
-import AgentFlowDomain
+@testable import AgentFlowDomain
 import Foundation
 import XCTest
 
@@ -235,5 +235,487 @@ final class IosCloseoutParityTests: XCTestCase {
         XCTAssertEqual(mcp.kind, .toolCall)
         XCTAssertEqual(mcp.title, "afdesk_side_chat.deliver_to_parent")
         XCTAssertTrue(mcp.detail?.contains("줄 섬") == true)
+    }
+
+    func testSecretRedactionMaskMasksSpacedAndTruncatedSecrets() {
+        let spaced = SecretRedactionMask.mask(#"password="correct horse battery""#)
+        XCTAssertTrue(spaced.containsRedaction)
+        XCTAssertEqual(spaced.text, #"password="[REDACTED]""#)
+
+        let truncated = SecretRedactionMask.mask(#"api_key="supersecret_trunc"#)
+        XCTAssertTrue(truncated.containsRedaction)
+        XCTAssertEqual(truncated.text, #"api_key="[REDACTED]"#)
+
+        let serverMarker = #"api_key=[REDACTED sha256:0123456789ab]"#
+        let preserved = SecretRedactionMask.mask(serverMarker)
+        XCTAssertTrue(preserved.containsRedaction)
+        XCTAssertEqual(preserved.text, serverMarker)
+    }
+
+    func testRedactionPreventsHexSuffixAndFreeformScopeTargetBypass() throws {
+        let validHex = "redacted-turn-0123456789ab"
+        XCTAssertEqual(IosJourneyRedactor.redactValue(field: "turn", raw: validHex), validHex)
+
+        let nonHexBypass = "redacted-turn-zzzzzzzzzzzz"
+        let rehashedNonHex = IosJourneyRedactor.redactValue(field: "turn", raw: nonHexBypass)
+        XCTAssertNotEqual(rehashedNonHex, nonHexBypass)
+        XCTAssertTrue(rehashedNonHex.hasPrefix("redacted-turn-"))
+        XCTAssertEqual(rehashedNonHex.count, "redacted-turn-".count + 12)
+
+        let nonAsciiBypass = "redacted-turn-0123456789a!"
+        XCTAssertNotEqual(IosJourneyRedactor.redactValue(field: "turn", raw: nonAsciiBypass), nonAsciiBypass)
+
+        let secretScopeCmd = IosJourneyCommand.revokeAndAttemptStaleCredential(
+            scope: "cds_secret_token_987654",
+            attemptWrite: true
+        )
+        let redactedScopeCmd = IosJourneyRedactor.redactCommand(secretScopeCmd)
+        let scopeJson = try String(decoding: JSONEncoder().encode(redactedScopeCmd), as: UTF8.self)
+        XCTAssertFalse(scopeJson.contains("cds_secret_token_987654"))
+        XCTAssertTrue(scopeJson.contains("redacted-scope-"))
+
+        let secretTargetCmd = IosJourneyCommand.attemptReadonlyMutation(
+            target: "Bearer_secret_api_key_xyz",
+            provider: .claude
+        )
+        let redactedTargetCmd = IosJourneyRedactor.redactCommand(secretTargetCmd)
+        let targetJson = try String(decoding: JSONEncoder().encode(redactedTargetCmd), as: UTF8.self)
+        XCTAssertFalse(targetJson.contains("Bearer_secret_api_key_xyz"))
+        XCTAssertTrue(targetJson.contains("redacted-target-"))
+        XCTAssertFalse(secretTargetCmd.kindTag.contains("Bearer_secret_api_key_xyz"))
+
+        let allowedScope = IosJourneyRedactor.redactCommand(
+            .revokeAndAttemptStaleCredential(scope: "mobile:readonly", attemptWrite: false)
+        )
+        XCTAssertEqual(allowedScope, .revokeAndAttemptStaleCredential(scope: "mobile:readonly", attemptWrite: false))
+
+        let allowedTarget = IosJourneyRedactor.redactCommand(
+            .attemptReadonlyMutation(target: "patch_settings", provider: .codex)
+        )
+        XCTAssertEqual(allowedTarget, .attemptReadonlyMutation(target: "patch_settings", provider: .codex))
+    }
+
+    func testTempFileManagerIsolationPermissionsAndSweep() throws {
+        let baseDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("af-fv-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let staleDir = baseDir
+            .appendingPathComponent("previews", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
+        let staleFile = staleDir.appendingPathComponent("stale.pdf")
+        try Data("stale".utf8).write(to: staleFile)
+
+        let manager = FileViewerTempFileManager(baseDirectory: baseDir, sweepStaleOnInit: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleDir.path))
+
+        let previewURL = try manager.writePreviewFile(data: Data("pdf-data".utf8), filename: "../evil/report.pdf")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: previewURL.path))
+        XCTAssertEqual(previewURL.lastPathComponent, "report.pdf")
+        let resourceValues = try previewURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
+        let attrs = try FileManager.default.attributesOfItem(atPath: previewURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let exportURL = try manager.createExportCopy(data: Data("pdf-data".utf8), filename: "report.pdf")
+        XCTAssertNotEqual(exportURL.deletingLastPathComponent(), previewURL.deletingLastPathComponent())
+
+        manager.cleanupPreview()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previewURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportURL.path))
+
+        manager.cleanupExportCopy(exportURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportURL.path))
+    }
+
+    func testApiClientBlocksCleartextBearerToRemoteHostAndExternalHosts() async throws {
+        let client = AgentFlowAPIClient()
+
+        do {
+            let _: ServerHealth = try await client.get(
+                baseURL: try XCTUnwrap(URL(string: "http://192.168.1.20:4317")),
+                path: "/api/health",
+                bearerToken: "cds_secret"
+            )
+            XCTFail("Expected cleartext Bearer to non-loopback host to fail")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .invalidInput("HTTPS is required for authenticated remote requests."))
+        }
+
+        do {
+            let _: ServerHealth = try await client.get(
+                baseURL: try XCTUnwrap(URL(string: "https://attacker.example")),
+                path: "/api/health",
+                bearerToken: "cds_secret"
+            )
+            XCTFail("Expected external host to fail")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .invalidInput("External hosts are not permitted."))
+        }
+    }
+
+    func testProjectModeCapabilitiesAndProjectDecodingFailClosed() throws {
+        let availableJSON = """
+        {
+          "capabilities": {
+            "schema": 1,
+            "items": {
+              "projects.modes": { "state": "available" }
+            }
+          },
+          "projects": [
+            {
+              "id": "p-gen",
+              "name": "기획",
+              "path": "/work/plan",
+              "isGitRepo": false,
+              "projectMode": "general",
+              "codeScopeGlobs": null
+            },
+            {
+              "id": "p-mix",
+              "name": "혼합",
+              "path": "/work/mix",
+              "isGitRepo": true,
+              "projectMode": "mixed",
+              "codeScopeGlobs": ["src/**", "tests/**"]
+            },
+            {
+              "id": "p-code",
+              "name": "코드",
+              "path": "/work/code",
+              "isGitRepo": true,
+              "projectMode": "coding",
+              "codeScopeGlobs": null
+            },
+            {
+              "id": "p-unknown",
+              "name": "미지",
+              "path": "/work/unknown",
+              "isGitRepo": false,
+              "projectMode": "experimental"
+            },
+            {
+              "id": "p-missing",
+              "name": "누락",
+              "path": "/work/missing",
+              "isGitRepo": false
+            }
+          ]
+        }
+        """
+        let dto = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(availableJSON.utf8))
+        let caps = DtoMapper.mapPhaseBCapabilities(dto.capabilities)
+        XCTAssertTrue(caps.supportsProjectsModes)
+
+        let projects = DtoMapper.mapRegisteredProjects(dto)
+        XCTAssertEqual(projects.count, 5)
+        XCTAssertEqual(projects[0].projectMode, .general)
+        XCTAssertTrue(projects[0].isGeneralProject)
+        XCTAssertNil(projects[0].codeScopeGlobs)
+        XCTAssertEqual(projects[1].projectMode, .mixed)
+        XCTAssertFalse(projects[1].isGeneralProject)
+        XCTAssertEqual(projects[1].codeScopeGlobs, ["src/**", "tests/**"])
+        XCTAssertEqual(projects[2].projectMode, .coding)
+        XCTAssertFalse(projects[2].isGeneralProject)
+        XCTAssertNil(projects[3].projectMode)
+        XCTAssertFalse(projects[3].isGeneralProject)
+        XCTAssertNil(projects[4].projectMode)
+        XCTAssertFalse(projects[4].isGeneralProject)
+
+        let uppercaseJSON = """
+        {
+          "capabilities": {
+            "schema": 1,
+            "items": {
+              "projects.modes": { "state": "AVAILABLE" }
+            }
+          }
+        }
+        """
+        let uppercase = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(uppercaseJSON.utf8))
+        XCTAssertFalse(DtoMapper.mapPhaseBCapabilities(uppercase.capabilities).supportsProjectsModes)
+
+        let wrongSchemaJSON = """
+        {
+          "capabilities": {
+            "schema": 2,
+            "items": {
+              "projects.modes": { "state": "available" }
+            }
+          }
+        }
+        """
+        let wrongSchema = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(wrongSchemaJSON.utf8))
+        XCTAssertFalse(DtoMapper.mapPhaseBCapabilities(wrongSchema.capabilities).supportsProjectsModes)
+
+        let unavailableJSON = """
+        {
+          "capabilities": {
+            "schema": 1,
+            "items": {
+              "projects.modes": { "state": "unavailable", "reason": "disabled" }
+            }
+          }
+        }
+        """
+        let unavailable = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(unavailableJSON.utf8))
+        XCTAssertFalse(DtoMapper.mapPhaseBCapabilities(unavailable.capabilities).supportsProjectsModes)
+    }
+
+    func testWritingTemplateFromServerCatalogMapsBothSkillsOnce() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"))
+        let source = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entries = try XCTUnwrap(source["templates"] as? [[String: Any]])
+        let listings = try entries.map { try XCTUnwrap($0["listing"] as? [String: Any]) }
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "categories": try XCTUnwrap(source["categories"]), "templates": listings, "asOf": 0
+        ])
+        let dto = try JSONDecoder().decode(BotTemplatesResponseDTO.self, from: payload)
+        let rows = DtoMapper.mapTemplatesCatalog(dto).templates.filter { $0.templateId == "writing-editor" }
+        XCTAssertEqual(rows.count, 1)
+        let writing = try XCTUnwrap(rows.first)
+        XCTAssertEqual(writing.titleKo, "글쓰기")
+        XCTAssertEqual(writing.galleryCategory, "planning_docs")
+        XCTAssertEqual(writing.bundledSkillNamesKo, ["업무 글쓰기", "원고 쓰기와 퇴고"])
+        XCTAssertFalse(writing.needsSetup)
+        XCTAssertEqual(writing.executionMode, .singlePass)
+    }
+
+    func testHealthStudioDtoMapperFailsClosedOnUnknownEnumsAndForgedNotAfRunDone() throws {
+        let specSha = String(repeating: "a", count: 64)
+        let healthJson = """
+        {
+          "schemaVersion": "bot-skill-health/1",
+          "generatedAt": "2026-12-03T08:00:00Z",
+          "windowDays": 30,
+          "bundledSkillCount": 12,
+          "summary": {
+            "windowDays": 30,
+            "totalBots": 1,
+            "healthyBots": 1,
+            "degradedBots": 0,
+            "failingBots": 0,
+            "idleBots": 0,
+            "totalPinnedSkills": 1,
+            "openOrphanedMessages": 0,
+            "overallCacheHitRatio": 0.75
+          },
+          "bots": [
+            {
+              "botId": "bot-coder",
+              "slug": "coder",
+              "displayName": "코딩 전문가",
+              "state": "active",
+              "pinnedSkillCount": 1,
+              "totalAssistantMessages": 20,
+              "doneCount": 20,
+              "failedCount": 0,
+              "openCount": 0,
+              "successRate": 1.0,
+              "usageTurns": 20,
+              "inputTokens": 12000,
+              "cacheReadTokens": 45000,
+              "cacheWriteTokens": 3000,
+              "cacheHitRatio": 0.75,
+              "estimatedCostUsd": 1.25,
+              "healthStatus": "mystery_state"
+            }
+          ],
+          "skills": []
+        }
+        """
+        let invalidHealthDto = try JSONDecoder().decode(BotSkillHealthSummaryDTO.self, from: Data(healthJson.utf8))
+        XCTAssertThrowsError(try HealthStudioDtoMapper.mapHealthSummary(invalidHealthDto))
+
+        func reproJson(surface: String = "ios", notAfRunDone: Bool = true) -> String {
+            """
+            {
+              "schemaVersion": "oncall-repro/1",
+              "planId": "repro-abc123-deadbeef",
+              "createdAt": "2026-12-03T08:01:00Z",
+              "updatedAt": "2026-12-03T08:01:00Z",
+              "title": "봇 대화 화면 503 오류",
+              "incidentSummary": "봇 상세에서 503 응답이 반복됩니다.",
+              "surface": "\(surface)",
+              "severity": "high",
+              "baselineRef": "HEAD~1",
+              "targetRef": "main",
+              "affectedRoute": "/api/bots/health-summary",
+              "targetUrl": "https://example.com/bots",
+              "executionMode": "read_only_sandbox",
+              "approvalStatus": "awaiting_owner_approval",
+              "decisionActor": null,
+              "decisionReason": null,
+              "decidedAt": null,
+              "signals": {
+                "httpStatuses": [503],
+                "errorClasses": ["TimeoutError"],
+                "routes": ["/api/bots/health-summary"],
+                "selectors": ["ios-id:health-studio-screen"],
+                "candidateRefs": ["edee263"],
+                "featureMapJourneys": ["health_studio"]
+              },
+              "steps": [
+                {
+                  "stepIndex": 1,
+                  "id": "step-1",
+                  "title": "기준 커밋 응답 확인",
+                  "tool": "http_probe",
+                  "targetRef": "HEAD~1",
+                  "actionSummary": "읽기 전용 상태 확인을 수행합니다.",
+                  "readOnly": true,
+                  "requiresApproval": true,
+                  "maxDurationSec": 30
+                }
+              ],
+              "evidenceReceipt": {
+                "specSha256": "\(specSha)",
+                "redactionApplied": true,
+                "redactedFieldCount": 2,
+                "paidLlmCalls": 0,
+                "autoMutate": false,
+                "notAfRunDone": \(notAfRunDone ? "true" : "false"),
+                "verifiedScope": ["secret_redaction_clean", "git_refs_validated"],
+                "unverifiedScope": ["live_sandbox_execution_not_run"]
+              }
+            }
+            """
+        }
+
+        let forgedReproDto = try JSONDecoder().decode(OncallReproPlanDTO.self, from: Data(reproJson(notAfRunDone: false).utf8))
+        XCTAssertThrowsError(try HealthStudioDtoMapper.mapReproPlan(forgedReproDto))
+
+        let unknownSurfaceDto = try JSONDecoder().decode(OncallReproPlanDTO.self, from: Data(reproJson(surface: "smartwatch").utf8))
+        XCTAssertThrowsError(try HealthStudioDtoMapper.mapReproPlan(unknownSurfaceDto))
+    }
+
+    func testDecodeAndEncodeRecallWirePayloadsMatchRustContract() throws {
+        let sampleSha = String(repeating: "a1b2c3d4", count: 8)
+        let searchJson = #"""
+        {
+          "query": "백업",
+          "hits": [
+            {
+              "sessionId": "sess-1",
+              "threadId": "sess-1",
+              "itemId": "item-1",
+              "anchorItemId": "item-1",
+              "kind": "user_message",
+              "speakerOrigin": "owner",
+              "projectId": "proj-1",
+              "visibilityScope": "private_session",
+              "snippet": "배포 전에는 반드시 마이그레이션 백업을 확인하세요.",
+              "createdAt": "2026-12-16T01:00:00Z"
+            }
+          ],
+          "nextCursor": "42"
+        }
+        """#
+        let decodedSearch = try JSONDecoder().decode(OwnerTranscriptSearchResponse.self, from: Data(searchJson.utf8))
+        XCTAssertEqual(decodedSearch.query, "백업")
+        XCTAssertEqual(decodedSearch.hits.count, 1)
+        XCTAssertEqual(decodedSearch.hits.first?.speakerOrigin, "owner")
+        XCTAssertEqual(decodedSearch.nextCursor, "42")
+
+        let source = OwnerItemSource(
+            sessionId: "sess-1",
+            threadId: "sess-1",
+            itemId: "item-1",
+            kind: "user_message",
+            speakerOrigin: "owner",
+            projectId: "proj-1",
+            visibilityScope: ConversationRecallContract.visibilityPrivateSession,
+            contentRevision: 1,
+            contentSha256: sampleSha,
+            text: "배포 전에는 반드시 마이그레이션 백업을 확인하세요.",
+            createdAt: "2026-12-16T01:00:00Z",
+            updatedAt: "2026-12-16T01:00:00Z"
+        )
+        let quoteRefData = try JSONEncoder().encode(source.quoteRef)
+        let quoteRefObject = try XCTUnwrap(JSONSerialization.jsonObject(with: quoteRefData) as? [String: Any])
+        XCTAssertEqual(Set(quoteRefObject.keys), ["sessionId", "itemId", "contentRevision", "contentSha256"])
+        XCTAssertNil(quoteRefObject["text"])
+
+        let listJson = #"""
+        {
+          "items": [
+            {
+              "memoryId": "mem-1",
+              "approvedBy": "desktop_owner:local-human",
+              "sourceSessionId": "sess-1",
+              "sourceItemId": "item-1",
+              "contentRevision": 1,
+              "contentSha256": "\#(sampleSha)",
+              "projectId": "proj-1",
+              "targetKind": "new_session",
+              "visibilityScope": "private_session",
+              "pinned": true,
+              "approvedAt": "2026-12-16T02:00:00Z",
+              "status": "active",
+              "supersedesId": null,
+              "statusReason": null,
+              "updatedAt": "2026-12-16T02:00:00Z"
+            }
+          ],
+          "nextSession": {
+            "memoryIds": ["mem-1"],
+            "skipped": [
+              { "memoryId": "mem-2", "reasonCode": "excluded_this_request" }
+            ],
+            "totalBytes": 512
+          }
+        }
+        """#
+        let decodedList = try JSONDecoder().decode(RecallMemoryListResponse.self, from: Data(listJson.utf8))
+        XCTAssertEqual(decodedList.items.first?.memoryId, "mem-1")
+        XCTAssertEqual(decodedList.items.first?.pinned, true)
+        XCTAssertEqual(decodedList.nextSession?.memoryIds, ["mem-1"])
+        XCTAssertEqual(decodedList.nextSession?.skipped.first?.reasonCode, "excluded_this_request")
+        XCTAssertEqual(decodedList.nextSession?.totalBytes, 512)
+
+        let auditJson = #"""
+        {
+          "items": [
+            {
+              "auditId": "aud-1",
+              "actor": "mobile:standard",
+              "action": "one_shot_quote",
+              "sourceSessionId": "sess-1",
+              "sourceItemId": "item-1",
+              "memoryId": null,
+              "targetSessionId": "sess-2",
+              "clientMessageId": "cmid-1",
+              "at": "2026-12-16T03:00:00Z",
+              "decision": "allow",
+              "reasonCode": null
+            }
+          ]
+        }
+        """#
+        let decodedAudit = try JSONDecoder().decode(RecallAuditListResponse.self, from: Data(auditJson.utf8))
+        XCTAssertEqual(decodedAudit.items.count, 1)
+        XCTAssertEqual(decodedAudit.items.first?.decision, "allow")
+
+        let messageDto = SendSessionMessageRequestDTO(
+            text: "적용해 주세요",
+            quoteRefs: [source.quoteRef],
+            excludeMemoryIds: ["mem-2"],
+            clientMessageId: "cmid-99"
+        )
+        let msgData = try JSONEncoder().encode(messageDto)
+        let msgObject = try XCTUnwrap(JSONSerialization.jsonObject(with: msgData) as? [String: Any])
+        XCTAssertEqual(msgObject["clientMessageId"] as? String, "cmid-99")
+        XCTAssertEqual((msgObject["quoteRefs"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual(msgObject["excludeMemoryIds"] as? [String], ["mem-2"])
+
+        let plainDto = SendSessionMessageRequestDTO(text: "일반 메시지")
+        let plainData = try JSONEncoder().encode(plainDto)
+        let plainObject = try XCTUnwrap(JSONSerialization.jsonObject(with: plainData) as? [String: Any])
+        XCTAssertNil(plainObject["quoteRefs"])
+        XCTAssertNil(plainObject["excludeMemoryIds"])
     }
 }

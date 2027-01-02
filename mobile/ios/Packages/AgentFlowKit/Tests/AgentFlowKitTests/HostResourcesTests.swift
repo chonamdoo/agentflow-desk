@@ -108,4 +108,117 @@ final class HostResourcesTests: XCTestCase {
         }
         XCTAssertEqual(emptyPayload.servers, [])
     }
+
+    func testServerOpenURLAllowsOnlyHttpAndHttps() {
+        let valid = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(valid)?.absoluteString, "http://localhost:5173")
+
+        let fallback = HostLocalServer(port: 3000, host: "127.0.0.1", url: "", label: "web", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(fallback)?.absoluteString, "http://127.0.0.1:3000")
+
+        let ipv6 = HostLocalServer(port: 8080, host: "::1", url: "", label: "api", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.serverOpenURL(ipv6)?.absoluteString, "http://[::1]:8080")
+
+        let unsafe = HostLocalServer(port: 0, host: "", url: "javascript:alert(1)", label: "bad", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.serverOpenURL(unsafe))
+    }
+
+    func testLoopbackServerURLDetectionAndRemoteFiltering() {
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("LOCALHOST"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("localhost."))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("app.localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("app.localhost."))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.0.0.1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.0.0.2"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.10.20.30"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("0.0.0.0"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("[::1]"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("0:0:0:0:0:0:0:0001"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::ffff:127.0.0.1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("[::ffff:127.0.0.1]"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::ffff:7f00:1"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("::ffff:100.64.0.10"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("100.64.0.10"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("preview.example.ts.net"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("app.example.com"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("localhost.example.com"))
+    }
+
+    func testSafeOpenURLRejectsUnsafeAndLoopbackHosts() {
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/org/repo/issues/101")?.absoluteString,
+            "https://github.com/org/repo/issues/101"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/owner/repo/pull/1")?.absoluteString,
+            "https://github.com/owner/repo/pull/1"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://8.8.8.8/docs")?.absoluteString,
+            "https://8.8.8.8/docs"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("http://app.example.com:8080/path")?.absoluteString,
+            "http://app.example.com:8080/path"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://100.64.0.10:8443")?.absoluteString,
+            "https://100.64.0.10:8443"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://preview.example.ts.net")?.absoluteString,
+            "https://preview.example.ts.net"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://localhost.example.com")?.absoluteString,
+            "https://localhost.example.com"
+        )
+
+        let rejected: [String?] = [
+            nil,
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            " https://github.com/org/repo ",
+            "https://github.com/org/repo\n",
+            "https://bad url",
+            "https://user:pass@github.com/org/repo",
+            "https://@github.com/org/repo",
+            "https://github.com@127.0.0.1",
+            "http://localhost:5173",
+            "http://LOCALHOST:5173",
+            "http://localhost.:5173",
+            "http://app.localhost:5173",
+            "http://app.localhost.:5173",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.255.255.254:8080",
+            "http://127.1:8080",
+            "http://127.1.:8080",
+            "http://127.0.1:8080",
+            "http://2130706433:8080",
+            "http://0x7f000001:8080",
+            "http://0177.0.0.1:8080",
+            "http://0:8080",
+            "http://0.0.0.0:8080",
+            "http://127.0.0.1%00.example.com",
+            "http://[::1]:3000",
+            "http://[0:0:0:0:0:0:0:1]:3000",
+            "http://[0:0:0:0:0:0:0:0001]:3000",
+            "http://[::]:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://[::ffff:127.0.0.2]:3000",
+            "http://[::ffff:7f00:1]:3000",
+            "http://[::ffff:0.0.0.0]:3000",
+            "http://[::1%25lo0]:3000",
+            "http://[fe80::1%25en0]:3000"
+        ]
+        for raw in rejected {
+            XCTAssertNil(OverviewSummary.safeOpenURL(raw), "Expected nil for \(String(describing: raw))")
+        }
+    }
 }
