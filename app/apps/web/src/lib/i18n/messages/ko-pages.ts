@@ -3278,6 +3278,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "workAssist.risk.tier.standard": "위험 보통",
   "workAssist.risk.tier.human_required": "사람 확인 필요",
   "workAssist.risk.hardToUndo": "되돌리기 어려운 변경 {count}건",
+  "workAssist.risk.path.deleted_path": "삭제된 파일",
   "workAssist.risk.path.secret_path": "비밀 파일",
   "workAssist.risk.path.migration_path": "DB 마이그레이션",
   "workAssist.risk.path.auth_security_path": "인증·보안",

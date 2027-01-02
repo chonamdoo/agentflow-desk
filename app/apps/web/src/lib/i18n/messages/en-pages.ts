@@ -3311,6 +3311,7 @@ export const enPages = {
   "workAssist.risk.tier.standard": "Normal risk",
   "workAssist.risk.tier.human_required": "A person needs to check",
   "workAssist.risk.hardToUndo": "Hard to undo: {count}",
+  "workAssist.risk.path.deleted_path": "Deleted file",
   "workAssist.risk.path.secret_path": "Secret file",
   "workAssist.risk.path.migration_path": "Database migration",
   "workAssist.risk.path.auth_security_path": "Sign-in or security",
