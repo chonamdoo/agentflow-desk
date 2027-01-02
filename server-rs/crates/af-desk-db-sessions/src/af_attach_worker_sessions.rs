@@ -37,11 +37,8 @@ pub struct AttachWorkerSupervisor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachWorkerSession {
-    pub run_id: String,
-    pub owner_session_id: String,
-    pub provider: String,
+    pub worker: AttachWorkerStart,
     pub state: AttachWorkerState,
-    pub supervisor: AttachWorkerSupervisor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,23 +77,27 @@ impl SessionsDb<'_> {
         })
     }
 
-    pub fn mark_attach_worker_ended(
-        &self,
-        run_id: &str,
-        owner_session_id: &str,
-        supervisor_pid: i64,
-    ) -> Result<bool, DbError> {
+    pub fn mark_attach_worker_ended(&self, worker: &AttachWorkerStart) -> Result<bool, DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let changed = tx.execute(
-                    "UPDATE af_attach_worker_sessions SET state = ?4, updated_at = ?5 \
-                     WHERE run_id = ?1 AND owner_session_id = ?2 AND supervisor_pid = ?3",
+                    "INSERT INTO af_attach_worker_sessions \
+                     (run_id, owner_session_id, provider, state, supervisor_pid, supervisor_pgid, \
+                      supervisor_start_time, supervisor_boot_id, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) \
+                     ON CONFLICT(run_id, owner_session_id) DO UPDATE \
+                     SET state = excluded.state, updated_at = excluded.updated_at \
+                     WHERE supervisor_pid = excluded.supervisor_pid",
                     params![
-                        run_id,
-                        owner_session_id,
-                        supervisor_pid,
+                        worker.run_id,
+                        worker.owner_session_id,
+                        worker.provider,
                         AttachWorkerState::Ended.as_str(),
+                        worker.supervisor.pid,
+                        worker.supervisor.pgid,
+                        worker.supervisor.start_time,
+                        worker.supervisor.boot_id,
                         now,
                     ],
                 )?;
@@ -134,11 +135,13 @@ impl SessionsDb<'_> {
                 .optional()?;
             Ok(row.and_then(|(provider, state, supervisor)| {
                 Some(AttachWorkerSession {
-                    run_id: run_id.to_string(),
-                    owner_session_id: owner_session_id.to_string(),
-                    provider,
+                    worker: AttachWorkerStart {
+                        run_id: run_id.to_string(),
+                        owner_session_id: owner_session_id.to_string(),
+                        provider,
+                        supervisor,
+                    },
                     state: AttachWorkerState::from_db(&state)?,
-                    supervisor,
                 })
             }))
         })

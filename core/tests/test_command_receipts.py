@@ -4,6 +4,7 @@ Synthetic host marker follows the approval guards; no provider/AuthN claim.
 """
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -534,8 +535,8 @@ def test_board_owner_session_id_is_null_when_the_resume_record_is_unreadable(af_
     assert _board_row(rp, run)[0]["owner_session_id"] is None
 
 
-@pytest.mark.parametrize("session", [SECRET, "/Users/someone/session", "a" * 129, "sess owner"],
-                         ids=["secret", "path", "too_long", "space"])
+@pytest.mark.parametrize("session", [SECRET, "/Users/someone/session", "a" * 129, "sess owner", ".."],
+                         ids=["secret", "path", "too_long", "space", "dots"])
 def test_board_never_shows_a_secret_or_path_shaped_owner_session_id(af_bin, tmp_path, session):
     """원장 해당 없음 — 설계 §13(d)·§32.x(2027-01-02, agentflow-desk#5193)."""
     rp, _, run, _ = _owned(af_bin, tmp_path, session)
@@ -544,15 +545,29 @@ def test_board_never_shows_a_secret_or_path_shaped_owner_session_id(af_bin, tmp_
     assert row["owner_session_id"] is None and session not in text
 
 
-def test_a_resume_between_the_board_read_and_the_takeover_supersedes_it(af_bin, tmp_path):
+@pytest.mark.parametrize("after_observation", [False, True])
+def test_a_resume_between_the_board_read_and_the_takeover_supersedes_it(af_bin, tmp_path, after_observation):
     """원장 #86 — 유지 — 설계 §32.x(2027-01-02, agentflow-desk#5193): 확인한 뒤 사람이 세션을 다시 열면 이어받기는 아무것도 바꾸지 않는다."""
     rp, body, run, ws = _owned(af_bin, tmp_path)
     assert sh.af(rp, "continue", "--run", run, cwd=ws).returncode == 0
     path, _ = request(rp, body, "takeover")
     assert _board_row(rp, run)[0]["owner_session_id"] == "sess-owner"
     attempts = len(sh.of_type(rp, run, "attempt.reserved"))
-    assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
-    stale = apply(rp, body, path)
+    if after_observation:
+        barrier = rp.tmp / "barrier"
+        barrier.mkdir()
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(sh.af, rp, "continue", "--worktree", body["ws"]["name"], "--command", str(path),
+                                  extra_env={**HOST, "AF_TEST_COMMAND_BARRIER": str(barrier)})
+            while not (barrier / "ready").exists():
+                assert not pending.done(), pending.result().stdout
+            assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
+            (barrier / "release").touch()
+            stale = pending.result()
+        assert "resumed after observation" in stale.stdout
+    else:
+        assert _session_start(rp, ws, "sess-owner", "resume").returncode == 0
+        stale = apply(rp, body, path)
     assert stale.returncode == 2 and sh.report(stale)["state"] == "superseded", stale.stdout
     assert len(sh.of_type(rp, run, "attempt.reserved")) == attempts
     assert _board_row(rp, run)[0]["owner_session_id"] is None

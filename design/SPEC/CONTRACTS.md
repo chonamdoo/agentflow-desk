@@ -671,17 +671,17 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   | `backoffMs` | 300000 | 0 이상의 정수 | 쉬는 시간 |
   | `maxStalledTurns` | 5 | 0 이상 100 이하의 정수 | 같은 카드에서 워커가 이만큼 이어서 끝났는데 `(attempt, waiting.kind, card_state)`가 그대로면 붙이기를 멈춘다 |
 
-  앞의 셋 가운데 하나라도 0이면 되풀이 제한이, `maxStalledTurns`가 0이면 정체 상한이 꺼진다. `AFDESK_B_OFF=1`이면 둘 다 꺼진다. 서버는 `PATCH /api/settings`에서 범위를 벗어난 값을 400 `invalid_settings_patch`로 거절하고, 저장된 값의 형식이 틀리면 그 키만 기본값으로 본다. 정체로 멈춘 카드는 그 세 값 가운데 하나가 바뀌거나, 사람이 "다시 붙이기"를 누르거나, 서버가 다시 뜨면 풀린다.
+  앞의 셋 가운데 하나라도 0이면 되풀이 제한이, `maxStalledTurns`가 0이면 정체 상한이 꺼진다. `AFDESK_B_OFF=1`이나 `AF_B_OFF=1`이면 둘 다 꺼진다. 서버는 `PATCH /api/settings`에서 범위를 벗어난 값을 400 `invalid_settings_patch`로 거절하고, 저장된 값의 형식이 틀리면 그 키만 기본값으로 본다. 정체로 멈춘 카드는 그 세 값 가운데 하나가 바뀌거나, 사람이 "다시 붙이기"를 누르거나, 서버가 다시 뜨면 풀린다.
 - **끝난 작업자의 run 이어받기 (B, `ADR-0002` §2.3, #5193).** 붙이기 루프가 띄운 작업자가 끝나도 그 세션의 결속은 남는다. 그래서 새 작업자는 결속되지 못한다. 호스트는 아래를 모두 만족할 때만 이어받고, 그 밖에는 이 규칙이 없을 때와 똑같이 한다.
   1. 그 카드가 위의 붙이기 조건을 모두 지났다(`IDLE`, 이 호스트, 되풀이 제한과 정체 상한 포함).
   2. 보드의 `owner_session_id`(§19)가 서버 DB `af_attach_worker_sessions`(§20.2)의 행과 `(run, 세션)`으로 정확히 같고, 그 행이 `ended`다. `running`이면 기록한 감독자 프로세스가 사라진 것을 부팅 ID와 시작 시각으로 확인한 때에만 `ended`로 바꾼다. 확인하지 못하면 `running`으로 둔다.
   3. `af continue --worktree int-<run> --inspect-action takeover`로 원장 head를 고정한 뒤, `af status --board --run <run>`을 다시 읽어도 `card_state`, attempt, `owner_session_id`가 그대로다.
-  - **이어받는 명령은 INV-7의 attempt 회전 하나다.** `action.kind`가 `takeover`인 `af continue --worktree int-<run> --command <파일>`을 범위 밖에서 부른다. `--take-over`와 `--command`는 함께 쓰지 못한다(종료 코드 `2`). 고정한 head가 달라졌으면 `af`가 `superseded`로 거절하고 아무것도 적지 않는다.
+  - **이어받는 명령은 INV-7의 attempt 회전 하나다.** `action.kind`가 `takeover`인 `af continue --worktree int-<run> --command <파일>`을 범위 밖에서 부른다. `--take-over`와 `--command`는 함께 쓰지 못한다(종료 코드 `2`). 고정한 head가 달라졌으면 `af`가 `superseded`로 거절하고 아무것도 적지 않는다. 최종 잠금 안에서 소유 세션의 `resume` 기록 가운데 아직 원장에 모으지 않은 것을 봐도 `superseded`다.
   - **새 작업자의 결속.** 새 작업자는 회전한 attempt로 `af scope exec`에 들어가고, 첫 입력에 적힌 같은 명령을 다시 부른다. 같은 `command_id`라서 attempt는 더 늘지 않고 영수증만 다시 나온다. 훅이 그 영수증으로 새 세션을 결속한다. 회전한 순간부터 옛 attempt 토큰은 거부된다.
-  - **회전은 됐는데 결속 전에 끝난 경우.** `owner_session_id`는 `null`이다. 호스트는 `--resolve-command`로 지금 attempt가 자기 명령의 결과임을 확인한 때에만 같은 명령을 다시 건넨다. 새로 이어받지 않는다.
+  - **회전은 됐는데 결속 전에 끝난 경우.** `owner_session_id`는 `null`이다. 호스트는 `--resolve-command`로 지금 attempt가 자기 명령의 결과임을 확인하고, `af status --run <run>`의 `binding`이 `unbound`인 때에만 같은 명령을 다시 건넨다. 새로 이어받지 않는다. `bound`이면 `resume`으로 다시 열린 세션처럼 식별자만 가려진 것이므로 건네지 않는다.
   - 이어받기가 `superseded`, `busy`, `unknown`으로 끝나면 이번 바퀴에는 작업자를 띄우지 않는다. 다른 거절이면 이어받지 않고 평소대로 붙인다. 이어받은 작업자의 진행 여부는 회전한 뒤의 attempt로 비교하므로 회전은 진행으로 세지 않는다.
-  - 명령 파일은 `<home>/af-attach/take-over/`에 `0600`으로 둔다. 토큰과 비밀은 들어 있지 않다.
-  - `AFDESK_B_OFF=1`이나 `AF_B_OFF=1`이면 이어받지 않는다. 없애는 조건: 코어가 끝난 세션의 결속을 스스로 정리하게 되면 이 규칙과 표를 지운다.
+  - 명령 파일은 `<home>/af-attach/take-over/`에 `0600`으로 둔다. 토큰과 비밀은 들어 있지 않다. 보드에서 그 run의 `owner_session_id`를 보거나, run이 끝났거나, 빠진 프로젝트가 없는 보드에서 run이 사라졌으면 지운다.
+  - `AFDESK_B_OFF=1`이나 `AF_B_OFF=1`이면 이어받지 않고, 세션 기록(§20.2)과 명령 파일도 건드리지 않는다. 없애는 조건: 코어가 끝난 세션의 결속을 스스로 정리하게 되면 이 규칙과 표를 지운다.
 - **붙이기 상태 `attach`.** `GET /api/af/state`와 `GET /api/snapshot`의 `af` 객체에 호스트가 더하는 키다. `af-board/1`의 필드가 아니고 투영 DB에 두지 않는다. 표기는 그 객체의 다른 키처럼 snake_case다. 이 계약을 구현한 서버는 항상 싣는다.
 
   ```jsonc
@@ -1397,7 +1397,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
   - `independence`: 그 run의 가장 최근 리뷰 결정이 `approve`일 때만 값이 있다. 그때 `next()`가 채택한 approve 사실(§15.2의 셈)의 서로 다른 `reviewer`가 둘 이상이면 `"cross_provider"`, 하나면 `"single"`. 리뷰가 아직 끝나지 않았거나, `request-changes`로 재작업에 들어갔거나, `required`를 채우지 못해 막혔으면 `null`이다. `slots`의 판정으로 계산하지 않는다.
 - **`worker`(`afdesk/10`, §53.4).** `run.created`의 작업자 기록 그대로다. `path`는 `attached` 또는 `managed`다. 기록이 없는 run과 옛 `af`에서는 `null`이거나 필드가 없다. 진행 루프는 `managed`만 부르고(§18.2), 붙이기 루프(§7.3)는 `managed`를 건너뛴다. `null`이면 진행 루프는 0회이고 붙이기 루프는 지금 규칙을 따른다. 호스트는 이 값을 `provider`나 `waiting.argv`로 짐작하지 않는다.
 - **`owner_session_id` (#5193).** 그 run의 지금 attempt에 살아 있는 결속(INV-7)을 가진 호스트 세션의 식별자다. `bindings.jsonl`과 원장에서 계산하는 읽기 전용 값이고, 원장과 결속 로그의 형식은 바뀌지 않는다. 문자열 또는 `null`이다.
-  - `null`인 경우: 살아 있는 결속이 없다. 원장을 읽을 수 없다. 범위 안에서 불렀다. 식별자가 `[A-Za-z0-9._-]` 1–128자가 아니거나 비밀 검사에 걸린다. 그 세션이 `resume`으로 다시 열렸다(원장의 `session.generation` 또는 아직 모으지 않은 훅 기록). 그 훅 기록을 읽지 못했다.
+  - `null`인 경우: 살아 있는 결속이 없다. 원장을 읽을 수 없다. 범위 안에서 불렀다. 식별자가 `[A-Za-z0-9._-]` 1–128자가 아니거나 `.`·`..`이거나 비밀 검사에 걸린다. 그 세션이 `resume`으로 다시 열렸다(원장의 `session.generation` 또는 아직 모으지 않은 훅 기록). 그 훅 기록을 읽지 못했거나, 경로에 심볼릭 링크가 있거나, 4 MiB를 넘는다.
   - `resume`을 `null`로 내는 까닭: 사람이 끝난 작업자 세션을 터미널에서 다시 열면 식별자가 같다. 그때부터 그 식별자는 끝난 작업자만을 뜻하지 않는다.
   - 승인 토큰, attempt 토큰, nonce와 그 다이제스트, 결속의 체크아웃 경로, 대화 기록 경로는 싣지 않는다. 이 값은 권한이 아니다. 이 값을 알아도 결속되거나 이어받을 수 없다.
   - 호스트는 §7.3의 이어받기 판단에만 쓴다. `null`과 필드 없음(옛 `af`)은 같은 뜻이고, 그때는 이어받지 않는다.

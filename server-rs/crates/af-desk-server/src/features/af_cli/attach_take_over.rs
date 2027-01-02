@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::af_attach_worker_sessions::{
-    AttachWorkerSession, AttachWorkerStart, AttachWorkerState,
+    AttachWorkerSession, AttachWorkerStart, AttachWorkerState, AttachWorkerSupervisor,
 };
 use af_desk_db::write::new_uuid;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,12 @@ enum CommandOutcome {
     Unsettled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunBinding {
+    Bound,
+    Unbound,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CommandFile {
     schema: u32,
@@ -64,24 +70,37 @@ pub(super) struct WorkerSessionSink {
     db: Arc<DeskDb>,
     run_id: String,
     provider: SupportedProvider,
-    supervisor_pid: u32,
+    supervisor: AttachWorkerSupervisor,
     observed: OnceLock<String>,
 }
 
 impl WorkerSessionSink {
-    pub(super) fn new(
-        db: Arc<DeskDb>,
-        run_id: String,
+    pub(super) async fn capture(
+        db: &Arc<DeskDb>,
+        run_id: &str,
         provider: SupportedProvider,
         supervisor_pid: u32,
-    ) -> Self {
-        Self {
-            db,
-            run_id,
+    ) -> Option<Self> {
+        let supervisor =
+            tokio::task::spawn_blocking(move || capture_attach_supervisor(supervisor_pid))
+                .await
+                .ok()??;
+        Some(Self {
+            db: Arc::clone(db),
+            run_id: run_id.to_string(),
             provider,
-            supervisor_pid,
+            supervisor,
             observed: OnceLock::new(),
-        }
+        })
+    }
+
+    fn worker(&self) -> Option<AttachWorkerStart> {
+        Some(AttachWorkerStart {
+            run_id: self.run_id.clone(),
+            owner_session_id: self.observed.get()?.clone(),
+            provider: self.provider.id().to_string(),
+            supervisor: self.supervisor.clone(),
+        })
     }
 
     pub(super) async fn observe(&self, line: &str) {
@@ -94,42 +113,73 @@ impl WorkerSessionSink {
         else {
             return;
         };
-        if self.observed.set(session.clone()).is_err() {
+        if self.observed.set(session).is_err() {
             return;
         }
-        let run_id = self.run_id.clone();
-        let provider = self.provider.id().to_string();
-        let pid = self.supervisor_pid;
-        let recorded = run_db(&self.db, move |db| {
-            let Some(supervisor) = capture_attach_supervisor(pid) else {
-                return Ok(());
-            };
-            db.record_attach_worker_running(&AttachWorkerStart {
-                run_id,
-                owner_session_id: session,
-                provider,
-                supervisor,
-            })
-        })
-        .await;
+        let Some(worker) = self.worker() else {
+            return;
+        };
+        let recorded = run_db(&self.db, move |db| db.record_attach_worker_running(&worker)).await;
         if let Err(err) = recorded {
             eprintln!("af attach: worker session not recorded: {err}");
         }
     }
 
     pub(super) async fn mark_ended(&self) {
-        let Some(session) = self.observed.get().cloned() else {
+        let Some(worker) = self.worker() else {
             return;
         };
-        let run_id = self.run_id.clone();
-        let pid = i64::from(self.supervisor_pid);
-        let marked = run_db(&self.db, move |db| {
-            db.mark_attach_worker_ended(&run_id, &session, pid)
-        })
-        .await;
+        let marked = run_db(&self.db, move |db| db.mark_attach_worker_ended(&worker)).await;
         if let Err(err) = marked {
             eprintln!("af attach: worker session end not recorded: {err}");
         }
+    }
+}
+
+pub(super) fn board_is_complete(raw: &str) -> bool {
+    serde_json::from_str::<Value>(raw.trim())
+        .ok()
+        .and_then(|board| {
+            board["projects"].as_array().map(|projects| {
+                projects
+                    .iter()
+                    .all(|project| project.get("error").is_none_or(Value::is_null))
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn prune_commands(attach_dir: &Path, board: &BoardSnapshot, board_complete: bool) {
+    let Ok(entries) = fs::read_dir(attach_dir.join(TAKE_OVER_DIR)) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let Some(run) = path
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_suffix(".json"))
+            .filter(|run| is_uuidv7(run))
+        else {
+            continue;
+        };
+        let spent = board
+            .projects
+            .iter()
+            .flat_map(|project| &project.runs)
+            .find(|row| row.run == run)
+            .map_or(board_complete, |row| {
+                row.owner_session_id.is_some() || row.is_done() || row.releases_lease()
+            });
+        if spent {
+            remove_command(&path);
+        }
+    }
+}
+
+fn remove_command(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("af attach: take-over command not removed: {err}");
     }
 }
 
@@ -168,8 +218,8 @@ pub(super) async fn finished_workers(
 fn settle_worker(db: &DeskDb, row: &AttachWorkerSession) -> Result<bool, af_desk_db::DbError> {
     match row.state {
         AttachWorkerState::Ended => Ok(true),
-        AttachWorkerState::Running if attach_supervisor_is_gone(&row.supervisor) => {
-            db.mark_attach_worker_ended(&row.run_id, &row.owner_session_id, row.supervisor.pid)
+        AttachWorkerState::Running if attach_supervisor_is_gone(&row.worker.supervisor) => {
+            db.mark_attach_worker_ended(&row.worker)
         }
         AttachWorkerState::Running => Ok(false),
     }
@@ -250,6 +300,14 @@ impl TakeOverCall<'_> {
         if rotated != Some(target.attempt_n) {
             return Handover::Plain;
         }
+        match self.binding(target).await {
+            Some(RunBinding::Unbound) => {}
+            Some(RunBinding::Bound) => {
+                remove_command(&path);
+                return Handover::Plain;
+            }
+            None => return Handover::Defer("take_over_unsettled"),
+        }
         let Some(result) = self
             .call(
                 target,
@@ -268,6 +326,24 @@ impl TakeOverCall<'_> {
             CommandOutcome::Applied { .. }
             | CommandOutcome::Superseded
             | CommandOutcome::Refused => Handover::Plain,
+        }
+    }
+
+    async fn binding(&self, target: &AttachTarget) -> Option<RunBinding> {
+        let argv = ["status", "--run", &target.run].map(ToString::to_string);
+        let out = self
+            .invoke(target, &argv, AfCallKind::Read)
+            .await
+            .filter(|out| out.code == Some(0))?;
+        let body = first_json(&out)?;
+        let row = body["runs"]
+            .as_array()?
+            .iter()
+            .find(|row| row["run"] == target.run.as_str())?;
+        match row["binding"].as_str()? {
+            "bound" => Some(RunBinding::Bound),
+            "unbound" => Some(RunBinding::Unbound),
+            _ => None,
         }
     }
 

@@ -93,9 +93,9 @@ run_json() {
   fi
   owner=$(read_file "$d/owner_session" "")
   if [ -n "$owner" ]; then
-    extra=$(printf '%s,"owner_session_id":"%s"' "$extra" "$owner")
+    extra=$(printf '%s,"binding":"bound","owner_session_id":"%s"' "$extra" "$owner")
   else
-    extra=$(printf '%s,"owner_session_id":null' "$extra")
+    extra=$(printf '%s,"binding":"unbound","owner_session_id":null' "$extra")
   fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \

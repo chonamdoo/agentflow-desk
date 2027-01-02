@@ -1539,6 +1539,7 @@ call() {
     "$sid" "$(esc "$PWD")" "$(esc "$1")" "$(esc "$out")" \
     | af hook bind-host-worktree --host claude >> .agent-flow-scratch/"$sid".hook 2>> .agent-flow-scratch/"$sid".err
 }
+printf '%s' "$cmd" > .agent-flow-scratch/last-take-over
 [ -z "$cmd" ] || call "$cmd"
 call "af continue --worktree $ws"
 printf '%s\n' "$sid" >> .agent-flow-scratch/desk-workers
@@ -1848,12 +1849,29 @@ async fn desk_takes_over_only_its_own_finished_worker_with_the_core_of_this_tree
     })
     .expect("record running worker");
 
+    let command = h
+        .data_dir
+        .join("af-attach/take-over")
+        .join(format!("{}.json", desk.id));
+    let delivered = desk.ws.join(".agent-flow-scratch/last-take-over");
+    assert!(command.exists());
+    assert!(
+        fs::read_to_string(&delivered)
+            .expect("delivered command")
+            .contains("--command")
+    );
     session_start(&h, &af, &desk, &second, "resume");
     assert_eq!(
         real_board_row(&h, &af, &desk.id)["owner_session_id"],
         Value::Null
     );
     tick_and_wait(&h).await;
+    assert_ne!(last_worker(&desk), second);
+    assert!(!command.exists());
+    assert_eq!(
+        fs::read_to_string(&delivered).expect("delivered command"),
+        ""
+    );
     assert_eq!(
         real_board_row(&h, &af, &desk.id)["attempt"]["n"],
         after["attempt"]["n"]

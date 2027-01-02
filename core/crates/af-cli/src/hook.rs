@@ -1974,7 +1974,7 @@ fn owner_render(world: &World, host: Host, b: &Binding, diag: &mut HookDiag) -> 
 }
 
 /// The largest render spool [`handed`] reads (lines of a few hundred bytes).
-const MAX_RENDER_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_RENDER_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HandedCheck {

@@ -3739,6 +3739,7 @@ pub(crate) fn public_owner_session_id(
     let owner = owner_binding(common, leader, run, records)?;
     let id = owner.session_id.as_str();
     let opaque = (1..=PUBLIC_SESSION_ID_MAX).contains(&id.len())
+        && !matches!(id, "." | "..")
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -3754,21 +3755,65 @@ fn session_was_resumed(ws: &Path, records: &[Record], session: &str) -> bool {
     }) {
         return true;
     }
-    let spool = ws
-        .join(af_boundary::spool::SCRATCH)
-        .join(af_boundary::spool::RENDERS);
-    match af_install::fsutil::read_regular(&spool) {
+    match read_render_spool(ws) {
         Ok(None) => false,
-        Ok(Some(bytes)) => bytes
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .any(|line| {
-                line["event"] == "session_start"
-                    && line["cause"] == "resume"
-                    && line["session_id"] == session
-            }),
+        Ok(Some(bytes)) => resume_lines(&bytes, session).next().is_some(),
         Err(_) => true,
     }
+}
+
+pub(crate) fn owner_resume_uncollected(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+) -> bool {
+    let Some(owner) = owner_binding(common, leader, run, records) else {
+        return false;
+    };
+    if af_core::secret::secret_shaped(&owner.session_id).is_some() {
+        return false;
+    }
+    let collected = records
+        .iter()
+        .filter_map(|r| match &r.payload {
+            Payload::SessionGeneration(g) => Some(g.line + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let Ok(Some(bytes)) = read_render_spool(Path::new(&owner.checkout)) else {
+        return false;
+    };
+    resume_lines(&bytes, &owner.session_id).any(|(index, line)| {
+        index >= collected && line["schema"] == 1 && line["channel"] == "session_render"
+    })
+}
+
+fn read_render_spool(ws: &Path) -> io::Result<Option<Vec<u8>>> {
+    let rel = Path::new(af_boundary::spool::SCRATCH).join(af_boundary::spool::RENDERS);
+    if af_install::fsutil::unsafe_component(ws, &rel).is_some() {
+        return Err(io::Error::other("render spool path is not plain"));
+    }
+    let path = ws.join(rel);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.len() > crate::hook::MAX_RENDER_SPOOL_BYTES => {
+            Err(io::Error::other("render spool is too large"))
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => af_install::fsutil::read_regular(&path),
+    }
+}
+
+fn resume_lines<'a>(bytes: &'a [u8], session: &'a str) -> impl Iterator<Item = (u64, Value)> + 'a {
+    (0u64..)
+        .zip(bytes.split(|b| *b == b'\n'))
+        .filter_map(|(index, line)| Some((index, serde_json::from_slice::<Value>(line).ok()?)))
+        .filter(move |(_, line)| {
+            line["event"] == "session_start"
+                && line["cause"] == "resume"
+                && line["session_id"] == session
+        })
 }
 
 /// Whether the leader's recorded Claude registration file holds, **now**,

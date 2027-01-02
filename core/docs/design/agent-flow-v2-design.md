@@ -2768,9 +2768,9 @@ main `e2fc2c8`에서 합성 훅 JSON으로 잰 결함(이슈 #238)의 처분이�
 
 - **값**: `af-board/1`의 run 행에 읽기 전용 `owner_session_id`를 더한다. 그 run의 지금 session attempt에 살아 있는 결속(§5 `not_live`가 `None`)의 `session_id`이거나 `null`이다. 정본 계약은 Desk `design/SPEC/CONTRACTS.md` §19다.
 - **바뀌지 않는 것**: INV-7, `bindings.jsonl` schema 1, 원장 레코드, 결속 훅의 판정은 그대로다. 이 값은 `next()`와 gate의 입력이 아니고 쓰기 권한도 아니다. 소유 이전은 attempt 회전 하나뿐이다.
-- **`null`로 낮추는 경우**: 범위 안의 호출, 읽을 수 없는 원장, `[A-Za-z0-9._-]` 1–128자가 아닌 식별자(경로 모양 포함), `secret_shaped()`에 걸린 식별자, `resume`으로 다시 열린 세션. `resume`은 원장의 `session.generation{cause: resume}`과 int ws의 `renders.jsonl`에서 아직 모으지 않은 줄을 함께 본다. `renders.jsonl`을 읽지 못하거나 경로가 일반 파일이 아니면 `null`이다. spool은 신뢰하지 않는 입력이지만 위조한 줄은 값을 `null`로 낮추기만 한다.
+- **`null`로 낮추는 경우**: 범위 안의 호출, 읽을 수 없는 원장, `[A-Za-z0-9._-]` 1–128자가 아닌 식별자(경로 모양 포함), `.`과 `..`, `secret_shaped()`에 걸린 식별자, `resume`으로 다시 열린 세션. `resume`은 원장의 `session.generation{cause: resume}`과 int ws의 `renders.jsonl`에서 아직 모으지 않은 줄을 함께 본다. `renders.jsonl`을 읽지 못하거나, 경로에 심볼릭 링크가 있거나, 일반 파일이 아니거나, 4 MiB를 넘으면 `null`이다. spool은 신뢰하지 않는 입력이지만 위조한 줄은 값을 `null`로 낮추기만 한다.
 - **싣지 않는 것**: attempt 토큰, nonce와 다이제스트, `checkout`, `transcript_path`, 등록 정보.
-- **이어받기**: 호스트는 §6의 단일 action receipt(`--inspect-action takeover` → `--command`)를 쓴다. 새 동사와 새 플래그는 없다. `--take-over`와 `--command`는 여전히 함께 쓸 수 없다(rc 2).
+- **이어받기**: 호스트는 §6의 단일 action receipt(`--inspect-action takeover` → `--command`)를 쓴다. `takeover`는 최종 run lock 안에서 소유 세션의 아직 모으지 않은 `resume` 줄을 다시 보고, 있으면 `superseded`로 끝낸다. 다음 관측이 그 줄을 원장에 모으면 사람은 새 action reference로 다시 이어받을 수 있다. 새 동사와 새 플래그는 없다. `--take-over`와 `--command`는 여전히 함께 쓸 수 없다(rc 2).
 - §37.4 6의 "`af-board/1` 프로토콜 필드를 변경하지 않는다"는 §37 진단 기능의 경계다. 이 절은 진단 값을 보드에 싣지 않는다.
 
 ## 33. 제품 품질과 스킬 컨텍스트 수명 계약 (2026-10-28 설계 보완)

@@ -6514,6 +6514,16 @@ async fn take_over_hands_the_finished_workers_run_to_the_next_worker_and_still_s
         format!("worker-{run}-1")
     );
     assert!(fx.af.calls_of(("continue", "")).is_empty());
+    let first = fx
+        .open_db()
+        .attach_worker_session(&run, &format!("worker-{run}-1"))
+        .expect("read worker session")
+        .expect("worker session");
+    assert_eq!(
+        first.state,
+        af_desk_db::af_attach_worker_sessions::AttachWorkerState::Ended
+    );
+    assert_eq!(first.worker.supervisor.pid, first.worker.supervisor.pgid);
 
     fx.shutdown_server().await;
     fx.restart_server(
@@ -6626,6 +6636,13 @@ async fn take_over_is_off_with_class_b() {
     run_turns(&attach, &run, 2).await;
     assert!(fx.af.calls_of(("continue", "")).is_empty());
     assert_eq!(fx.scope_attempts(&run), ["1", "1"]);
+    let db = fx.open_db();
+    for turn in 1..=2 {
+        let row = db
+            .attach_worker_session(&run, &format!("worker-{run}-{turn}"))
+            .expect("read worker session");
+        assert_eq!(row, None);
+    }
     fx.shutdown_server().await;
 }
 
@@ -6740,5 +6757,13 @@ async fn take_over_is_delivered_again_when_the_next_worker_never_started() {
         .collect();
     assert_eq!(files.len(), 2);
     assert_eq!(files[0], files[1]);
+    assert!(Path::new(&files[0]).exists());
+    fs::write(
+        fx.af.state.join("runs").join(&run).join("desired"),
+        "aborted",
+    )
+    .expect("end run");
+    attach.tick_once().await;
+    assert!(!Path::new(&files[0]).exists());
     fx.shutdown_server().await;
 }

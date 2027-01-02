@@ -28,7 +28,8 @@ use crate::features::af_cli::attach_plan::{
     progress_fingerprint_for_card,
 };
 use crate::features::af_cli::attach_take_over::{
-    Handover, TakeOverCall, WorkerSessionSink, finished_workers, idle_owner_keys,
+    Handover, TakeOverCall, WorkerSessionSink, board_is_complete, finished_workers,
+    idle_owner_keys, prune_commands,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
@@ -477,14 +478,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn parse_class_b_off_env(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim() == "1")
-}
-
-fn class_b_is_off() -> bool {
-    parse_class_b_off_env(std::env::var("AFDESK_B_OFF").ok().as_deref())
 }
 
 #[derive(Debug, Clone)]
@@ -1300,13 +1293,11 @@ impl AfAttachSupervisor {
     pub fn is_class_b_off(&self) -> bool {
         self.config
             .class_b_off_override
-            .unwrap_or_else(class_b_is_off)
+            .unwrap_or_else(crate::mcp_schema_compat::is_class_b_disabled)
     }
 
     fn take_over_db(&self) -> Option<&Arc<DeskDb>> {
-        self.db
-            .as_ref()
-            .filter(|_| !self.is_class_b_off() && !crate::mcp_schema_compat::is_class_b_disabled())
+        self.db.as_ref().filter(|_| !self.is_class_b_off())
     }
 
     fn limits(&self) -> AttachLimits {
@@ -1818,6 +1809,13 @@ impl AfAttachSupervisor {
         let Ok(board) = parse_all_board_snapshot(&board_out.stdout) else {
             return AttachTickReport::default();
         };
+        if self.take_over_db().is_some() {
+            prune_commands(
+                &attach_dir_for(&self.home_dir),
+                &board,
+                board_is_complete(&board_out.stdout),
+            );
+        }
         self.queue.spawn_round(QueueRound {
             all_board: board_out.stdout,
             host_id: host_id.clone(),
@@ -2126,6 +2124,12 @@ impl AfAttachSupervisor {
 
         let mut child = spawned.child;
         let child_pid = child.id().unwrap_or(0);
+        let worker_session = match self.take_over_db() {
+            Some(db) => WorkerSessionSink::capture(db, &target.run, target.provider, child_pid)
+                .await
+                .map(Arc::new),
+            None => None,
+        };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let log_path = attach_dir
@@ -2135,14 +2139,6 @@ impl AfAttachSupervisor {
             .ok()
             .map(|w| Arc::new(Mutex::new(w)));
         let stderr_tail_buf = Arc::new(Mutex::new(StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS)));
-        let worker_session = self.db.as_ref().map(|db| {
-            Arc::new(WorkerSessionSink::new(
-                Arc::clone(db),
-                target.run.clone(),
-                target.provider,
-                child_pid,
-            ))
-        });
         let stdout_task = spawn_pipe_logger(
             stdout_pipe,
             log_writer.clone(),
@@ -2354,17 +2350,22 @@ impl AfAttachSupervisor {
                 );
             }
             _ => {
-                pending_stop = Some((child, stdout_task, stderr_task));
+                pending_stop = Some((child, stdout_task, stderr_task, worker_session));
             }
         }
 
-        if let Some((mut child, stdout_task, stderr_task)) = pending_stop {
-            let _ = tokio::time::timeout(
+        if let Some((mut child, stdout_task, stderr_task, worker_session)) = pending_stop {
+            let stopped = tokio::time::timeout(
                 self.config.shutdown_wait_timeout,
                 terminate_owned_child_gracefully(&mut child, &self.term_signals_sent),
             )
             .await;
             drain_pipe_loggers(stdout_task, stderr_task).await;
+            if stopped.is_ok()
+                && let Some(sink) = &worker_session
+            {
+                sink.mark_ended().await;
+            }
             let _ = fs::remove_file(&status_file);
             return;
         }
@@ -2824,15 +2825,6 @@ mod tests {
         assert_eq!(limits.backoff_ms, 300_000);
         assert_eq!(limits.max_stall_turns, 5);
         assert_eq!(AfAttachConfig::default().class_b_off_override, None);
-    }
-
-    #[test]
-    fn parse_class_b_off_env_accepts_only_one() {
-        assert!(parse_class_b_off_env(Some("1")));
-        assert!(parse_class_b_off_env(Some(" 1 \n")));
-        assert!(!parse_class_b_off_env(Some("0")));
-        assert!(!parse_class_b_off_env(Some("true")));
-        assert!(!parse_class_b_off_env(None));
     }
 
     #[test]
