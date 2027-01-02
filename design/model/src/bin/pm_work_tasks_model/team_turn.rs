@@ -1317,38 +1317,78 @@ fn check_requests(show_trace: bool) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RestartFault {
+    None,
+    RenewBeforePin,
+    ClaimBeforeSlot,
+    DropPromptOnWait,
+}
+
+fn team_restart(fault: RestartFault, pinned: bool, owner: bool, active: usize) -> bool {
+    let mut old = pinned.then_some(0);
+    let mut period = 0;
+    let mut starts = 0;
+    let mut prompt_pending = true;
+    for occupied in [active, 3] {
+        if fault == RestartFault::ClaimBeforeSlot {
+            starts += 1;
+        }
+        if occupied == 4 {
+            if fault == RestartFault::DropPromptOnWait {
+                prompt_pending = false;
+            }
+            if (starts, period, old) != (0, 0, pinned.then_some(0)) {
+                return false;
+            }
+            continue;
+        }
+        if fault != RestartFault::ClaimBeforeSlot {
+            starts += 1;
+        }
+        if fault != RestartFault::RenewBeforePin {
+            old.get_or_insert(period);
+        }
+        if owner {
+            period += 1;
+        }
+        old.get_or_insert(period);
+        let mut usage = [900_000, 0];
+        usage[old.unwrap()] += 100_000;
+        return starts == 1 && prompt_pending && usage[period] == if owner { 0 } else { 1_000_000 };
+    }
+    false
+}
+
 fn check_team_restart() {
-    let mut checked = 0;
-    for already_pinned in [false, true] {
+    use RestartFault::*;
+    let mut schedules = Vec::new();
+    for pinned in [false, true] {
         for owner in [false, true] {
             for active in 0..=4 {
-                let mut old = already_pinned.then_some(0);
-                let mut period = 0;
-                let mut starts = 0;
-                let mut prompt_pending = true;
-                for occupied in [active, 3] {
-                    if occupied == 4 {
-                        assert_eq!((starts, period, old), (0, 0, already_pinned.then_some(0)));
-                        assert!(prompt_pending);
-                        continue;
-                    }
-                    old.get_or_insert(period);
-                    if owner {
-                        period += 1;
-                    }
-                    starts += 1;
-                    prompt_pending = false;
-                    break;
-                }
-                let mut usage = [900_000, 0];
-                usage[old.unwrap()] += 100_000;
-                assert_eq!(usage[period], if owner { 0 } else { 1_000_000 });
-                assert_eq!((starts, prompt_pending), (1, false));
-                checked += 1;
+                schedules.push((pinned, owner, active));
             }
         }
     }
-    println!("team restart: {checked} schedules");
+    let failures = |fault| {
+        schedules
+            .iter()
+            .filter(|&&(pinned, owner, active)| !team_restart(fault, pinned, owner, active))
+            .count()
+    };
+    assert_eq!(failures(None), 0, "team restart counterexample");
+    let faults = [RenewBeforePin, ClaimBeforeSlot, DropPromptOnWait];
+    for fault in faults {
+        let count = failures(fault);
+        println!("team restart {fault:?}: {count} counterexamples");
+        assert!(count > 0, "missed team restart fault: {fault:?}");
+    }
+    println!(
+        "team restart: {} schedules, 0 counterexamples, {}/{} mutations",
+        schedules.len(),
+        faults.len(),
+        faults.len()
+    );
 }
 
 pub(super) fn check(show_trace: bool) {
