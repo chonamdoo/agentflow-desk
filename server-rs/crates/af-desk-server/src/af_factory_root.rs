@@ -33,6 +33,7 @@ pub use af_desk_sessions::computer_use;
 pub use af_desk_sessions::config;
 pub use af_desk_sessions::conversation_grounding;
 pub use af_desk_sessions::conversation_recall;
+pub use af_desk_sessions::cut_turn_usage;
 pub use af_desk_sessions::decision_evidence;
 pub use af_desk_sessions::decision_grounding;
 pub use af_desk_sessions::decision_grounding_scalars;

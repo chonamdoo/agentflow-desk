@@ -929,6 +929,7 @@ impl DirectApiCallLedger for DbHandle {
                     started_at: None,
                     usage_observed: true,
                     initiator_kind: settlement.initiator_kind,
+                    ..Default::default()
                 };
                 record_turn_usage_on_conn(tx, &usage_input)?;
                 Ok(DirectApiSettleOutcome::Settled(updated))

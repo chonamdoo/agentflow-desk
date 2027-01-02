@@ -1434,12 +1434,12 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **결과물의 출처 (`artifacts.thread_id`·`item_id`, `#3224`).** 턴에서 등록한 결과물은 두 값을 채운다. `NULL`은 사람 첨부, 그 밖의 서버 등록, 이 규칙 전의 자료다. 열을 더하지 않는다.
 - **직접 확인 (`session_human_checks`, `session_human_check_results`, `#3223`).** 확인 항목과 확인 결과를 `<home>/agentflow.db`에 둔다. 결과는 더하기만 한다. 요청 `requestId`와 처리 결과도 함께 저장해 서버를 다시 켜도 한 번만 보낸다. 마이그레이션은 §26.4의 단일 체인을 따른다.
 - **세션 CLI 고아 추적과 재시작 회수 (`session_cli_processes`, #3258).** 서버가 일반 세션 턴을 위해 CLI 프로세스 그룹을 띄울 때마다 `(session_id, turn_id)` 단위로 `cli_pid`, `cli_pgid`, `cli_start_time`, `cli_boot_id`를 `session_cli_processes`에 기록한다. 기록에 실패하거나 기존 `unverified_at` 행과 충돌하면 방금 띄운 프로세스 그룹을 즉시 정리하고 턴을 실패(fail-closed)시킨다. 서버 재시작 시(`HostMode::Normal` 진입 뒤) 남은 행은 부팅 ID·시작 시각·PGID·자기 프로세스 그룹 제외가 모두 일치할 때만 `TERM`→유예→`KILL`로 회수하고, `TERM` 뒤 리더가 먼저 종료돼도 비-좀비 그룹원이 남아 있으면 유예 후 `KILL`까지 확인한다. 불일치나 비-좀비 없음이 확인된 행만 지우며, 생존 여부를 증명할 수 없으면 `unverified_at`으로 남기고 `409 previous_cli_unverified`로 같은 세션의 새 턴·재개·같은 턴 내 재시도·전환·페일오버를 차단한다. 대기가 끝난 뒤의 큐 드레인 대기는 일시 DB 오류에 백오프로 재시도한다.
-- **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`, `bot_restart_continues`, `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`는 구현됐다. 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
+- **재시작 뒤 이어 하기의 저장 자리 (`#4952`·`#4835`).** `session_restart_continues`, `bot_restart_continues`, `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`, `usage_ledger.provisional`은 구현됐다. 팀이 쓰는 나머지 열은 구현 전이다. 모두 `<home>/agentflow.db`다. 규칙은 §30.9와 §54.10이다.
   - `session_restart_continues`: 대화마다 한 행이다. `session_id`(기본 키), `cut_turn_id`, `turn_id`(새 턴), `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `sender_device_id`, `estop_epoch`, `created_at`. 대화를 삭제하면 함께 지운다.
   - `bot_restart_continues`: 봇 답과 루틴 실행마다 한 행이다. `(kind, cut_id)`(기본 키, `kind`는 `bot_message`·`routine_run`), `resumed_id`, `bot_id`, `conversation_id`, `routine_id`, `state`(`pending`·`started`·`closed`), `reason`, `starts`, `provider`, `account_id`, `estop_epoch`, `created_at_ms`. 봇을 삭제하면 함께 지운다.
   - `bot_runs.resumed_from`, `bot_chat_messages.resumed_from`: 끊긴 실행의 ID. `NULL`이 아니면 유일하다.
   - `usage_ledger.team_key`, `pm_swarm_slices.team_key`: 상한을 함께 세는 팀. `NULL`이면 팀이 아니다.
-  - `usage_ledger.provisional`: 도는 중이거나 정확하지 않은 값이면 `1`, 정확한 확정값이면 `0`이다.
+  - `usage_ledger.provisional`: 도는 중이거나 정확하지 않은 값이면 `1`, 정확한 확정값이면 `0`이다(`#4988`, 구현됨). 기존 행은 `0`이다.
   - `turns.delivery_state`: `지금 전하기`의 결과. `delivered`나 `unsure`이고 쓰지 않았으면 `NULL`이다(§7.4).
   - `pm_swarm_slices.wake_seen`: PM에게 이미 알린 변화의 열쇠. 깨운 횟수는 마지막 사용자 메시지 뒤의 `turns.kind = 'pm_wake'` 행을 센다(§18.4).
 - **한도 해제 실행 예약과 초기화 알림 예약 분리 (`session_limit_resumes` · `session_limit_notifications` · `inbox_items`, `#4737`, `#4738`, `#4739`).**
@@ -4715,6 +4715,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - `stopDetail`: `reason`이 `"stopped"`, `"retry_unavailable"`, `"interrupted"`일 때의 세부 사유(예: `"model_not_allowed"`, `"protected_path"`, `"unattended_write_unavailable"`, `"auto_retry_off"`, `"queued_turn_missing"`, `"check_group_unverified"`), 또는 열려 있는 연쇄가 §51.3 규칙 C로 미확인 생존 그룹 때문에 대기 중일 때 `"check_group_unverified"`, 그 밖에는 `null`.
 - `maxReturns`: 이 대화의 상한이다(1–3, §51.4.1). 진행 중에 상한을 낮춰 이미 돌려준 횟수보다 작아지면 `returnedCount`와 같은 값을 보낸다.
 - `autoTurnIds`: 이 연쇄의 자동 턴이다(`completion_check_chains.auto_turn_ids_json`에 저장). 자동 턴의 사용량은 기존 `usage_ledger` 표에 새 열을 더하지 않고 기존 `turn_kind` 열(`server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/migration.sql:1`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:110`·`:620-621`·`:656`·`:676`·`:704`; `server-rs/crates/af-desk-db/src/read.rs:2462`)에 `"completion_check"`를 기록해 따로 합산한다(`usage_ledger`에는 `origin` 열이 없고, 현재 `server-rs/crates/af-desk-server/src/session_runner.rs:6639`는 `turn_kind: None`을 넘긴다). 이 값은 비용 분리 표시 전용이며 `usage_ledger.initiator_kind`(§26.7)나 `effective_policy` 판정 입력을 바꾸지 않는다.
+- **정확하지 않은 합계 (`#4988`).** `GET /api/usage/sessions/:sessionId`의 응답에 `usageComplete`를 더한다. 조회 기간 안에 `provisional = 1`인 행이 하나라도 있으면 `false`, 없으면 `true`다. 필드가 없는 서버는 `true`로 읽는다. 웹은 `false`일 때 총 토큰에 `약`을 붙이고 까닭을 한 줄 보인다.
 - **자동 턴 사용량 조회.** `GET /api/usage/sessions/:sessionId`의 응답에 선택 필드 `completionChecks`를 더한다. 이 대화에서 시작한 자동 턴이 없으면 필드가 없다. 조회 기간(`from`, `to`)을 그대로 따른다. `totals`의 모양은 응답의 최상위 `totals`와 같고, 최상위 합계는 지금처럼 자동 턴도 포함한다.
 
 ```json
@@ -5469,29 +5470,34 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 **결과와 완료.** 리더의 마지막 답이 작업의 결과다. 서버가 그 답으로 확인 요청(`result`)을 낸다. 팀원의 결과는 카드의 요약으로 보인다(§33.3). 결과 제출 도구와 `[done]` 같은 글은 제공자 팀의 완료 근거로 쓰지 않는다. 그래서 팀 명령으로 만든 작업에는 §54.3의 제출 능력 검사를 걸지 않는다.
 
-**사용량.** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 한 턴에 요청이 여럿이면 더한다. 지금 `agy`는 마지막 요청으로 덮어쓴다(`server-rs/crates/af-desk-server/src/agy_acp.rs:3319`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다.
+**사용량(`#4988`).** `usage_ledger`에 턴마다 한 줄, 리더와 팀원을 합친 전체를 적는다. 제공자마다 팀원 몫이 리더의 확정값 안에 있는지, 더해야 하는지, 따로 세는 스레드인지를 팀 읽기 파일의 `share`에 적는다. 합치는 곳은 하나다(`server-rs/crates/af-desk-server/src/providers/team_usage.rs:99`). 팀원 몫은 카드에만 보이고 부모에 다시 더하지 않는다. 취소된 팀원의 `0`이나 더 작은 값은 앞서 본 값을 덮지 않는다.
 
-**도는 값과 확정값.** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. Codex만 누적값을 보내므로 아래처럼 늘어난 만큼씩 더한다.
+**도는 값과 확정값(`#4988`).** 네 제공자 모두 도는 중의 환산값이 1만 늘 때마다 그 턴의 행에 `provisional = 1`로 적는다(`server-rs/crates/af-desk-server/src/session_runner/running_usage.rs:214`). 첫 기록도 환산 1만부터다. 비용과 한도는 적지 않는다. 확정값이 오면 같은 행의 도는 값을 대신한다. 더하지 않는다. 확정된 행은 늦은 도는 값이 바꾸지 못한다. Codex만 누적값을 보내므로 아래처럼 늘어난 만큼씩 더한다. 방과 봇 대화는 도는 값을 적지 않고, 끝나거나 멈출 때 마지막으로 본 값을 한 번 적는다. 방과 봇 대화의 팀원 몫은 세지 않는다.
 
-**끊긴 턴.** 서버가 꺼졌거나, 강제로 끝냈거나, 확정값 없이 끝난 턴의 사용량은 이어 해도 오지 않는다. 그래서 프로세스가 0개인 것을 확인한 뒤, 다음 턴과 상한 검사보다 먼저 기록 파일에서 그 턴의 줄만 한 번 읽는다. 모델을 부르지 않는다. 정상으로 끝난 턴에서는 읽지 않는다.
+**끊긴 턴(`#4988`).** 서버가 꺼졌거나, 강제로 끝냈거나, 확정값 없이 끝난 턴의 사용량은 이어 해도 오지 않는다. 그래서 프로세스가 0개인 것을 확인한 뒤, 다음 턴과 상한 검사보다 먼저 기록 파일에서 그 턴의 줄만 한 번 읽는다(`server-rs/crates/af-desk-server/src/cut_turn_usage.rs:87`). 모델을 부르지 않는다. 정상으로 끝난 턴에서는 읽지 않는다. 도는 턴은 `desk_flags`의 `usage_open_turn:<세션>:<턴>`에 적고, 정상으로 끝나거나 한 번 되찾으면 지운다. 시작한 지 0.5초 안에 서버가 꺼지면 이 표시가 없을 수 있고, 그 턴은 되찾지 않는다.
 
 | | 읽는 곳 | 고치는 법 |
 |---|---|---|
-| `agy` | 리더와 팀원의 `transcript.jsonl` | 도는 값을 대신한다 |
-| Claude | 팀원은 `subagents/**/agent-*.jsonl`. 리더의 기록 파일은 `[미확인]` | 리더 몫과 팀원 몫을 칸별로 구별할 수 있을 때만 팀원 기록으로 바로잡는다. 구별할 수 없으면 더하지 않고 그 행을 정확하지 않은 값(`약`)으로 둔다. 첫 `result`의 값에 팀원 몫이 이미 들어 있다. 구별하는 법은 `#4988`이 정한다 |
+| `agy` | 리더와 팀원의 `transcript.jsonl` | 더한 값이 도는 값보다 크면 대신한다 |
+| Claude | 리더의 `<세션>.jsonl`과 팀원의 `subagents/**/agent-*.jsonl` | 메시지 `id`마다 칸별로 가장 큰 값을 한 번만 더한다. 더한 값이 도는 값보다 크면 대신한다. 첫 `result`의 값에 팀원 몫이 이미 들어 있으므로 `result`의 값에는 더하지 않는다 |
 | Codex | 리더와 팀원 세션 기록의 `token_usage_record` | 도는 값을 대신한다. 순서는 아래 "빠진 응답" |
 | Grok | 없음 | 마지막 어림값을 둔다 |
 
+**Claude의 리더 몫과 팀원 몫.** 스트림에서 `parent_tool_use_id`가 있는 답은 팀원, 없는 답은 리더의 것이다. 도는 값은 둘 중 큰 쪽이다: `result`의 값에 그 뒤의 답을 더한 값, 리더의 답에 팀원 기록을 더한 값. 어느 쪽도 같은 답을 두 번 세지 않는다.
+
 끊긴 턴은 되찾은 뒤에도 `usageComplete: false`다. 만들던 중에 끊긴 답은 기록에 없을 수 있다. 읽지 못하면 마지막 도는 값을 그대로 둔다.
 
-**Codex의 누적값.** Codex 스레드마다 `확정 누적`과 `마지막으로 본 누적`을 둔다(`desk_flags`의 `codex_cum:<세션>:<Codex 스레드>`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:335`). 적을 때마다 늘어난 만큼을 그 턴의 행에 더하고, 같은 트랜잭션에서 `마지막으로 본 누적`을 이번 값으로 바꾼다. 턴을 확정하면 `확정 누적`도 이번 값으로 바꾼다. 늘어난 만큼은 이렇게 정한다.
+**Codex의 누적값(`#4988`).** Codex 스레드마다 `확정 누적`과 `마지막으로 본 누적`을 둔다(`desk_flags`의 `codex_cum:<세션>:<Codex 스레드>`, `server-rs/crates/af-desk-db-usage/src/write_usage.rs:480`). 적을 때마다 늘어난 만큼을 그 턴의 행에 더하고, 같은 트랜잭션에서 `마지막으로 본 누적`을 이번 값으로 바꾼다. 턴을 확정하면 `확정 누적`도 이번 값으로 바꾼다. 늘어난 만큼은 이렇게 정한다.
 
 1. 이번 누적이 `마지막으로 본 누적` 이상이면 `이번 − 마지막으로 본 누적`이다.
-2. 아니고 `확정 누적` 이상이면 `이번 − 확정 누적`이다. 끊긴 턴의 몫이 이어지지 않은 것이다.
-3. 둘 다 아니면 이번 누적 전체다. 0부터 다시 센 것이므로 `확정 누적`을 0으로 바꾼다.
+2. 아니고 이 턴에서 그 스레드를 이미 한 번 적었으면 0이다. 늦게 온 값이므로 버리고 두 누적을 바꾸지 않는다.
+3. 아니고 `확정 누적` 이상이면 `이번 − 확정 누적`이다. 끊긴 턴의 몫이 이어지지 않은 것이다.
+4. 모두 아니면 이번 누적 전체다. 0부터 다시 센 것이므로 `확정 누적`을 0으로 바꾼다.
 
-- **견주는 값.** 캐시를 더한 입력과 출력이 둘 다 작지 않아야 "이상"이다. 한 번 정한 경우를 모든 칸에 쓰고, 뺀 값이 0보다 작으면 0으로 적는다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:386`). 모델이 바뀌고 값이 같으면 다시 센 것으로 보는 지금 조건은 새 턴의 첫 기록에만 쓴다. 같은 턴에 쓰면 두 번 센다.
-- **예.** 확정 60만에서 80만에 끊기고 이어서 85만이면 합계는 85만이다. 80만에 끊기고, 0부터 다시 세어 5만에 또 끊기고, 8만이 되면 합계는 88만이다.
+**늦은 값과 다시 센 값을 가르는 기준.** CLI가 다시 세는 일은 프로세스를 새로 띄울 때만 생기고, 한 턴의 시도는 프로세스 하나다. 그래서 작아진 값은 그 스레드의 턴 안 첫 기록일 때만 다시 센 것으로 본다(3, 4). 둘째 기록부터는 늦은 값이다(2).
+
+- **견주는 값.** 캐시를 더한 입력과 출력이 둘 다 작지 않아야 "이상"이다. 한 번 정한 경우를 모든 칸에 쓰고, 뺀 값이 0보다 작으면 0으로 적는다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:106`). 모델이 바뀌고 값이 같으면 다시 센 것으로 보는 지금 조건은 새 턴의 첫 기록에만 쓴다. 같은 턴에 쓰면 두 번 센다.
+- **예.** 확정 60만에서 80만에 끊기고 이어서 85만이면 합계는 85만이다. 80만에 끊기고 65만으로 이어져 85만이 되면 합계는 105만이다. 80만에 끊기고, 0부터 다시 세어 5만에 또 끊기고, 8만이 되면 합계는 88만이다.
 - **빠진 응답.** 강제로 끝나도 Codex의 누적은 이어진다(1). 그러나 `token_count`는 명령이 끝난 뒤에 적혀서, 명령이 도는 중에 죽으면 그 명령을 시킨 응답이 누적에서 영영 빠진다. 세션 기록의 `token_usage_record`에는 있다. 끊긴 턴은 한 트랜잭션에서 이렇게 고친다.
   1. 서버가 놓친 것이 없도록 기록의 마지막 `token_count`를 위 규칙으로 적는다.
   2. 그 턴의 행을 마지막 `token_usage_record`의 `turn_token_usage`로 바꾼다. 더하지 않으므로 여러 번 해도 같다. 팀이면 `root_turn_id`가 이 턴인 기록을 스레드와 턴마다 마지막 하나씩 골라 더한 값이다. 하나라도 읽지 못하면 바꾸지 않는다.
@@ -5503,13 +5509,16 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
   | `app-server`(잼). 확정 29,612, 누적 84,102에서 끊김 | 72,821 | 120,944 − 84,102 = 36,842 | 139,275 |
   | `exec`(잼). 확정 32,936, 누적 83,136에서 끊김 | 67,100 | 117,116 − 83,136 = 33,980 | 134,016 |
   | 두 번 끊김(계산). 첫째 줄의 다음 턴도 누적 102,506에서 끊김 | 72,821, 36,842 | 누적 122,506 − 102,506 = 20,000 | 159,275 |
-  | 팀(계산, `[미확인]`). 리더 72,821. 새 팀원의 두 턴은 30,000과 12,000이고 누적은 38,000 | 114,821 | 팀원 50,000 − 38,000 = 12,000 | 126,821 |
+  | 팀(계산). 리더 72,821. 새 팀원의 두 턴은 30,000과 12,000이고 누적은 38,000 | 114,821 | 팀원 50,000 − 38,000 = 12,000 | 126,821 |
 
-  잰 두 줄의 합계는 기록의 응답을 모두 더한 값과 같다. 팀원 스레드의 기록은 아직 재지 않았다.
+  잰 두 줄의 합계는 기록의 응답을 모두 더한 값과 같다. 팀원 스레드의 `token_usage_record`도 뜻이 같다(잼, `#4988`): `root_turn_id`는 리더의 턴이고 `turn_token_usage`는 그 팀원 턴의 누적이다(17,730 → 35,564).
+- **다시 시도.** 이어 하려던 스레드가 없어서 새 스레드로 바뀌면, 도는 값이든 확정값이든 새 스레드로 세고 0에서 시작한다. 시도를 다른 턴 ID로 옮길 때는 행, `usage_open_turn`, `codex_cum`의 턴 ID를 한 트랜잭션에서 함께 옮긴다.
 - **되풀이와 팀원.** 같은 턴을 같은 값으로 다시 확정하면 늘어난 만큼이 0이다. 그래도 `provisional`은 0으로 바꾼다. 단, 아래 "옛 기록"처럼 기준 없이 이어 한 턴은 몇 번을 확정해도 `1`로 둔다. 팀원 스레드는 기준이 따로이고 늘어난 만큼만 한 행에 모인다.
-- **순서.** 늦게 온 작은 값은 다시 센 것과 가를 수 없다. 그래서 한 대화의 기록은 읽은 순서대로, 앞 기록이 끝난 뒤에 적는다. 확정은 남은 도는 값 기록을 기다린다. 지금도 출력은 한 곳에서 차례로 읽고(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3432`), 저장을 기다린 뒤 다음으로 가고(`server-rs/crates/af-desk-server/src/session_runner.rs:14728`), 앞 프로세스를 확인한 뒤 새로 띄운다(`server-rs/crates/af-desk-server/src/session_runner.rs:9632`).
+- **순서.** 한 대화의 기록은 읽은 순서대로, 앞 기록이 끝난 뒤에 적는다. 확정은 남은 도는 값 기록을 기다린다(`server-rs/crates/af-desk-server/src/session_runner.rs:10119`). 출력은 한 곳에서 차례로 읽고(`server-rs/crates/af-desk-server/src/providers/drivers.rs:3670`), 앞 프로세스를 확인한 뒤 새로 띄운다(`server-rs/crates/af-desk-server/src/session_runner.rs:9770`).
 - **한계.** 0부터 다시 센 값이 처음 적을 때 이미 `확정 누적` 이상이면 가를 수 없어 적게 센다. 끊긴 몫이 이어지지 않은 값이 처음 적을 때 이미 `마지막으로 본 누적` 이상일 때도 같다. 지금 코드에도 있는 한계다.
-- **옛 기록.** 같은 Codex 스레드의 `codex_cum` 기록만 기준으로 쓴다. 두 값은 옛 기록의 `last`에서 시작한다. `usage_ledger`의 앞 행으로 대신하는 조회(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:282`)는 쓰지 않는다. 그 표의 `thread_id`는 우리 대화의 스레드이고(`server-rs/crates/af-desk-server/src/session_runner.rs:9103`) 값은 턴의 몫이라 누적값인지 확인할 수 없다. 기준이 없으면 0에서 시작한다. 새로 연 스레드와 새 팀원 스레드는 이것이 정확하다. 이어 한 스레드면 실제보다 많게 셀 수 있으므로 그 턴은 확정한 뒤에도 `provisional = 1`로 두어 `usageComplete: false`로 보인다.
+- **옛 기록.** 같은 Codex 스레드의 `codex_cum` 기록만 기준으로 쓴다. `확정 누적`이 없는 옛 기록은 두 값을 `last`에서 시작한다. `usage_ledger`의 앞 행으로 대신하지 않는다. 그 표의 `thread_id`는 우리 대화의 스레드이고 값은 턴의 몫이라 누적값인지 확인할 수 없다. 기준이 없으면 0에서 시작한다. 새로 연 스레드와 새 팀원 스레드는 이것이 정확하다. 이어 한 스레드면 실제보다 많게 셀 수 있으므로 그 턴은 몇 번을 확정해도 `provisional = 1`이고 `usageComplete: false`다. 이때 `codex_cum` 값에 `"baseline": "missing"`과 그 턴의 `missingTurnId`를 남긴다. 다음 턴을 확정해도 `"missing"`은 지우지 않는다. 다음 턴의 행은 늘어난 만큼이 정확하므로 `provisional = 0`이다. 상한 안내가 `옛 대화라 실제보다 많게 셌을 수 있다`를 말하는 근거는 이 값이다(`#4990`).
+- **스레드 ID를 읽지 못한 턴.** `codex_cum`을 읽지도 쓰지도 않고, 우리 대화의 스레드 ID로 대신하지 않는다. 받은 값을 그 턴의 값으로 적고 `provisional = 1`로 둔다. 누적이 아닌 값(`is_cumulative = false`)은 위 네 규칙으로 견주지 않고 그 턴의 값으로 적으며 `provisional = 1`로 둔다. 스레드 ID를 알면 `마지막으로 본 누적`만 그만큼 앞으로 옮긴다. 다음 누적값에 그 몫이 들어 있어서, 옮기지 않으면 두 번 센다.
+- **한계.** 팀원이 띄운 하위 팀원의 스레드는 기록에서 보이지 않아 세지 않는다.
 
 같은 이름의 칸도 CLI마다 뜻이 다르다. 저장하기 전에 아래 표로 한 번만 맞춘다. 상한, 카드, 비용은 맞춘 값만 쓴다. 맞춘 뒤의 뜻은 하나다: 새 입력에는 캐시가 없고, 출력에는 생각 토큰이 들어 있다.
 
@@ -5517,8 +5526,8 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 |---|---|---|---|---|
 | `agy` | `result.usage`(리더만)에 팀원 `transcript.jsonl`을 더함 | 캐시가 없음 | 출력 안 | 생각 토큰을 더하지 않는다(`server-rs/crates/af-policy/src/providers.rs:266`, `#4953`) |
 | Claude | 답마다 오는 `model_usage_since_last_result`를 더함(`#4944`) | 캐시가 없음 | 출력 안 | CLI가 차이를 보내므로 앞 값을 빼지 않는다 |
-| Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:335`) |
-| Grok ACP | `_meta.usage`. 팀원을 띄운 턴은 닫기 전에 `_x.ai/session/usage`로 리더, 팀원, 후속 답의 합을 다시 읽음(`#4946`). 불완전할 때는 아래 "상한" 4 | 캐시가 들어 있음 | 출력 안 | 입력에서 `cachedReadTokens`를 뺀다 |
+| Codex | 리더와 팀원의 `token_count`를 더함. `app-server`는 스레드별 누적 | 캐시가 들어 있음 | 출력 안 | 입력에서 캐시를 뺀다. 누적값의 차이는 DB에서 한 번만 낸다(`server-rs/crates/af-desk-db-usage/src/write_usage.rs:480`) |
+| Grok ACP | `_meta.usage`. 팀원을 띄운 턴은 닫기 전에 `_x.ai/session/usage`로 리더, 팀원, 후속 답의 합을 다시 읽음(`#4946`). 불완전할 때는 아래 "상한" 4. 값은 프로세스마다 0부터 세므로 이은 대화에서 앞 값을 빼지 않는다(잼) | 캐시가 들어 있음 | 출력 안 | 입력에서 `cachedReadTokens`를 뺀다 |
 
 **상한.** 팀 키 하나에 환산 100만 토큰이다. 환산은 새 입력 + 캐시 쓰기 + 출력 + 캐시 읽기 ÷ 10이다. 10이라는 비율과 100만은 한곳의 설정값이다. 비율은 제공자마다 다를 수 있다.
 
@@ -6831,3 +6840,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §26.2에 예정 시각에서 10분 넘게 지난 봇 워크플로 예약 회차를 실행하지 않고 건너뛰는 규칙(정확히 10분 늦은 회차는 실행, 루틴 `missedPolicy`·자동화 `catchUpMissed` 미적용)을 더했다. | 빈 커서나 지연된 확인에서 지난 예약이 뒤늦게 실행되는 일을 막기로 소유자가 정했다(2027-01-02, `#5216`). | `af-desk-server` |
+
+### 2027-01-02 · 팀원까지 합친 사용량, 도는 값과 확정값 (#4988)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `usage_ledger.provisional`과 `GET /api/usage/sessions/:sessionId`의 `usageComplete`를 더했다(§20.2, §51). 모르는 앱의 동작은 바뀌지 않는다. | 정확하지 않은 합계를 정확한 값처럼 보였다. | `af-desk-db`, `af-desk-db-usage`, `af-desk-db-sessions`, `@codeden/contracts`, `@codeden/web` |
+| 2 | §54.10에 팀원 몫을 합치는 곳, Claude의 리더 몫과 팀원 몫을 가르는 법, 끊긴 턴을 되찾는 표시와 한계를 적었다. | `agy`와 Codex의 팀원 몫이 빠졌고, 끊긴 턴의 사용량은 이어 해도 오지 않는다. | `af-desk-server`(`af-desk-providers`, `af-desk-sessions`) |
+| 3 | §54.10의 Codex 누적 규칙에 늦은 값을 버리는 칸과 가르는 기준을 더했다. 스레드 ID를 읽지 못한 턴의 규칙을 적었다. | 늦은 작은 값을 다시 센 것으로 보면 같은 사용량을 두 번 센다. | `af-desk-db-usage` |
+| 4 | Codex 팀원 기록과 Grok `_x.ai/session/usage`의 `[미확인]`을 잰 값으로 바꿨다. | 모델을 부르지 않고 확인했다. | 문서만 |

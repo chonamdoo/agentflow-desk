@@ -32,6 +32,7 @@ mod stream_tool_calls;
 pub mod synthetic;
 pub mod team_records;
 pub(crate) mod team_results;
+pub mod team_usage;
 pub mod tool_calls;
 
 pub use feature_flags::{
@@ -1098,6 +1099,22 @@ impl ProviderError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSession {
+    pub id: String,
+    pub record_root: Option<PathBuf>,
+}
+
+impl ProviderSession {
+    pub fn named(id: Option<&Value>) -> Option<Self> {
+        let id = id?.as_str()?.trim();
+        (!id.is_empty()).then(|| Self {
+            id: id.to_string(),
+            record_root: None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TurnExecutionEvidence {
     pub resume_requested: bool,
@@ -1107,6 +1124,7 @@ pub struct TurnExecutionEvidence {
     pub permission_requests: u64,
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
+    pub provider_session: Option<ProviderSession>,
     pub readonly_mcp_calls: Vec<crate::mcp_http::ReadOnlyMcpCallRecord>,
     pub claude_permission: crate::providers::claude::ClaudePermissionObservation,
 }

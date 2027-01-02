@@ -3,7 +3,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset};
+use af_desk_db::TokenCells;
+use af_desk_db::write_usage::RecoveredUsage;
+use chrono::{DateTime, FixedOffset, Timelike};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -12,8 +14,10 @@ use super::live_progress::{
 };
 use super::team_records::{
     RecordBases, RecordCursor, RecordDigest, RecordError, RecordRange, RecordSummary, RecordedEnd,
-    TeamRecordRef, TeamRecordSpec, TeamSpec, open_record,
+    TeamRecordRef, TeamRecordSpec, TeamSpec, open_record, read_whole_record, recorded_at,
 };
+use super::team_usage::{CutTurn, MemberUsage, TeamShare};
+use crate::cli_turn_types::UsagePrecision;
 
 pub const UNSHIP_TRIGGER: &str = "Remove agy_team.rs, its TeamSpec in the agy descriptor and the TeamWatch calls in agy_acp.rs once agy acp sends each teammate's start, end and tokens itself (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
 
@@ -37,6 +41,8 @@ pub const TEAM: TeamSpec = TeamSpec {
     records: Some(TeamRecordSpec {
         locate,
         digest: || Box::new(AgyTeammate::default()),
+        share: TeamShare::AddedToLeader,
+        recover: Some(recover),
     }),
 };
 
@@ -91,13 +97,69 @@ pub struct AgyTeammate {
     activity: Activity,
     last_request: LastRequest,
     last_at: Option<DateTime<FixedOffset>>,
-    tokens: Option<u64>,
+    spent: Option<TokenCells>,
     tool_uses: Option<u64>,
     model: Option<String>,
     text: Option<String>,
 }
 
+fn answer_usage(record: &Value) -> Option<TokenCells> {
+    if record["type"] != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let count = |key: &str| record[key].as_i64().map(|tokens| tokens.max(0));
+    let (input, cached, output) = (
+        count("input_tokens"),
+        count("cache_read_tokens"),
+        count("output_tokens"),
+    );
+    input.or(cached).or(output)?;
+    Some(TokenCells {
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+        cache_read_tokens: cached.unwrap_or(0),
+        ..TokenCells::default()
+    })
+}
+
+fn recover(turn: &CutTurn) -> Option<RecoveredUsage> {
+    uuid::Uuid::parse_str(&turn.lead).ok()?;
+    let from = turn.started_at.with_nanosecond(0)?;
+    let mut asked = false;
+    let mut spent = TokenCells::default();
+    read_whole_record(
+        &turn.root,
+        &transcript_path(&turn.root, &turn.lead),
+        |record| {
+            asked |=
+                record["type"] == "USER_INPUT" && recorded_at(record).is_some_and(|at| at >= from);
+            if asked && let Some(cells) = answer_usage(record) {
+                spent = spent.plus(cells);
+            }
+        },
+    )
+    .ok()?;
+    for mate in rostered(&turn.root, &turn.lead).unwrap_or_default() {
+        let _ = read_whole_record(
+            &turn.root,
+            &transcript_path(&turn.root, &mate.id),
+            |record| {
+                if recorded_at(record).is_some_and(|at| at >= from)
+                    && let Some(cells) = answer_usage(record)
+                {
+                    spent = spent.plus(cells);
+                }
+            },
+        );
+    }
+    Some(RecoveredUsage::AtLeast(spent))
+}
+
 impl AgyTeammate {
+    fn tokens(&self) -> Option<u64> {
+        u64::try_from(self.spent?.total()).ok()
+    }
+
     fn absorb_answer(&mut self, record: &Value) {
         let calls = record["tool_calls"]
             .as_array()
@@ -117,12 +179,8 @@ impl AgyTeammate {
             .as_str()
             .map(str::to_string)
             .or(self.model.take());
-        let spent: Vec<u64> = ["input_tokens", "cache_read_tokens", "output_tokens"]
-            .iter()
-            .filter_map(|key| record[*key].as_u64())
-            .collect();
-        if !spent.is_empty() {
-            self.tokens = Some(self.tokens.unwrap_or(0) + spent.iter().sum::<u64>());
+        if let Some(cells) = answer_usage(record) {
+            self.spent = Some(self.spent.unwrap_or_default().plus(cells));
         }
         self.tool_uses = Some(self.tool_uses.unwrap_or(0) + calls.len() as u64);
         self.last_request = if calls.iter().any(|call| call["name"] == "swarm_wait") {
@@ -178,7 +236,7 @@ impl RecordDigest for AgyTeammate {
     }
 
     fn start_turn(&mut self) {
-        self.tokens = None;
+        self.spent = None;
         self.tool_uses = None;
         self.text = None;
     }
@@ -188,10 +246,11 @@ impl RecordDigest for AgyTeammate {
             name: None,
             role: None,
             model: self.model.clone(),
-            tokens: self.tokens,
+            tokens: self.tokens(),
             duration_ms: None,
             text: self.text.as_deref().map(plain_report),
             end: RecordedEnd::NotSeen,
+            usage: self.spent,
         }
     }
 }
@@ -362,6 +421,13 @@ impl AgyTeam {
             })
     }
 
+    pub fn usage_precision(&self) -> UsagePrecision {
+        match self.roster {
+            Roster::Absent | Roster::Present => UsagePrecision::Exact,
+            Roster::Unreadable => UsagePrecision::Approximate,
+        }
+    }
+
     pub fn poll(&mut self, awaiting_approval: &HashSet<String>) {
         self.read();
         for (id, mate) in &mut self.mates {
@@ -456,47 +522,22 @@ impl AgyTeam {
     }
 
     fn read_roster(&mut self, attendance: Attendance) {
-        let path = self
-            .place
-            .root
-            .join(&self.place.lead)
-            .join(RECORDS_DIR)
-            .join("swarm")
-            .join("members.json");
-        let roster = match open_record(&self.place.root, &path) {
-            Ok(file) => af_skill_bundle::fs_no_follow::read_bounded(file, MAX_ROSTER_BYTES, &path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()),
+        let members = match rostered(&self.place.root, &self.place.lead) {
+            Ok(members) => members,
             Err(RecordError::Missing) => {
                 self.roster = Roster::Absent;
                 return;
             }
-            Err(RecordError::Unreadable) => None,
-        };
-        let Some(members) = roster.as_ref().and_then(|file| file["members"].as_object()) else {
-            self.roster = Roster::Unreadable;
-            return;
+            Err(RecordError::Unreadable) => {
+                self.roster = Roster::Unreadable;
+                return;
+            }
         };
         self.roster = Roster::Present;
-        for (name, entry) in members {
-            let Some(id) = entry["conversation_id"]
-                .as_str()
-                .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-            else {
-                continue;
-            };
-            let role = entry["role"].as_str().unwrap_or("worker");
-            if role == LEADER_ROLE || id == self.place.lead {
-                continue;
-            }
-            let model = ["applied_model", "model"]
-                .iter()
-                .find_map(|key| entry[*key].as_str())
-                .filter(|model| !model.is_empty())
-                .map(str::to_string);
-            let mate = self.mates.entry(id.to_string()).or_insert_with(|| Mate {
-                name: name.clone(),
-                role: role.to_string(),
+        for member in members {
+            let mate = self.mates.entry(member.id).or_insert_with(|| Mate {
+                name: member.name,
+                role: member.role,
                 model: None,
                 start: 0,
                 cursor: RecordCursor::default(),
@@ -505,9 +546,51 @@ impl AgyTeam {
                 attendance,
                 shown: None,
             });
-            mate.model = model.or(mate.model.take());
+            mate.model = member.model.or(mate.model.take());
         }
     }
+}
+
+struct Rostered {
+    id: String,
+    name: String,
+    role: String,
+    model: Option<String>,
+}
+
+fn rostered(root: &Path, lead: &str) -> Result<Vec<Rostered>, RecordError> {
+    let path = root
+        .join(lead)
+        .join(RECORDS_DIR)
+        .join("swarm")
+        .join("members.json");
+    let file = open_record(root, &path)?;
+    let roster: Value = af_skill_bundle::fs_no_follow::read_bounded(file, MAX_ROSTER_BYTES, &path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or(RecordError::Unreadable)?;
+    let members = roster["members"]
+        .as_object()
+        .ok_or(RecordError::Unreadable)?;
+    Ok(members
+        .iter()
+        .filter_map(|(name, entry)| {
+            let id = entry["conversation_id"]
+                .as_str()
+                .filter(|id| uuid::Uuid::parse_str(id).is_ok() && *id != lead)?;
+            let role = entry["role"].as_str().unwrap_or("worker");
+            let model = ["applied_model", "model"]
+                .iter()
+                .find_map(|key| entry[*key].as_str())
+                .filter(|model| !model.is_empty());
+            (role != LEADER_ROLE).then(|| Rostered {
+                id: id.to_string(),
+                name: name.clone(),
+                role: role.to_string(),
+                model: model.map(str::to_string),
+            })
+        })
+        .collect())
 }
 
 fn is_counted(role: &str) -> bool {
@@ -524,7 +607,7 @@ impl Mate {
             return;
         }
         let stats = NormalizedSubagentStats {
-            total_tokens: self.record.tokens,
+            total_tokens: self.record.tokens(),
             tool_uses: self.record.tool_uses,
             duration_ms: None,
         };
@@ -547,6 +630,10 @@ impl Mate {
                 lead: Some(place.lead.clone()),
                 record_id: None,
                 record: place.record_of(id, turn),
+                usage: match self.reading {
+                    Reading::Good => MemberUsage::Read(self.record.spent.unwrap_or_default()),
+                    Reading::Lost => MemberUsage::Unread,
+                },
             }),
         };
         if self.shown.as_ref() != Some(&event) {

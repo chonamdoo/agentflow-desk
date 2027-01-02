@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use af_desk_db::{ThreadTotal, TokenCells};
 use serde_json::Value;
 
 pub use crate::turn_files::FileEvidence;
@@ -50,16 +51,50 @@ pub struct CliCacheMetrics {
     pub(crate) seen_message_ids: HashSet<String>,
     pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
     pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
-    pub(crate) counted_result_usage: Option<CountedResultUsage>,
+    pub(crate) counted_result_usage: Option<TokenCells>,
+    pub(crate) stream_usage: StreamUsage,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct CountedResultUsage {
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub cache_write_1h_tokens: i64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamSpeaker {
+    Leader,
+    Teammate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct StreamUsage {
+    messages: std::collections::HashMap<String, TokenCells>,
+    leader: TokenCells,
+    since_last_result: TokenCells,
+}
+
+impl StreamUsage {
+    pub fn count(&mut self, speaker: StreamSpeaker, message_id: Option<&str>, cells: TokenCells) {
+        let grown = match message_id {
+            Some(id) => {
+                let seen = self.messages.entry(id.to_string()).or_default();
+                let before = std::mem::replace(seen, seen.max_each(cells));
+                seen.minus(before)
+            }
+            None => cells,
+        };
+        self.since_last_result = self.since_last_result.plus(grown);
+        if speaker == StreamSpeaker::Leader {
+            self.leader = self.leader.plus(grown);
+        }
+    }
+
+    pub fn close_result(&mut self) {
+        self.since_last_result = TokenCells::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TeamCells {
+    #[default]
+    NoTeam,
+    Added(TokenCells),
+    Threads(Vec<ThreadTotal>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,9 +127,75 @@ pub struct CliUsageSnapshot {
     pub session_cost_total: Option<SessionCostTotal>,
     pub usage_observed: bool,
     pub cache_metrics: Option<Box<CliCacheMetrics>>,
+    pub team: TeamCells,
+    pub precision: UsagePrecision,
+    pub report: UsageReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageReport {
+    #[default]
+    SoFar,
+    Final,
 }
 
 impl CliUsageSnapshot {
+    pub fn cut_off(mut self) -> Self {
+        self.report = UsageReport::SoFar;
+        self
+    }
+
+    pub fn cells(&self) -> TokenCells {
+        TokenCells {
+            input_tokens: self.input_tokens.max(0),
+            output_tokens: self.output_tokens.max(0),
+            cache_read_tokens: self.cache_read_tokens.max(0),
+            cache_write_tokens: self.cache_write_tokens.max(0),
+            cache_write_1h_tokens: self.cache_write_1h_tokens().unwrap_or(0).max(0),
+            reasoning_tokens: self.reasoning_tokens.max(0),
+        }
+    }
+
+    pub fn set_cells(&mut self, cells: TokenCells) {
+        self.input_tokens = cells.input_tokens;
+        self.output_tokens = cells.output_tokens;
+        self.cache_read_tokens = cells.cache_read_tokens;
+        self.cache_write_tokens = cells.cache_write_tokens;
+        self.reasoning_tokens = cells.reasoning_tokens;
+        if let Some(metrics) = self.cache_metrics.as_deref_mut()
+            && metrics.cache_write_1h_tokens.is_some()
+        {
+            metrics.cache_write_1h_tokens = Some(cells.cache_write_1h_tokens);
+            metrics.cache_write_5m_tokens =
+                Some((cells.cache_write_tokens - cells.cache_write_1h_tokens).max(0));
+        }
+        self.usage_observed = true;
+    }
+
+    pub fn cells_with_team(&self) -> TokenCells {
+        match &self.team {
+            TeamCells::NoTeam => self.cells(),
+            TeamCells::Added(team) => self.cells().plus(*team),
+            TeamCells::Threads(threads) => threads
+                .iter()
+                .fold(self.cells(), |sum, thread| sum.plus(thread.total)),
+        }
+    }
+
+    pub(crate) fn cells_seen_in_stream(&self) -> TokenCells {
+        let metrics = self.cache_metrics.as_deref();
+        match metrics.filter(|metrics| metrics.counted_result_usage.is_some()) {
+            Some(metrics) => self.cells().plus(metrics.stream_usage.since_last_result),
+            None => self.cells(),
+        }
+    }
+
+    pub(crate) fn leader_cells_in_stream(&self) -> TokenCells {
+        self.cache_metrics
+            .as_deref()
+            .map_or_else(TokenCells::default, |metrics| metrics.stream_usage.leader)
+    }
+
     pub fn cache_metrics_mut(&mut self) -> &mut CliCacheMetrics {
         self.cache_metrics
             .get_or_insert_with(|| Box::new(CliCacheMetrics::default()))
@@ -203,10 +304,20 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UsagePrecision {
+    #[default]
     Exact,
     Approximate,
+}
+
+impl UsagePrecision {
+    pub const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Exact, Self::Exact) => Self::Exact,
+            _ => Self::Approximate,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

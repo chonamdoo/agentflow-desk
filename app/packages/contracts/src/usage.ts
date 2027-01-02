@@ -435,6 +435,7 @@ export const SessionUsage = z.object({
     .union([z.array(TurnUsage), z.int().nonnegative()])
     .transform((value) => (Array.isArray(value) ? value : [])),
   subagents: z.array(SubagentCost).default([]),
+  usageComplete: z.boolean().optional(),
   latestTurnContextTokens: z.int().nonnegative().optional(),
   contextUsage: SessionContextUsage.optional(),
   completionChecks: SessionCheckUsage.optional(),

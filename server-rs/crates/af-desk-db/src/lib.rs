@@ -441,7 +441,7 @@ pub use write_sessions::{
 };
 pub use write_usage::{
     RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
-    UsageInitiatorKind,
+    ThreadOrigin, ThreadTotal, TokenCells, UsageInitiatorKind, UsageStage,
 };
 
 #[cfg(test)]

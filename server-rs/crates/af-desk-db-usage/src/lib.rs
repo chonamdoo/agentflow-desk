@@ -42,7 +42,8 @@ pub use multi_account::{
 };
 pub use write_usage::{
     CodexCumulativeContext, RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput,
-    SessionUsageAttribution, UsageInitiatorKind, WriteUsageExt, normalize_ledger_provider,
-    parse_rfc3339_millis, record_turn_usage_and_limits_scoped_with_source_on_conn,
+    RecoveredUsage, SessionUsageAttribution, ThreadOrigin, ThreadTotal, TokenCells,
+    UsageInitiatorKind, UsageStage, WriteUsageExt, normalize_ledger_provider, parse_rfc3339_millis,
+    record_turn_usage_and_limits_scoped_with_source_on_conn,
     record_turn_usage_and_limits_with_source_on_conn, record_turn_usage_on_conn,
 };

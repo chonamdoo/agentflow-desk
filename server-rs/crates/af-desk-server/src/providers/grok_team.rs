@@ -6,6 +6,7 @@ use super::claude_team::answer_text;
 use super::team_records::{
     RecordDigest, RecordSummary, TeamRecordSpec, TeamSpec, child_dirs, is_record_id,
 };
+use super::team_usage::TeamShare;
 
 pub const UNSHIP_TRIGGER: &str = "Remove grok_team.rs and its TeamSpec in the grok descriptor once Grok reports teammate usage while a teammate runs and serves the full teammate answer over ACP (ADR-0041 §7.4). After removal the behavior must equal AFDESK_B_OFF=1.";
 
@@ -14,6 +15,8 @@ pub const TEAM: TeamSpec = TeamSpec {
     records: Some(TeamRecordSpec {
         locate,
         digest: || Box::new(GrokTeammate::default()),
+        share: TeamShare::InLeaderResult,
+        recover: None,
     }),
 };
 

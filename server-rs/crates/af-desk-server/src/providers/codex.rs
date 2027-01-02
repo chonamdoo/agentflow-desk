@@ -16,6 +16,7 @@ use crate::cli_output::{
 };
 use crate::cli_turn_types::{
     CliRateLimitWindow, CliUsageSnapshot, ParsedCliOutput, ToolProfile, TurnPermissionPolicy,
+    UsageReport,
 };
 use crate::mcp_http::READONLY_BRIEF_TOKEN_ENV_VAR;
 use crate::model_discovery::{
@@ -2198,6 +2199,7 @@ pub fn ingest_codex_value(
                 CodexUsageApply::Applied => {
                     *saw_turn_completed = true;
                     snapshot.is_cumulative = true;
+                    snapshot.report = UsageReport::Final;
                 }
                 CodexUsageApply::RetainedExisting => {
                     *saw_turn_completed = true;

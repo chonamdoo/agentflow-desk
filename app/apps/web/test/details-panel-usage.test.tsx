@@ -203,7 +203,7 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
 
   it("never displays another conversation's reading or reuses its context on an empty response", async () => {
     const a = observedUsage();
-    const b = { ...a, sessionId: "s-other", contextUsage: undefined };
+    const b = { ...a, sessionId: "s-other", contextUsage: undefined, usageComplete: false };
     const read = vi.spyOn(mockUsageApi, "session").mockResolvedValue(a);
     const { queryClient } = renderWithClient(
       <CompactionSwitchHarness sessionA={session()} sessionB={session({ id: b.sessionId })} />,
@@ -211,6 +211,7 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
       { withRouter: true },
     );
     await contextWindow("150K / 200K tokens · 75%");
+    expect(screen.getByTestId("details-total-tokens").textContent).toBe("150k tok · 2 turns");
     fireEvent.click(screen.getByTestId("switch-to-b"));
     const queryKey = usageKeys.session(b.sessionId);
     await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("error"));
@@ -219,6 +220,7 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
     read.mockResolvedValue(b);
     await act(() => queryClient.refetchQueries({ queryKey }));
     await screen.findByTestId("details-cost");
+    expect(screen.getByTestId("details-total-tokens").textContent).toBe("~150k tok · 2 turns");
     expect(screen.getByTestId("context-window-reading").textContent).toBe("—");
     expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
     fireEvent.click(screen.getByTestId("switch-to-a"));
