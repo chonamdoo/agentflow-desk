@@ -9,6 +9,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
+import { providerTabs } from "@/components/composer/model-picker/logic";
 import {
   hopToHandoffStep,
   parseContextHandoffNoticeData,
@@ -19,11 +20,13 @@ import {
   handleSessionAgentsWsUpdate,
   isSessionAgentsUnobserved,
   reconcileSessionAgentsRevision,
+  SessionAgentsApiError,
   sessionAgentsKey,
 } from "@/components/workbench/session-agents-api";
 import {
   agentReasonLabel,
   canNavigateAgentTarget,
+  executeSessionAgentsLoadMore,
   navigateAgentTarget,
 } from "@/components/workbench/session-agents-panel";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -314,11 +317,144 @@ describe("PM work tasks contracts", () => {
     expect(secondFocus.focusedWorkTask?.seq).toBeGreaterThan(firstSeq);
     useLayoutStore.getState().openRightTab("agents", "s-pm");
     expect(useLayoutStore.getState().focusedWorkTask).toBeNull();
+
+    let loadMoreActive = true;
+    let staleRefetchCount = 0;
+    let rejectStale: ((reason?: unknown) => void) | undefined;
+    const staleWhileDisabling = executeSessionAgentsLoadMore({
+      sessionId: "s-pm",
+      scope: "active",
+      cursor: "cur-1",
+      expectedRevision: "rev-1",
+      isActive: () => loadMoreActive,
+      fetchPage: () =>
+        new Promise((_resolve, reject) => {
+          rejectStale = reject;
+        }),
+      refetchFirstPage: async () => {
+        staleRefetchCount += 1;
+        return { revision: "rev-2" };
+      },
+    });
+    loadMoreActive = false;
+    rejectStale?.(new SessionAgentsApiError(409, "agents_cursor_stale", "stale"));
+    expect(await staleWhileDisabling).toEqual({ kind: "aborted" });
+    expect(staleRefetchCount).toBe(0);
+
+    loadMoreActive = true;
+    let resolveNullPage: ((val: null) => void) | undefined;
+    const nullWhileDisabling = executeSessionAgentsLoadMore({
+      sessionId: "s-pm",
+      scope: "active",
+      cursor: "cur-2",
+      expectedRevision: "rev-1",
+      isActive: () => loadMoreActive,
+      fetchPage: () =>
+        new Promise((resolve) => {
+          resolveNullPage = resolve;
+        }),
+      refetchFirstPage: async () => {
+        staleRefetchCount += 1;
+        return { revision: "rev-2" };
+      },
+    });
+    loadMoreActive = false;
+    resolveNullPage?.(null);
+    expect(await nullWhileDisabling).toEqual({ kind: "aborted" });
+    expect(staleRefetchCount).toBe(0);
+
+    const staleWhileActive = await executeSessionAgentsLoadMore({
+      sessionId: "s-pm",
+      scope: "active",
+      cursor: "cur-3",
+      expectedRevision: "rev-1",
+      isActive: () => true,
+      fetchPage: async () => {
+        throw new SessionAgentsApiError(409, "agents_cursor_stale", "stale");
+      },
+      refetchFirstPage: async () => {
+        staleRefetchCount += 1;
+        return { revision: "rev-2" };
+      },
+    });
+    expect(staleWhileActive).toEqual({ kind: "stale_reloaded", revision: "rev-2" });
+    expect(staleRefetchCount).toBe(1);
+
+    const mappedReasonCodes = [
+      "superseded",
+      "turn",
+      "approval",
+      "usage_limit",
+      "declined",
+      "question",
+      "result",
+      "dependency",
+      "slot",
+      "host_hold",
+      "turn_failed",
+      "start_unknown",
+      "estop",
+      "user",
+      "server_restarted",
+      "turn_interrupted",
+      "no_result",
+      "run_needs_you",
+      "run_blocked",
+      "start_failed",
+      "run_failed",
+      "cancelled",
+      "send",
+      "send_check",
+      "provider_mcp_unsupported",
+      "worker_permission",
+      "worker_not_attached",
+      "provider_disabled",
+      "unknown_provider",
+      "unsupported_af_coding_provider",
+      "provider_not_selected",
+      "withdrawn",
+    ] as const;
+    for (const code of mappedReasonCodes) {
+      const koLabel = agentReasonLabel(code, "ko");
+      const enLabel = agentReasonLabel(code, "en");
+      expect(koLabel, code).toBeTruthy();
+      expect(koLabel, code).not.toBe("확인 필요");
+      expect(enLabel, code).toBeTruthy();
+      expect(enLabel, code).not.toBe("Needs review");
+    }
     expect(agentReasonLabel("estop", "ko")).toBe("긴급 중지");
     expect(agentReasonLabel("no_result", "ko")).toBe("제출된 결과 없음");
     expect(agentReasonLabel("worker_not_attached", "ko")).toBe("작업자 연결 끊김");
+    expect(agentReasonLabel("withdrawn", "ko")).toBe("철회됨");
     expect(agentReasonLabel("future_unknown_code", "ko")).toBe("확인 필요");
     expect(agentReasonLabel("future_unknown_code", "en")).toBe("Needs review");
+
+    const pickerProviders = [
+      {
+        id: "claude",
+        displayName: "Claude",
+        enabled: true,
+        models: [],
+        capabilities: { liveAutonomy: false, planMode: false },
+      },
+      {
+        id: "codex",
+        displayName: "Codex",
+        enabled: true,
+        models: [],
+        capabilities: { liveAutonomy: false, planMode: false },
+      },
+    ] as unknown as Parameters<typeof providerTabs>[0];
+    const inThreadTabs = providerTabs(pickerProviders, undefined, "claude", {
+      handoff: { blocked: null, lasting: false, inThread: true },
+    });
+    const codexTab = inThreadTabs.find((tab) => tab.kind === "provider" && tab.id === "codex");
+    expect(codexTab?.kind).toBe("provider");
+    if (codexTab?.kind === "provider") {
+      expect(codexTab.handoff).toBe("ready");
+      expect(codexTab.lockedReason).toMatch(/Codex로 컨텍스트 인계|Hand off context to Codex/);
+      expect(codexTab.lockedReason).not.toMatch(/새 Codex 대화|new Codex session/);
+    }
   });
 
   it("hides work_task sessions from activeSessions and maps contract statuses and unknown states/reasons", () => {

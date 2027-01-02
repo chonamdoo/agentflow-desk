@@ -519,7 +519,12 @@ export function ThreadHeader({
                 <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
                   {t("thread.handoff")}
                   <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-                    {actions.handoffBlocked ?? t("thread.handoffHint")}
+                    {actions.handoffBlocked ??
+                      t(
+                        actions.handoffForkSupported
+                          ? "thread.handoffHint"
+                          : "thread.handoffInThreadHint",
+                      )}
                   </span>
                 </span>
               </DropdownMenuItem>

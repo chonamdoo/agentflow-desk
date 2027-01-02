@@ -1305,7 +1305,9 @@ export const enPages = {
   "thread.forkSession": "Fork session",
   "thread.forkHint": "Try another approach in a new worktree",
   "thread.handoff": "Hand off…",
-  "thread.handoffHint": "Continue in a new session, on any provider",
+  "thread.handoffHint":
+    "Continue in this conversation or fork into a new session on another provider",
+  "thread.handoffInThreadHint": "Switch provider, model, or account inside this conversation",
   "thread.review": "Review with another agent…",
   "thread.reviewHint": "A read-only second opinion on its changes",
   "thread.makeAutomation": "Make an automation…",

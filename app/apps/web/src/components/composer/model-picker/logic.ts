@@ -478,6 +478,7 @@ export interface HandoffState {
    * tiles say the handoff can't be done, not that it is unavailable for now.
    */
   lasting?: boolean;
+  inThread?: boolean;
 }
 
 /** Why a provider is locked in this session, and whether a handoff to it is offered. */
@@ -502,7 +503,13 @@ function lockedTab(
   }
   if (!handoff.blocked) {
     return {
-      lockedReason: isKo ? `새 ${name} 대화에서 이어하기` : `Continue in a new ${name} session`,
+      lockedReason: handoff.inThread
+        ? isKo
+          ? `${name}로 컨텍스트 인계`
+          : `Hand off context to ${name}`
+        : isKo
+          ? `새 ${name} 대화에서 이어하기`
+          : `Continue in a new ${name} session`,
       handoff: "ready",
     };
   }
@@ -512,9 +519,13 @@ function lockedTab(
       ? isKo
         ? `${name} 프로바이더로 넘길 수 없어요: ${reason}. ${newSession}`
         : `Can't hand off to ${name}: ${reason}. ${newSession}`
-      : isKo
-        ? `새 ${name} 대화에서 이어하기. 지금은 사용할 수 없어요: ${reason}.`
-        : `Continue in a new ${name} session. Not available now: ${reason}.`,
+      : handoff.inThread
+        ? isKo
+          ? `${name}로 컨텍스트 인계. 지금은 사용할 수 없어요: ${reason}.`
+          : `Hand off context to ${name}. Not available now: ${reason}.`
+        : isKo
+          ? `새 ${name} 대화에서 이어하기. 지금은 사용할 수 없어요: ${reason}.`
+          : `Continue in a new ${name} session. Not available now: ${reason}.`,
     handoff: "blocked",
   };
 }

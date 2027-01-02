@@ -265,7 +265,9 @@ export const enShell = {
   "palette.archived": "Archived",
   "palette.forkSession": "Fork this session",
   "palette.handoffSession": "Hand off this session…",
-  "palette.handoffHint": "Continue in a new session, on any provider",
+  "palette.handoffHint":
+    "Continue in this conversation or fork into a new session on another provider",
+  "palette.handoffInThreadHint": "Switch provider, model, or account inside this conversation",
   "palette.reviewSession": "Review this session with another agent…",
   "palette.reviewHint": "A read-only second opinion on its changes",
   "palette.makeAutomation": "Make an automation from this session…",

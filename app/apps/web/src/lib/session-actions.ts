@@ -1302,6 +1302,7 @@ export function useSessionActions(session: Session) {
     fork: () => fork.fork(),
     /** Agent sessions can be handed off to any provider: show the Hand off action. */
     canHandoff: handoffState.canHandoff,
+    handoffForkSupported: handoffState.forkSupported,
     /** Why Hand off is disabled right now (null when it can run). */
     handoffBlocked: handoffState.entryBlocked,
     /** Open the handoff dialog, with `provider` chosen when given. */

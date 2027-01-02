@@ -180,6 +180,7 @@ export function SessionOptions({
             ? {
                 blocked: handoffState.entryBlocked,
                 lasting: false,
+                inThread: true,
                 onHandoff: (provider) => setHandoff({ sessionId: session.id, provider }),
               }
             : undefined

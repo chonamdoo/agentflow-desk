@@ -545,7 +545,15 @@ function ConnectedModelPicker({
   const tabs = providerTabs(providers, checks, lockedProvider, {
     favorites: true,
     blocked: roleBlock,
-    ...(handoff ? { handoff: { blocked: handoff.blocked, lasting: handoff.lasting } } : {}),
+    ...(handoff
+      ? {
+          handoff: {
+            blocked: handoff.blocked,
+            lasting: handoff.lasting,
+            inThread: handoff.inThread,
+          },
+        }
+      : {}),
     switchHint,
   });
   const openTabs = openProviderTabs(tabs);

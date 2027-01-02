@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { AlertCircle, ChevronRight, RefreshCw } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { Badge, Button, type DsStatusTone } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
@@ -67,6 +67,11 @@ const AGENT_REASON_LABELS: Record<string, { readonly ko: string; readonly en: st
   provider_mcp_unsupported: { ko: "도구 연결 미지원", en: "MCP unsupported" },
   worker_permission: { ko: "작업자 권한 필요", en: "Worker permission required" },
   worker_not_attached: { ko: "작업자 연결 끊김", en: "Worker not attached" },
+  provider_disabled: { ko: "프로바이더 비활성화", en: "Provider disabled" },
+  unknown_provider: { ko: "알 수 없는 프로바이더", en: "Unknown provider" },
+  unsupported_af_coding_provider: { ko: "코딩 실행기 미지원", en: "Coding runner unsupported" },
+  provider_not_selected: { ko: "프로바이더 미선택", en: "Provider not selected" },
+  withdrawn: { ko: "철회됨", en: "Withdrawn" },
 };
 
 export function agentStatusMeta(status: string, locale: "ko" | "en") {
@@ -173,6 +178,77 @@ export function navigateAgentTarget(
   }
 }
 
+export type SessionAgentsLoadMoreOutcome =
+  | { readonly kind: "aborted" }
+  | { readonly kind: "capability_unavailable" }
+  | { readonly kind: "revision_changed" }
+  | {
+      readonly kind: "appended";
+      readonly items: readonly SessionAgentItem[];
+      readonly nextCursor: string | null;
+    }
+  | { readonly kind: "stale_reloaded"; readonly revision: string }
+  | { readonly kind: "invalid_cursor" }
+  | { readonly kind: "error"; readonly message: string };
+
+export async function executeSessionAgentsLoadMore(params: {
+  readonly sessionId: string;
+  readonly scope: SessionAgentScope;
+  readonly cursor: string;
+  readonly expectedRevision: string;
+  readonly signal?: AbortSignal;
+  readonly isActive: () => boolean;
+  readonly fetchPage: (
+    sessionId: string,
+    opts: {
+      readonly scope: SessionAgentScope;
+      readonly limit: number;
+      readonly cursor: string;
+    },
+    signal?: AbortSignal,
+  ) => Promise<SessionAgentsResponse | null>;
+  readonly refetchFirstPage: () => Promise<{ readonly revision?: string } | null | undefined>;
+}): Promise<SessionAgentsLoadMoreOutcome> {
+  if (!params.isActive() || params.signal?.aborted) {
+    return { kind: "aborted" };
+  }
+  try {
+    const next = await params.fetchPage(
+      params.sessionId,
+      { scope: params.scope, limit: PAGE_LIMIT, cursor: params.cursor },
+      params.signal,
+    );
+    if (!params.isActive() || params.signal?.aborted) {
+      return { kind: "aborted" };
+    }
+    if (!next) {
+      return { kind: "capability_unavailable" };
+    }
+    if (next.revision !== params.expectedRevision) {
+      return { kind: "revision_changed" };
+    }
+    return { kind: "appended", items: next.items, nextCursor: next.nextCursor };
+  } catch (error) {
+    if (!params.isActive() || params.signal?.aborted) {
+      return { kind: "aborted" };
+    }
+    if (error instanceof SessionAgentsApiError && error.code === "agents_cursor_stale") {
+      const refreshed = await params.refetchFirstPage();
+      if (!params.isActive() || params.signal?.aborted) {
+        return { kind: "aborted" };
+      }
+      return { kind: "stale_reloaded", revision: refreshed?.revision ?? "" };
+    }
+    if (error instanceof SessionAgentsApiError && error.code === "invalid_cursor") {
+      return { kind: "invalid_cursor" };
+    }
+    return {
+      kind: "error",
+      message: error instanceof Error ? error.message : "",
+    };
+  }
+}
+
 export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }) {
   const { lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
@@ -203,6 +279,24 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const enabled = Boolean(
     sessionId && agentsCapable && client.kind === "http" && !hostOriginExpired,
   );
+  const mountedRef = useRef(true);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const activeScopeKey = `${sessionId}:${scope}:${client.kind}`;
+  const activeScopeKeyRef = useRef(activeScopeKey);
+  activeScopeKeyRef.current = activeScopeKey;
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  if (!enabled && loadMoreAbortRef.current) {
+    loadMoreAbortRef.current.abort();
+    loadMoreAbortRef.current = null;
+  }
+  const rootRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+    if (!node) {
+      loadMoreAbortRef.current?.abort();
+      loadMoreAbortRef.current = null;
+    }
+  }, []);
 
   const firstPageQuery = useQuery({
     queryKey: sessionAgentsKey(sessionId, scope),
@@ -244,48 +338,76 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
   const nextCursor = activeExtra ? activeExtra.nextCursor : (data?.nextCursor ?? null);
 
   const handleLoadMore = useCallback(async () => {
-    if (!enabled || !nextCursor || loadingMore || !data) return;
+    if (
+      !enabledRef.current ||
+      useConnectionStore.getState().hostOriginExpired ||
+      !nextCursor ||
+      loadingMore ||
+      !data
+    ) {
+      return;
+    }
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    const expectedScopeKey = activeScopeKeyRef.current;
     const currentKey = `${sessionId}:${scope}:${data.revision}`;
+    const isStillActive = () =>
+      mountedRef.current &&
+      enabledRef.current &&
+      !useConnectionStore.getState().hostOriginExpired &&
+      activeScopeKeyRef.current === expectedScopeKey &&
+      loadMoreAbortRef.current === controller &&
+      !controller.signal.aborted;
     setLoadingMore(true);
     setCursorNotice(null);
     try {
-      const next = await fetchSessionAgents(sessionId, {
+      const outcome = await executeSessionAgentsLoadMore({
+        sessionId,
         scope,
-        limit: PAGE_LIMIT,
         cursor: nextCursor,
+        expectedRevision: data.revision,
+        signal: controller.signal,
+        isActive: isStillActive,
+        fetchPage: (sid, opts, signal) => fetchSessionAgents(sid, opts, undefined, signal),
+        refetchFirstPage: async () => (await firstPageQuery.refetch()).data,
       });
-      if (!next) {
+      if (!isStillActive() || outcome.kind === "aborted") {
+        return;
+      }
+      if (outcome.kind === "capability_unavailable") {
         setExtraPages(null);
         setCursorNotice(null);
         queryClient.setQueryData(sessionAgentsKey(sessionId, scope), null);
         void queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
         return;
       }
-      if (next.revision !== data.revision) {
+      if (outcome.kind === "revision_changed") {
         setExtraPages(null);
         await queryClient.invalidateQueries({ queryKey: sessionAgentsKey(sessionId) });
         return;
       }
-      setExtraPages((prev) => ({
-        key: currentKey,
-        items: [...(prev?.key === currentKey ? prev.items : []), ...next.items],
-        nextCursor: next.nextCursor,
-      }));
-    } catch (error) {
-      if (error instanceof SessionAgentsApiError && error.code === "agents_cursor_stale") {
+      if (outcome.kind === "appended") {
+        setExtraPages((prev) => ({
+          key: currentKey,
+          items: [...(prev?.key === currentKey ? prev.items : []), ...outcome.items],
+          nextCursor: outcome.nextCursor,
+        }));
+        return;
+      }
+      if (outcome.kind === "stale_reloaded") {
         setExtraPages(null);
-        if (!enabled) return;
-        const refreshed = await firstPageQuery.refetch();
-        const refreshedKey = `${sessionId}:${scope}:${refreshed.data?.revision ?? ""}`;
         setCursorNotice({
-          key: refreshedKey,
+          key: `${sessionId}:${scope}:${outcome.revision}`,
           tone: "info",
           text:
             locale === "ko"
               ? "목록이 바뀌어 처음부터 다시 불러왔어요."
               : "The list changed and was reloaded from the start.",
         });
-      } else if (error instanceof SessionAgentsApiError && error.code === "invalid_cursor") {
+        return;
+      }
+      if (outcome.kind === "invalid_cursor") {
         setExtraPages(null);
         setCursorNotice({
           key: currentKey,
@@ -295,32 +417,26 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
               ? "페이지 위치가 유효하지 않아 처음부터 다시 확인해 주세요."
               : "This page cursor is no longer valid. Reload to view the latest list.",
         });
-      } else {
-        setCursorNotice({
-          key: currentKey,
-          tone: "error",
-          text:
-            error instanceof Error
-              ? error.message
-              : locale === "ko"
-                ? "에이전트 목록을 더 불러오지 못했어요."
-                : "Could not load more agents.",
-        });
+        return;
       }
+      setCursorNotice({
+        key: currentKey,
+        tone: "error",
+        text:
+          outcome.message ||
+          (locale === "ko"
+            ? "에이전트 목록을 더 불러오지 못했어요."
+            : "Could not load more agents."),
+      });
     } finally {
-      setLoadingMore(false);
+      if (loadMoreAbortRef.current === controller) {
+        loadMoreAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setLoadingMore(false);
+      }
     }
-  }, [
-    data,
-    enabled,
-    firstPageQuery,
-    loadingMore,
-    locale,
-    nextCursor,
-    queryClient,
-    scope,
-    sessionId,
-  ]);
+  }, [data, firstPageQuery, loadingMore, locale, nextCursor, queryClient, scope, sessionId]);
 
   const handleOpenTarget = useCallback(
     (item: SessionAgentItem) => {
@@ -354,6 +470,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
 
   return (
     <div
+      ref={rootRef}
       data-panel-scroll="agents"
       data-testid="session-agents-panel"
       className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 scroll-thin"
@@ -370,6 +487,8 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             aria-selected={scope === "active"}
             data-testid="session-agents-scope-active"
             onClick={() => {
+              loadMoreAbortRef.current?.abort();
+              loadMoreAbortRef.current = null;
               setScope("active");
               setExtraPages(null);
               setCursorNotice(null);
@@ -392,6 +511,8 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             aria-selected={scope === "past"}
             data-testid="session-agents-scope-past"
             onClick={() => {
+              loadMoreAbortRef.current?.abort();
+              loadMoreAbortRef.current = null;
               setScope("past");
               setExtraPages(null);
               setCursorNotice(null);
@@ -415,7 +536,9 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
           size="xs"
           data-testid="session-agents-refresh"
           onClick={() => {
-            if (!enabled) return;
+            if (!enabledRef.current || useConnectionStore.getState().hostOriginExpired) return;
+            loadMoreAbortRef.current?.abort();
+            loadMoreAbortRef.current = null;
             setExtraPages(null);
             setCursorNotice(null);
             void firstPageQuery.refetch();
@@ -546,7 +669,7 @@ export function SessionAgentsPanel({ sessionId }: { readonly sessionId: string }
             size="xs"
             disabled={!enabled || firstPageQuery.isFetching}
             onClick={() => {
-              if (!enabled) return;
+              if (!enabledRef.current || useConnectionStore.getState().hostOriginExpired) return;
               void firstPageQuery.refetch();
             }}
           >
