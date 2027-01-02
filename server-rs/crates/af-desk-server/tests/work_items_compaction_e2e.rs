@@ -210,6 +210,9 @@ for arg in "$@"; do
     CAPTURE_NEXT=1
   fi
 done
+case " $* " in
+  *" --input-format stream-json "*) IFS= read -r PROMPT ;;
+esac
 printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
 /bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
 MODE="normal"
@@ -244,7 +247,16 @@ async fn wait_for_prompt_file(calls_dir: &Path, seq: usize) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if target.is_file() {
-            return fs::read_to_string(&target).expect("read prompt file");
+            let prompt = fs::read_to_string(&target).expect("read prompt file");
+            if let Ok(frame) = serde_json::from_str::<Value>(&prompt)
+                && frame["type"] == "user"
+            {
+                return frame["message"]["content"]
+                    .as_str()
+                    .expect("user prompt")
+                    .to_owned();
+            }
+            return prompt;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1015,6 +1027,14 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(st_t3, StatusCode::OK);
     let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 6).await;
     let snap_after_t3 = wait_for_session_idle(srv.port, &sid, false).await;
+    let notices = snap_after_t3["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["item"]["code"] == "provider_compaction")
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["item"]["data"]["estimated"], false);
     assert_eq!(
         snap_after_t3["session"]["resumeToken"].as_str(),
         Some("fake-resume-1"),
@@ -3033,6 +3053,9 @@ for arg in "$@"; do
     CAPTURE_NEXT=1
   fi
 done
+case " $* " in
+  *" --input-format stream-json "*) IFS= read -r PROMPT ;;
+esac
 printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
 /bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
 if [ "$SEQ" -eq 2 ] && [ -f "{hold_flag}" ]; then
