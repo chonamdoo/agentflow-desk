@@ -29,6 +29,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -357,7 +358,9 @@ class AndroidWiringServerTest : WiringServerCase() {
         var darkThemeMode by mutableStateOf(false)
         var batch3Surface by mutableStateOf("room")
         var activeBotForHeader by mutableStateOf<BotSummary?>(null)
+        var botHeaderMessages by mutableStateOf(botChatMessages)
         var botHeaderScope by mutableStateOf(MobileScope.MOBILE_STANDARD.wire)
+        var botHeaderGrantedScope by mutableStateOf<String?>(MobileScope.MOBILE_STANDARD.wire)
         var botHeaderConnected by mutableStateOf(true)
         var botSendAttempts by mutableStateOf(0)
         val botComposerFlow = MutableStateFlow(BotChatComposerState(input = "오프라인 초안"))
@@ -422,7 +425,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     live = BotLiveUiState(
                                         bot = managedBot,
                                         conversationId = botConvId,
-                                        chatMessages = botChatMessages,
+                                        chatMessages = botHeaderMessages,
                                         isLiveAttached = botHeaderConnected,
                                         streamState = streamState,
                                     ),
@@ -439,7 +442,7 @@ class AndroidWiringServerTest : WiringServerCase() {
                                     onOpenApproval = {},
                                     onBack = {},
                                     scope = botHeaderScope,
-                                    grantedScope = botHeaderScope,
+                                    grantedScope = botHeaderGrantedScope,
                                     estopActive = false,
                                     hostMode = HostMode.NORMAL,
                                     onToggleBotPaused = { paused ->
@@ -606,6 +609,7 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.runOnIdle {
             activeBotForHeader = initialBotB
             botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
             botHeaderConnected = true
             batch3Surface = "bot"
         }
@@ -616,6 +620,8 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onAllNodesWithText("전체 봇 정지").assertCountEquals(0)
         compose.onAllNodesWithText("전체 봇 멈춤").assertCountEquals(0)
         captureBatch3Pair("batch3-bot-header-normal")
+        val normalBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        val normalTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
 
         compose.onNode(
             SemanticsMatcher("answer menu opener") { node ->
@@ -631,7 +637,19 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onAllNodesWithTag("answer-context-menu").assertCountEquals(0)
 
         compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("bot-search-bar").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        val searchBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        val searchTitleTop = compose.onNodeWithText("정리 봇").fetchSemanticsNode().boundsInRoot.top
+        assertTrue(
+            "Expected body shift <= 1px, normal=$normalBodyTop search=$searchBodyTop",
+            kotlin.math.abs(searchBodyTop - normalBodyTop) <= 1f,
+        )
+        assertTrue(
+            "Expected title shift <= 1px, normal=$normalTitleTop search=$searchTitleTop",
+            kotlin.math.abs(searchTitleTop - normalTitleTop) <= 1f,
+        )
         compose.onNodeWithTag("bot-search-prev").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-search-next").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("bot-search-input").performTextReplacement("없는내용")
@@ -650,8 +668,47 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithTag("bot-search-prev").performClick()
         compose.onNodeWithText("1 / 2").assertIsDisplayed()
         compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
         compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        val closedBodyTop = compose.onNodeWithTag("bot-thread-body").fetchSemanticsNode().boundsInRoot.top
+        assertTrue(
+            "Expected closed body shift <= 1px, normal=$normalBodyTop closed=$closedBodyTop",
+            kotlin.math.abs(closedBodyTop - normalBodyTop) <= 1f,
+        )
         assertEquals("오프라인 초안", botComposerFlow.value.input)
+
+        val bulkInserts = (4..40).joinToString(",") { seq ->
+            "('m-b3-$seq','conv-b3-bot-b','bot-b',$seq,'user','진행 보고 $seq',${1000 + seq})"
+        }
+        sqlite(
+            "INSERT INTO bot_chat_messages(message_id, conversation_id, bot_id, seq, role, content, created_at) VALUES $bulkInserts;",
+        )
+        val longThreadResp = runBlocking { ownerApi.getBotMessages("bot-b") }
+        assertTrue(longThreadResp.isSuccessful)
+        val longMessages = requireNotNull(longThreadResp.body()).messages
+            .map { DeskMappers.mapBotChatMessage(it, botConvId) }
+            .toPersistentList()
+        assertEquals(40, longMessages.size)
+        compose.runOnIdle { botHeaderMessages = longMessages }
+        compose.waitForIdle()
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("진행 보고 40"))
+        compose.waitForIdle()
+        compose.onNodeWithText("진행 보고 40").assertIsDisplayed()
+        compose.onNodeWithTag("bot-search-open-btn").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-search-input").assertIsFocused()
+        compose.onNodeWithTag("bot-search-input").performTextReplacement("점검")
+        compose.waitForIdle()
+        compose.onNodeWithText("2건").assertIsDisplayed()
+        compose.onAllNodesWithText("진행 보고 40").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-close").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("bot-search-bar").assertCountEquals(0)
+        compose.onNodeWithTag("bot-search-open-btn").assertIsFocused()
+        compose.onNodeWithText("진행 보고 40").assertIsDisplayed()
+        compose.runOnIdle { botHeaderMessages = botChatMessages }
+        compose.waitForIdle()
 
         compose.runOnIdle { botHeaderConnected = false }
         compose.waitForIdle()
@@ -662,7 +719,43 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.runOnIdle { botHeaderConnected = true }
         compose.waitForIdle()
 
-        compose.runOnIdle { botHeaderScope = MobileScope.MOBILE_READONLY.wire }
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_READONLY.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-settings").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = null
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
+        compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
+        compose.onNodeWithTag("bot-menu-toggle-pause").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-delete").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("닫기").performClick()
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_READONLY.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_READONLY.wire
+        }
         compose.waitForIdle()
         compose.onNodeWithTag("bot-header-more-btn").performClick()
         compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
@@ -674,7 +767,10 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithContentDescription("닫기").performClick()
         compose.waitForIdle()
 
-        compose.runOnIdle { botHeaderScope = MobileScope.MOBILE_STANDARD.wire }
+        compose.runOnIdle {
+            botHeaderScope = MobileScope.MOBILE_STANDARD.wire
+            botHeaderGrantedScope = MobileScope.MOBILE_STANDARD.wire
+        }
         compose.waitForIdle()
         compose.onNodeWithTag("bot-header-more-btn").performClick()
         compose.onNodeWithTag("bot-header-more-menu").assertIsDisplayed()
@@ -682,6 +778,23 @@ class AndroidWiringServerTest : WiringServerCase() {
         compose.onNodeWithText("봇 일시 정지").assertIsDisplayed()
         compose.onNodeWithText("봇 삭제").assertIsDisplayed()
         captureBatch3Pair("batch3-bot-header-menu")
+        compose.onNodeWithTag("bot-menu-settings").performClick()
+        compose.onNodeWithTag("bot-settings-sheet").assertIsDisplayed()
+        captureBatch3Pair("batch3-bot-settings-sheet")
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        await { activeBotForHeader?.isPaused == true }
+        assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+        compose.onNodeWithText("봇 재개").assertIsDisplayed()
+        compose.onNodeWithTag("bot-settings-toggle-pause").performScrollTo().performClick()
+        await { activeBotForHeader?.isPaused == false }
+        assertFalse(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
+        val settingsAppCtx = RuntimeEnvironment.getApplication()
+        compose.onNodeWithTag("bot-settings-delete").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        compose.onNodeWithText(settingsAppCtx.getString(R.string.bot_delete_confirm_title)).assertIsDisplayed()
+        compose.onNodeWithText(settingsAppCtx.getString(R.string.bot_delete_cancel_action)).performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("bot-header-more-btn").performClick()
         compose.onNodeWithTag("bot-menu-toggle-pause").performClick()
         await { activeBotForHeader?.isPaused == true }
         assertTrue(runBlocking { owner.snapshots.fetchSnapshot().getOrThrow().bots.first { it.botId == "bot-b" }.isPaused })
