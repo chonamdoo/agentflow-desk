@@ -59,6 +59,10 @@ def place(path):
 def send(row):
     print(json.dumps(fill(row)), flush=True)
 
+def send_answer():
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": lead,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
+
 def play(steps):
     for kind, *args in steps:
         if kind == "send":
@@ -89,12 +93,13 @@ def play(steps):
             else:
                 reply(incoming["id"], {"stopReason":"end_turn","usage":args[1]})
         elif kind == "after-primary":
+            send_answer()
             reply(rid, {"stopReason":"end_turn","usage":args[0]})
             send(args[1])
             if len(args) > 2:
                 reply(incoming["id"], {"stopReason":"end_turn","usage":args[2]})
             else:
-                sys.stdin.close()
+                os.close(0)
                 send({"jsonrpc":"2.0","id":313,"method":"unsupported","params":{}})
                 time.sleep(0.3)
             sys.exit(0)
@@ -141,8 +146,7 @@ for raw in sys.stdin:
         steps = next_turn()
         play([step for step in steps if step[0] not in ("answer", "whole")])
         whole = next((step[1] for step in steps if step[0] == "whole"), {})
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": lead,
-            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
+        send_answer()
         reply(rid, next(step[1] for step in steps if step[0] == "answer"))
     elif method == "_x.ai/hooks/list":
         reply(rid, {"result": {"hooks": [
