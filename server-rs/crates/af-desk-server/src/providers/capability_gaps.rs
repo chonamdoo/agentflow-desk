@@ -82,7 +82,6 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         skill_switches,
         mcp_sse,
         forbids_supervised_mutating_mcp,
-        config_dir_override,
         cli_memory,
         auto_edit_tool_approval,
         bot_routing: _,
@@ -91,6 +90,7 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
         read_only: _,
         usage_mode: _,
         usage_tokens: _,
+        config_dir_override: _,
         display_only_text: _,
     } = capabilities;
     let ProviderAccountCapabilities {
@@ -137,7 +137,6 @@ pub fn closed_capabilities(provider: SupportedProvider) -> Vec<&'static str> {
             "forbids_supervised_mutating_mcp",
             !forbids_supervised_mutating_mcp,
         ),
-        ("config_dir_override", config_dir_override),
         ("cli_memory", !matches!(cli_memory, CliMemory::Unknown)),
         ("official_login", official_login),
         ("identity_verification", identity_verification),
