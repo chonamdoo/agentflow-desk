@@ -168,11 +168,23 @@ pub enum AcpDialect {
 }
 
 impl AcpDialect {
-    pub const fn allows_interactive_prompts(&self) -> bool {
+    pub const fn allows_interactive_prompts(
+        &self,
+        policy: crate::cli_turn_types::TurnPermissionPolicy,
+    ) -> bool {
         match self {
-            Self::Antigravity => true,
+            Self::Antigravity => {
+                matches!(
+                    policy,
+                    crate::cli_turn_types::TurnPermissionPolicy::Supervised
+                )
+            }
             Self::Grok { asks_user, .. } => *asks_user,
         }
+    }
+
+    pub const fn allows_interactive_questions(&self) -> bool {
+        false
     }
 }
 

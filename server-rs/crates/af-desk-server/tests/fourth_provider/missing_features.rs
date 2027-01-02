@@ -237,7 +237,7 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
                 images: true,
                 plan_mode: true,
                 subagent_stop: true,
-                history_hide: false,
+                history_hide: true,
                 hooks: true,
                 skill_switches: true,
                 mcp_sse: af_desk_server::providers::McpSseSupport::Native,
@@ -304,18 +304,158 @@ impl af_desk_server::providers::ProviderAdapter for FakeUnwiredAdapter {
 #[tokio::test]
 async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_pass() {
     use af_desk_server::providers::capability_gaps::{
+        CapabilityVerification, PARTIAL_OPEN_CAPABILITIES, ProviderCapabilityKey,
         UNVERIFIABLE_OPEN_CAPABILITIES, capability_wiring_problems_for_adapter,
     };
+
+    struct FakeConflictAdapter;
+
+    impl af_desk_server::providers::PermissionMapping for FakeConflictAdapter {
+        type Plan = ();
+
+        fn permission_plan(&self, _permission: af_desk_server::providers::ResolvedPermission) {}
+    }
+
+    impl af_desk_server::providers::TurnLauncher for FakeConflictAdapter {
+        fn launch(
+            &self,
+            request: &af_desk_server::providers::TurnRequest<'_>,
+        ) -> af_desk_server::providers::TurnTransport {
+            FakeUnwiredAdapter.launch(request)
+        }
+    }
+
+    impl af_desk_server::providers::SetupProbe for FakeConflictAdapter {
+        async fn probe(
+            &self,
+            env: &af_desk_server::setup_status::SetupProbeEnv,
+        ) -> af_desk_server::setup_status::SetupCheck {
+            FakeUnwiredAdapter.probe(env).await
+        }
+    }
+
+    impl af_desk_server::providers::ModelDiscoverer for FakeConflictAdapter {
+        async fn discover(
+            &self,
+            ctx: &af_desk_server::providers::DiscoveryContext<'_>,
+        ) -> Result<Vec<Value>, String> {
+            FakeUnwiredAdapter.discover(ctx).await
+        }
+    }
+
+    impl af_desk_server::providers::QuotaProbe for FakeConflictAdapter {
+        async fn probe_quota(
+            &self,
+            data_dir: &std::path::Path,
+            home: &std::path::Path,
+            env_path: Option<&str>,
+            account: Option<&Value>,
+        ) -> Option<Vec<af_desk_server::cli_turn_types::CliRateLimitWindow>> {
+            FakeUnwiredAdapter
+                .probe_quota(data_dir, home, env_path, account)
+                .await
+        }
+    }
+
+    impl af_desk_server::providers::ProviderAdapter for FakeConflictAdapter {
+        const ORCHESTRATION_TRANSPORT: af_desk_server::providers::OrchestrationTransport =
+            af_desk_server::providers::OrchestrationTransport::StreamJson;
+        const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+            af_protocol::ProviderAccountCapabilities {
+                official_login: false,
+                identity_verification: false,
+                isolated_multi_profile: false,
+                individual_logout: false,
+                concurrent_multi_account: true,
+                per_account_usage_source: false,
+                latest_version_check: false,
+                opt_in_auto_update: false,
+            };
+        const DESCRIPTOR: af_desk_server::providers::ProviderDescriptor =
+            af_desk_server::providers::ProviderDescriptor {
+                id: "fake-conflict",
+                capabilities: af_desk_server::providers::Capabilities {
+                    images: false,
+                    room_routing: af_desk_server::providers::BotRouting::ResponseTags,
+                    auto_fallback: false,
+                    af_coding_delegation: false,
+                    text_only_one_shot: false,
+                    display_only_text: None,
+                    supports_session_continuation: false,
+                    live_todo_stream:
+                        af_desk_server::providers::StructuredProgressSupport::Unsupported,
+                    live_subagent_stream:
+                        af_desk_server::providers::StructuredProgressSupport::Unsupported,
+                    live_tool_approval: false,
+                    auto_edit_tool_approval: false,
+                    interactive_question: false,
+                    subagents: false,
+                    fork_handoff: false,
+                    plan_mode: false,
+                    subagent_stop: false,
+                    history_hide: false,
+                    hooks: false,
+                    skill_switches: false,
+                    mcp_sse: af_desk_server::providers::McpSseSupport::Unsupported,
+                    forbids_supervised_mutating_mcp: true,
+                    cli_memory: af_desk_server::providers::CliMemory::NeverSaves,
+                    ..FakeUnwiredAdapter::DESCRIPTOR.capabilities
+                },
+                cli_sync: None,
+                config_root: None,
+                skills: af_desk_server::providers::SkillSpec {
+                    user_dir: None,
+                    extra_user_dirs: &[],
+                    project_dir: None,
+                    user_command_dirs: &[],
+                    project_command_dirs: &[],
+                    subagent_dir: None,
+                    subagent_format: af_desk_server::providers::SubagentFormat::None,
+                    override_store: None,
+                },
+                quota_refresh: af_desk_server::providers::QuotaRefreshPolicy::NotTracked,
+                models: af_desk_server::providers::ModelPolicy {
+                    reasoning_effort: false,
+                    ..FakeUnwiredAdapter::DESCRIPTOR.models
+                },
+                ..FakeUnwiredAdapter::DESCRIPTOR
+            };
+
+        async fn check_post_update_account_auth(
+            &self,
+            _input: af_desk_server::providers::PostUpdateAuthCheckInput,
+        ) -> af_desk_server::provider_update_auto::AccountAuthCheckState {
+            af_desk_server::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "unwired".to_string(),
+            }
+        }
+
+        fn resolve_model_orchestration(
+            &self,
+            _query: &af_desk_server::providers::ModelOrchestrationQuery<'_>,
+        ) -> af_protocol::pm_delegation::OrchestrationCapability {
+            af_protocol::pm_delegation::OrchestrationCapability::UNKNOWN_FAIL_CLOSED
+        }
+    }
+
+    struct ProbeRootGuard(std::path::PathBuf);
+    impl Drop for ProbeRootGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     let probe_root = std::env::temp_dir().join(format!("af-fake-wiring-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&probe_root);
     std::fs::create_dir_all(&probe_root).expect("probe root");
+    let _guard = ProbeRootGuard(probe_root.clone());
 
     let found = capability_wiring_problems_for_adapter(&FakeUnwiredAdapter, &probe_root).await;
-    for capability in [
+    let mut expected_unwired = vec![
         "room_routing",
         "auto_fallback",
         "af_coding_delegation",
+        "text_only_one_shot",
         "display_text",
         "supports_session_continuation",
         "live_todo_stream",
@@ -328,6 +468,7 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
         "images",
         "plan_mode",
         "subagent_stop",
+        "history_hide",
         "hooks",
         "skill_switches",
         "mcp_sse",
@@ -347,8 +488,11 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
         "skills.subagent_dir",
         "skill_transport",
         "session_work_tools_mcp",
-        "todo_scoped_mcp",
-    ] {
+    ];
+    if !af_desk_server::mcp_schema_compat::is_class_b_off() {
+        expected_unwired.push("todo_scoped_mcp");
+    }
+    for capability in expected_unwired {
         let prefix = format!("fake-unwired {capability} is open without wiring:");
         assert!(
             found.iter().any(|entry| entry.starts_with(&prefix)),
@@ -356,39 +500,55 @@ async fn fake_unwired_open_capabilities_fail_wiring_check_while_real_providers_p
         );
     }
 
+    let conflict_found =
+        capability_wiring_problems_for_adapter(&FakeConflictAdapter, &probe_root).await;
+    for capability in ["concurrent_multi_account", "visual_decision"] {
+        let prefix = format!("fake-conflict {capability} is open without wiring:");
+        assert!(
+            conflict_found
+                .iter()
+                .any(|entry| entry.starts_with(&prefix)),
+            "missing conflict failure for {capability}: {conflict_found:#?}"
+        );
+    }
+
     for provider in SupportedProvider::ALL {
         let problems = provider.capability_wiring_problems(&probe_root).await;
         if provider == WITH_LOGIN {
-            assert!(
-                problems
-                    .iter()
-                    .any(|entry| entry.contains("af_coding_delegation")),
-                "expected synthetic af_coding_delegation gap: {problems:#?}"
-            );
-            assert!(
-                problems
-                    .iter()
-                    .any(|entry| entry.contains("forbids_supervised_mutating_mcp")),
-                "expected synthetic forbids_supervised_mutating_mcp gap: {problems:#?}"
+            assert_eq!(
+                problems,
+                vec![
+                    "synthetic af_coding_delegation is open without wiring: af_worker.exec_args.full_bypass is empty"
+                        .to_string(),
+                    "synthetic forbids_supervised_mutating_mcp is open without wiring: requires live_tool_approval, interactive approval channel, and mutating external_mcp attachment"
+                        .to_string(),
+                ]
             );
         } else if provider == LOCAL {
-            assert!(
-                problems
-                    .iter()
-                    .any(|entry| entry.contains("forbids_supervised_mutating_mcp")),
-                "expected synthetic-local forbids_supervised_mutating_mcp gap: {problems:#?}"
+            assert_eq!(
+                problems,
+                vec![
+                    "synthetic-local forbids_supervised_mutating_mcp is open without wiring: requires live_tool_approval, interactive approval channel, and mutating external_mcp attachment"
+                        .to_string(),
+                ]
             );
         } else {
             assert_eq!(problems, Vec::<String>::new(), "{}", provider.id());
         }
     }
 
+    assert_eq!(
+        PARTIAL_OPEN_CAPABILITIES.len() + UNVERIFIABLE_OPEN_CAPABILITIES.len(),
+        ProviderCapabilityKey::ALL
+            .iter()
+            .filter(|key| !matches!(key.verification(), CapabilityVerification::Checked))
+            .count()
+    );
     assert!(
         UNVERIFIABLE_OPEN_CAPABILITIES
             .iter()
             .any(|(name, reason)| *name == "reports_compaction" && !reason.is_empty())
     );
-    let _ = std::fs::remove_dir_all(&probe_root);
 }
 
 #[tokio::test]

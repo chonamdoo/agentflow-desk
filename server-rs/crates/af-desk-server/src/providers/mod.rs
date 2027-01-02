@@ -2166,16 +2166,22 @@ const fn is_guardable_settings_dir(dir: &str) -> bool {
     is_guardable_login_dir(dir)
 }
 
-const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
-    let config_ok = match descriptor.config_root {
+const fn has_guardable_config_root(descriptor: &ProviderDescriptor) -> bool {
+    match descriptor.config_root {
         Some(spec) => is_guardable_login_dir(spec.dir),
         None => true,
-    };
-    let sync_ok = match descriptor.cli_sync {
+    }
+}
+
+const fn has_guardable_cli_sync(descriptor: &ProviderDescriptor) -> bool {
+    match descriptor.cli_sync {
         Some(spec) => is_guardable_settings_dir(spec.user_dir),
         None => true,
-    };
-    config_ok && sync_ok
+    }
+}
+
+const fn has_guardable_settings_dirs(descriptor: &ProviderDescriptor) -> bool {
+    has_guardable_config_root(descriptor) && has_guardable_cli_sync(descriptor)
 }
 
 const fn is_guardable_data_dir(name: &str) -> bool {
@@ -4039,16 +4045,6 @@ impl std::fmt::Debug for ProcessSpec {
 pub enum StreamDialect {
     ClaudeStreamJson,
     CodexJsonl,
-}
-
-impl StreamDialect {
-    pub const fn supports_subagent_stop(self) -> bool {
-        matches!(self, Self::ClaudeStreamJson)
-    }
-
-    pub const fn supports_history_hide(self) -> bool {
-        matches!(self, Self::CodexJsonl)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
