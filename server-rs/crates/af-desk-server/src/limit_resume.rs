@@ -11,6 +11,7 @@ use af_desk_db::limit_resume::{
     LimitResumeReservation,
 };
 use af_desk_db::settings::EffectiveSessionsLimitPolicy;
+use af_desk_db::team_budget::{TEAM_BUDGET_SPENT, TEAM_SLOT_FULL, TeamSlot};
 use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{AutonomyLevel, PolicyDenyReason, StopInput};
@@ -81,6 +82,7 @@ pub enum WorkPlace {
     Chat,
     Stopped,
     Full,
+    TeamsFull,
     Admitted(WorkSessionSlot),
 }
 
@@ -252,7 +254,16 @@ pub async fn find_work_place(
     pm_enabled: bool,
 ) -> Result<WorkPlace, DbError> {
     let lookup = session_id.to_string();
-    let task = run_db(&runtime.db, move |db| db.pm_work_task_for_session(&lookup)).await?;
+    let (task, team_slot) = run_db(&runtime.db, move |db| {
+        Ok((
+            db.pm_work_task_for_session(&lookup)?,
+            db.team_slot(&lookup)?,
+        ))
+    })
+    .await?;
+    if team_slot == TeamSlot::Full {
+        return Ok(WorkPlace::TeamsFull);
+    }
     let Some(task) = task else {
         return Ok(WorkPlace::Chat);
     };
@@ -264,6 +275,16 @@ pub async fn find_work_place(
             .await
             .map_or(WorkPlace::Full, WorkPlace::Admitted),
     )
+}
+
+async fn wait_for_team_slot(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservation) {
+    crate::held_queue::tell_waiting_for_team_slot(
+        &runtime.db,
+        &runtime.realtime,
+        &reservation.session_id,
+        &reservation.failed_turn_id,
+    )
+    .await;
 }
 
 async fn deliver_notification(
@@ -392,6 +413,21 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
             .env
             .provider_update
             .is_provider_id_updating(&provider);
+    let spent_sid = reservation.session_id.clone();
+    match run_db(&runtime.db, move |db| db.is_team_spent(&spent_sid)).await {
+        Ok(false) => {}
+        Ok(true) => {
+            let res = close_for_spent_team(runtime, reservation).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
+        Err(_) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
+    }
     let (sid, tid) = (
         reservation.session_id.clone(),
         reservation.failed_turn_id.clone(),
@@ -404,6 +440,12 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
             drop(session_guard);
             drop(policy_guard);
             return res;
+        }
+        Ok(WorkPlace::TeamsFull) => {
+            wait_for_team_slot(runtime, reservation).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Full;
         }
         Ok(WorkPlace::Full) => {
             drop(session_guard);
@@ -461,6 +503,24 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
             return Attempt::Settled;
         }
         Err(DbError::Conflict {
+            code: TEAM_SLOT_FULL,
+            ..
+        }) => {
+            wait_for_team_slot(runtime, reservation).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Full;
+        }
+        Err(DbError::Conflict {
+            code: TEAM_BUDGET_SPENT,
+            ..
+        }) => {
+            let res = close_for_spent_team(runtime, reservation).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
+        Err(DbError::Conflict {
             code: "limit_resume_policy_unavailable",
             ..
         }) => {
@@ -505,6 +565,17 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
         provenance,
     );
     Attempt::Started
+}
+
+async fn close_for_spent_team(
+    runtime: &LimitResumeRuntime,
+    reservation: &LimitResumeReservation,
+) -> Attempt {
+    let sid = reservation.session_id.clone();
+    match run_db(&runtime.db, move |db| db.pause_spent_team(&sid)).await {
+        Ok(true) => close(runtime, reservation, LimitResumeReason::PolicyDenied).await,
+        Ok(false) | Err(_) => Attempt::Held,
+    }
 }
 
 async fn close(

@@ -56,6 +56,7 @@ fn is_archived_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbEr
 fn is_ready_on_conn(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
     if is_archived_on_conn(conn, session_id)?
         || crate::held_queue::has_held_messages_in_session_on_conn(conn, session_id)?
+        || crate::team_budget::is_team_spent_on_conn(conn, session_id)?
     {
         return Ok(false);
     }

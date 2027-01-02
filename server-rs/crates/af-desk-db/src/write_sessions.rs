@@ -25,6 +25,12 @@ use crate::read::{
 use crate::restart_continue::RestartContinueReason;
 use crate::role_sessions::open_role_session_ids_newest_first;
 use crate::settings::{is_known_provider_id, is_registered_provider_id, normalize_provider_id};
+use crate::team_budget::{
+    TEAM_BUDGET_SPENT, is_idle_and_spent_on_conn, is_running_on_conn, is_running_turn_on_conn,
+    is_stopping_at_limit_on_conn, is_team_spent_on_conn, refuse_spent_team_on_conn,
+    renew_team_for_owner_turn_on_conn, renew_team_for_queued_turn_on_conn,
+    renew_team_to_continue_on_conn, require_team_slot_on_conn,
+};
 use crate::tool_call_items::cancel_open_tool_calls_on_conn;
 use crate::worktree_claims::{
     CreatedWorktree, SessionWorktreeBinding, ensure_paths_not_retiring,
@@ -5207,6 +5213,14 @@ impl DeskDb {
         Self::validate_session_turn_action(action)?;
         let is_pm_wake = !matches!(limit_reservation, LimitReservation::Take(_))
             && role_guard.is_some_and(|g| g.pm_wake);
+        let continues_work = !is_pm_wake
+            && (matches!(limit_reservation, LimitReservation::Take(_))
+                || body.get("whenBusy").and_then(Value::as_str)
+                    == Some(WhenBusyMode::Reject.as_wire_str()));
+        let team_turn_limit = match origin {
+            TurnOrigin::Host => self.team_turn_limit(),
+            TurnOrigin::Owner => usize::MAX,
+        };
         let sid = session_id.to_string();
         let act = action.to_string();
         let payload = body.clone();
@@ -5294,6 +5308,26 @@ impl DeskDb {
                     .map(ToString::to_string)
                     .or(session.root_thread_id.clone())
                     .unwrap_or_else(|| sid.clone());
+                let spent_turn = (act == "interrupt"
+                    && origin == TurnOrigin::Host
+                    && body.get("reason").and_then(Value::as_str) == Some(TEAM_BUDGET_SPENT))
+                .then(|| body.get("turnId").and_then(Value::as_str))
+                .flatten();
+                if let Some(spent_turn) = spent_turn
+                    && !is_running_turn_on_conn(tx, &sid, spent_turn)?
+                {
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "sessionId": sid,
+                            "threadId": thread_id,
+                            "turnId": Value::Null,
+                            "itemId": Value::Null,
+                            "status": session.status,
+                        }),
+                        None,
+                    ));
+                }
                 if act == "compact" && is_manual_compact_noop_on_conn(tx, &sid)? {
                     let compact_focus = extract_compact_focus(&payload)?;
                     let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
@@ -5347,11 +5381,19 @@ impl DeskDb {
                     params![sid, thread_id, now],
                 )?;
 
-                if matches!(act.as_str(), "interrupt" | "stop" | "compact") {
+                let another_turn_runs = match spent_turn {
+                    Some(spent_turn) => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND id <> ?2 \
+                         AND status IN ('running', 'starting'))",
+                        params![sid, spent_turn],
+                        |r| r.get(0),
+                    )?,
+                    None => false,
+                };
+                if matches!(act.as_str(), "interrupt" | "stop" | "compact") && !another_turn_runs {
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                 }
                 if matches!(act.as_str(), "interrupt" | "stop") {
-                    record_dropped_turns(tx, &sid, &now)?;
                     let interrupt_reason = (origin == TurnOrigin::Host)
                         .then(|| {
                             body.get("reason")
@@ -5360,6 +5402,10 @@ impl DeskDb {
                                 .filter(|s| !s.is_empty())
                         })
                         .flatten();
+                    let keeps_queue = interrupt_reason == Some(TEAM_BUDGET_SPENT);
+                    if !keeps_queue {
+                        record_dropped_turns(tx, &sid, &now)?;
+                    }
                     let interrupt_error = interrupt_reason.map(|code| {
                         let msg = body
                             .get("message")
@@ -5382,9 +5428,10 @@ impl DeskDb {
                         .query_row(
                             "SELECT id, thread_id FROM turns \
                              WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
-                               AND (status <> 'queued' OR held_state IS NULL) \
+                               AND (status <> 'queued' OR (held_state IS NULL AND NOT ?2)) \
+                               AND (?3 IS NULL OR id = ?3) \
                              ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                            [&sid],
+                            params![sid, keeps_queue, spent_turn],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .optional()?;
@@ -5399,26 +5446,42 @@ impl DeskDb {
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), \
                          error = COALESCE(?3, error), stop_reason = ?4 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
-                           AND (status <> 'queued' OR held_state IS NULL)",
-                        params![sid, now, interrupt_error_json, stop_reason],
+                           AND (status <> 'queued' OR (held_state IS NULL AND NOT ?5)) \
+                           AND (?6 IS NULL OR id = ?6)",
+                        params![
+                            sid,
+                            now,
+                            interrupt_error_json,
+                            stop_reason,
+                            keeps_queue,
+                            spent_turn
+                        ],
                     )?;
-                    af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
-                        tx, &sid,
-                    )?;
-                    af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
-                        tx, &sid,
-                    )?;
-                    finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
-                    crate::completion_checks::record_stop_for_session_on_conn(
-                        tx,
-                        &sid,
-                        crate::completion_checks::STOP_CANCEL,
-                        Some(crate::completion_checks::STOP_CANCEL),
-                        true,
-                        &now,
-                    )?;
-                    let new_status = if act == "stop" { "stopped" } else { "idle" };
-                    if !is_archived {
+                    if !another_turn_runs {
+                        af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                            tx, &sid,
+                        )?;
+                        af_desk_db_sessions::pm_swarm::work::clear_session_work_request_turn_flags_on_conn(
+                            tx, &sid,
+                        )?;
+                        finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                        crate::completion_checks::record_stop_for_session_on_conn(
+                            tx,
+                            &sid,
+                            crate::completion_checks::STOP_CANCEL,
+                            Some(crate::completion_checks::STOP_CANCEL),
+                            true,
+                            &now,
+                        )?;
+                    }
+                    let new_status = if another_turn_runs {
+                        session.status.as_str()
+                    } else if act == "stop" {
+                        "stopped"
+                    } else {
+                        "idle"
+                    };
+                    if !is_archived && !another_turn_runs {
                         tx.execute(
                             "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
                             params![sid, new_status, now],
@@ -5684,6 +5747,9 @@ impl DeskDb {
                     &now,
                 )?;
 
+                if matches!(limit_reservation, LimitReservation::Take(_)) {
+                    refuse_spent_team_on_conn(tx, &sid)?;
+                }
                 let (mut should_queue, mut interrupt_queued) = match act.as_str() {
                     "messages" => {
                         let when_busy_raw = payload
@@ -5711,12 +5777,14 @@ impl DeskDb {
                         let has_active_turn = match origin {
                             TurnOrigin::Host => {
                                 has_active_turn
+                                    || is_team_spent_on_conn(tx, &sid)?
                                     || crate::restart_continue::holds_back_host_on_conn(
                                         tx, &sid,
                                     )?
                             }
                             TurnOrigin::Owner => {
                                 has_active_turn
+                                    && !is_idle_and_spent_on_conn(tx, &sid)?
                                     && !crate::restart_continue::only_wakes_wait_on_conn(
                                         tx, &sid,
                                     )?
@@ -5725,6 +5793,11 @@ impl DeskDb {
                         match when_busy {
                             WhenBusyMode::Queue => (has_active_turn, false),
                             WhenBusyMode::Reject => {
+                                if origin == TurnOrigin::Host
+                                    && is_idle_and_spent_on_conn(tx, &sid)?
+                                {
+                                    refuse_spent_team_on_conn(tx, &sid)?;
+                                }
                                 if has_active_turn {
                                     return Err(DbError::Conflict {
                                         code: "turn_running",
@@ -5746,6 +5819,12 @@ impl DeskDb {
                         });
                     }
                 };
+                if origin == TurnOrigin::Host && !should_queue {
+                    refuse_spent_team_on_conn(tx, &sid)?;
+                    if continues_work {
+                        require_team_slot_on_conn(tx, &sid, team_turn_limit)?;
+                    }
+                }
                 let is_owner_immediate = is_owner && interrupt_queued;
                 if send_now_queued_msg.is_none()
                     && !should_queue
@@ -5958,6 +6037,10 @@ impl DeskDb {
                     params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
                 )?;
                 upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
+                if !should_queue {
+                    renew_team_for_owner_turn_on_conn(tx, &sid, &turn_id)?;
+                    crate::team_budget::pin_started_turn_on_conn(tx, &sid, &turn_id)?;
+                }
                 let claimed_queued = match send_now_queued_msg {
                     Some(mid) => Some(finish_send_now_queued_message_on_tx(
                         tx,
@@ -6208,6 +6291,8 @@ impl DeskDb {
         if changed == 0 {
             return Ok(false);
         }
+        renew_team_for_queued_turn_on_conn(tx, sid, trid)?;
+        crate::team_budget::pin_started_turn_on_conn(tx, sid, trid)?;
         if let Some(prov) = provenance {
             let stored_raw: Option<String> = tx
                 .query_row(
@@ -6565,7 +6650,9 @@ impl DeskDb {
                 }
                 upsert_item_search_on_conn(tx, &sid, &item_id, "assistant_message", &item_json)?;
                 tx.execute(
-                    "UPDATE turns SET status = 'completed', completed_at = ?3, stop_reason = NULL \
+                    "UPDATE turns SET status = 'completed', completed_at = ?3, \
+                     error = CASE WHEN stop_reason = 'policy_stop' THEN NULL ELSE error END, \
+                     stop_reason = NULL \
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now],
                 )?;
@@ -8065,12 +8152,19 @@ impl DeskDb {
                         message: format!("Session {sid} is archived"),
                     });
                 }
-                crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, &sid)?;
+                let stops_at_limit =
+                    continues_cut_turn.is_none() && is_stopping_at_limit_on_conn(tx, &sid)?;
+                if !stops_at_limit {
+                    crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
+                        tx, &sid,
+                    )?;
+                }
                 let goes_before_the_queue = continues_cut_turn.is_some()
                     || crate::restart_continue::only_wakes_wait_on_conn(tx, &sid)?;
                 let new_turn_id = new_uuid();
                 let turn_id = match continues_cut_turn {
                     Some(cut) => {
+                        refuse_spent_team_on_conn(tx, &sid)?;
                         crate::restart_continue::claim_on_tx(tx, &sid, cut, &new_turn_id)?
                     }
                     None => {
@@ -8087,17 +8181,27 @@ impl DeskDb {
                         "SELECT id FROM turns
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')
                            AND (status <> 'queued' OR (?3 = 0 AND COALESCE(held_state, '') <> ?2))
+                           AND (?4 = 0 OR (status = 'queued' AND COALESCE(kind, '') <> ?5))
                          ORDER BY started_at DESC, rowid DESC
                          LIMIT 1",
                         params![
                             &sid,
                             crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER,
-                            goes_before_the_queue
+                            goes_before_the_queue,
+                            stops_at_limit,
+                            crate::pm_wake::PM_WAKE_TURN_KIND
                         ],
                         |r| r.get(0),
                     )
                     .optional()?;
                 if let Some(turn_id) = active_turn_id {
+                    let may_renew = stops_at_limit || !is_running_on_conn(tx, &sid)?;
+                    if continues_cut_turn.is_none()
+                        && may_renew
+                        && is_team_spent_on_conn(tx, &sid)?
+                    {
+                        renew_team_to_continue_on_conn(tx, &sid)?;
+                    }
                     return Ok(json!({
                         "ok": true,
                         "sessionId": sid,
@@ -8107,6 +8211,9 @@ impl DeskDb {
                 }
                 ensure_session_worktree_available_on_conn(tx, &sid)?;
                 clear_limit_resume_on_conn(tx, &sid)?;
+                if continues_cut_turn.is_none() {
+                    renew_team_to_continue_on_conn(tx, &sid)?;
+                }
                 let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
@@ -8132,10 +8239,12 @@ impl DeskDb {
                 af_desk_db_sessions::pm_swarm::work::clear_auto_pause_for_session_on_conn(
                     tx, &sid,
                 )?;
-                tx.execute(
-                    "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
+                if !stops_at_limit {
+                    tx.execute(
+                        "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
+                        params![sid, now],
+                    )?;
+                }
                 let _ = append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -8935,11 +9044,6 @@ impl DeskDb {
                         queued_msg_artifacts_flag_key(&sid, &mid),
                         format!("turn_sender:{sid}:{mid}")
                     ],
-                )?;
-                crate::restart_continue::close_restart_continue_on_conn(
-                    tx,
-                    &sid,
-                    RestartContinueReason::Replaced,
                 )?;
                 tx.execute(
                     "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, sender_device_id, sender_device_name) \

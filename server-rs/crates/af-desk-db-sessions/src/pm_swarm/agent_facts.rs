@@ -18,6 +18,7 @@ pub struct WorkSessionFacts {
     pub is_visible: bool,
     pub notes: WorkSessionNotes,
     pub team: SessionTeam,
+    pub waits_for_team_slot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ fn work_session_facts(
         is_visible,
         notes: work_session_notes_on_conn(conn, session_id)?,
         team: session_team_on_conn(conn, session_id, TeamScope::AllTurns)?,
+        waits_for_team_slot: false,
     }))
 }
 

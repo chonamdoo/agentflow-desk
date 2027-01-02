@@ -13,9 +13,10 @@ use serde_json::Value;
 use crate::completion_checks::COMPLETION_CHECK_TURN_KIND;
 use crate::migrate::DeskDb;
 use crate::pm_swarm::SliceState;
+use crate::team_budget::holds_back_line_on_conn;
 
 pub const MAX_STARTS: i64 = 3;
-pub const RECOVERY_TURN_KIND: &str = "resume_recovery";
+pub use af_desk_db_core::team_budget::RECOVERY_TURN_KIND;
 pub const GONE_CODE: &str = "restart_continue_gone";
 const WAITING_FOR_PERSON: &str = RestartContinueReason::WaitingForPerson.as_str();
 const START_LIMIT: &str = RestartContinueReason::StartLimit.as_str();
@@ -31,6 +32,7 @@ pub enum RestartContinueReason {
     DeviceRemoved,
     SettingOff,
     PolicyDenied,
+    Budget,
     Unavailable,
 }
 
@@ -45,6 +47,7 @@ impl RestartContinueReason {
             Self::DeviceRemoved => "device_removed",
             Self::SettingOff => "setting_off",
             Self::PolicyDenied => "policy_denied",
+            Self::Budget => "budget",
             Self::Unavailable => "unavailable",
         }
     }
@@ -596,14 +599,8 @@ pub(crate) fn lets_line_start_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<bool, DbError> {
-    if !holds_back_host_on_conn(conn, session_id)? {
-        return Ok(true);
-    }
-    if !is_line_waiting_on_conn(conn, session_id, None)? {
-        return Ok(false);
-    }
-    close_restart_continue_on_conn(conn, session_id, RestartContinueReason::Replaced)?;
-    Ok(true)
+    Ok(!holds_back_host_on_conn(conn, session_id)?
+        || is_line_waiting_on_conn(conn, session_id, None)?)
 }
 
 type WaitingRow = (Option<String>, String, Option<String>, Option<String>);
@@ -659,6 +656,9 @@ fn check_on_conn(
     )?;
     if running {
         return Ok(Refused(RestartContinueReason::Replaced));
+    }
+    if holds_back_line_on_conn(conn, session_id)? {
+        return Ok(Refused(RestartContinueReason::Budget));
     }
     let old_run_is_gone =
         crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(conn, session_id)

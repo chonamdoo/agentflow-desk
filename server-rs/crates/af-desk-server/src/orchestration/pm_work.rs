@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::session_team::TeamScope;
+use af_desk_db::team_budget::{TEAM_BUDGET_SPENT, TEAM_SLOT_FULL};
 use af_desk_db::{
     DbError, DeskDb, PmWorkTask, SessionRecord, SliceState, WorkCompletion, WorkMessage,
     WorkRequest, WorkRequestPhase, WorkSendOutcome,
@@ -160,6 +161,13 @@ pub trait WorkTaskActions: Send + Sync {
         data_dir: &'a Path,
         session_id: &'a str,
     ) -> InboxDeliveryFuture<'a>;
+    fn start_waiting_line<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
     fn wake_pm<'a>(
         &'a self,
         db: &'a Arc<DeskDb>,
@@ -177,7 +185,7 @@ pub trait WorkTaskActions: Send + Sync {
     ) -> WorkSendFuture<'a>;
 }
 
-pub(super) const RETRY_LATER: [&str; 7] = [
+pub(super) const RETRY_LATER: [&str; 9] = [
     "turn_running",
     "estop_active",
     "host_boot_hold",
@@ -185,6 +193,8 @@ pub(super) const RETRY_LATER: [&str; 7] = [
     "account_switch_blocked",
     "provider_update_in_progress",
     "project_paused",
+    TEAM_BUDGET_SPENT,
+    TEAM_SLOT_FULL,
 ];
 
 struct ProjectRuns {
@@ -398,6 +408,7 @@ impl WorkTasks {
             let tasks = db.list_pm_work_tasks(&parent)?;
             let mut notes = HashMap::new();
             let mut session_providers = HashMap::new();
+            let mut waiting_teams = HashSet::new();
             let mut teams = WorkTeams {
                 pm: observe_team(db, &parent, &session.provider, TeamScope::RecentTurns)?,
                 by_session: HashMap::new(),
@@ -405,6 +416,9 @@ impl WorkTasks {
             for task in &tasks {
                 if let Some(session_id) = task.session_id.as_ref() {
                     notes.insert(session_id.clone(), db.pm_work_session_notes(session_id)?);
+                    if !task.is_accepted() && db.waits_for_team_slot(session_id)? {
+                        waiting_teams.insert(session_id.clone());
+                    }
                     if let Some(provider) = db.pm_work_session_provider(&task.slice.slice_id)? {
                         teams.by_session.insert(
                             session_id.clone(),
@@ -427,6 +441,7 @@ impl WorkTasks {
                 blocks: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 teams,
+                waiting_teams,
                 estop,
                 estop_epoch,
                 host_hold,
@@ -625,6 +640,8 @@ impl WorkSupervisor {
     }
 
     async fn advance_parent(&self, parent: &str, host_hold: bool) -> bool {
+        let spender = parent.to_string();
+        let _ = run_db(&self.db, move |db| db.pause_spent_pm_teams(&spender)).await;
         let Ok(Some(snapshot)) = self
             .work_tasks
             .load(&self.db, &self.data_dir, parent, host_hold, BOARD_MAX_AGE)
@@ -761,6 +778,9 @@ impl WorkSupervisor {
         if task.slice.state == SliceState::Approved {
             return !snapshot.has_unmet_dependency(task) && self.start(task, snapshot).await;
         }
+        if self.start_line_of_renewed_team(task).await {
+            return true;
+        }
         let deliverable = task.runs_in_session()
             && !task.has_active_turn()
             && task.request.is_none()
@@ -768,6 +788,28 @@ impl WorkSupervisor {
             && !task.outbox.is_empty()
             && snapshot.missing_full_result_refs(task).is_empty();
         deliverable && self.deliver_next(task).await
+    }
+
+    async fn start_line_of_renewed_team(&self, task: &PmWorkTask) -> bool {
+        let Some(session_id) = task.session_id.clone().filter(|_| {
+            task.turn
+                .as_ref()
+                .is_some_and(|turn| turn.status == "queued")
+        }) else {
+            return false;
+        };
+        let waiting = session_id.clone();
+        let is_renewed = run_db(&self.db, move |db| {
+            db.waits_since_team_was_renewed(&waiting)
+        })
+        .await
+        .unwrap_or(false);
+        if is_renewed {
+            self.actions
+                .start_waiting_line(&self.db, &self.realtime, &self.data_dir, &session_id)
+                .await;
+        }
+        is_renewed
     }
 
     async fn start(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {

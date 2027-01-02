@@ -3980,6 +3980,57 @@ fn main16(show: bool) -> bool {
     ok
 }
 
+fn budget_races() -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Event {
+        Resume,
+        LateUsage,
+        Recheck,
+    }
+    use Event::*;
+    let mut checked = 0;
+    for first in [Resume, LateUsage, Recheck] {
+        for second in [Resume, LateUsage, Recheck] {
+            for third in [Resume, LateUsage, Recheck] {
+                if first == second || first == third || second == third {
+                    continue;
+                }
+                for blocked in [false, true] {
+                    let started_with = 0;
+                    let mut current = started_with;
+                    let mut spent = [100, 0];
+                    let mut paused = true;
+                    let mut reservation_denied = false;
+                    for event in [first, second, third] {
+                        match event {
+                            Resume if !blocked => {
+                                current = 1;
+                                paused = false;
+                            }
+                            Resume => {}
+                            LateUsage => spent[started_with] += 1,
+                            Recheck if spent[current] >= 100 => {
+                                paused = true;
+                                reservation_denied = true;
+                            }
+                            Recheck => {}
+                        }
+                        if paused != (current == started_with) || spent[1] != 0 {
+                            return false;
+                        }
+                    }
+                    if blocked && !reservation_denied {
+                        return false;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    println!("budget stop / resume: {checked} schedules");
+    checked == 12
+}
+
 fn main() -> ExitCode {
     let mut allok = true;
     let p1 = [
@@ -4505,6 +4556,7 @@ fn main() -> ExitCode {
     allok &= session_stop::check(tr);
     println!();
     allok &= team_stop::check(tr);
+    allok &= budget_races();
     println!();
     allok &= stop_check::check(tr);
     println!();

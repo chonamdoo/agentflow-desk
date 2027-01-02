@@ -209,6 +209,16 @@ pub(crate) async fn resume_session(
             None => db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?,
         };
         if has_live_runner {
+            if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false)
+                && let Some(turn_id) = val.get("turnId").and_then(Value::as_str)
+            {
+                crate::policy_shadow::park_queued_turn_provenance_db(
+                    db,
+                    &sid_c,
+                    turn_id,
+                    crate::policy_shadow::narrow_turn_provenance(last_sender, rec_provenance),
+                )?;
+            }
             return Ok((val, None));
         }
         if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {

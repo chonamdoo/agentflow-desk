@@ -7,6 +7,7 @@ use af_desk_db::restart_continue::{
     GONE_CODE, RestartContinue, RestartContinueCheck, RestartContinueReason,
 };
 use af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE;
+use af_desk_db::team_budget::TEAM_BUDGET_SPENT;
 use af_desk_db::turn_results::TurnNoticeInput;
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::host_mode::HostMode;
@@ -80,6 +81,7 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
         return later();
     }
     crate::session_cli_process::refresh_unverified_for_session(&runtime.db, &cut.session_id).await;
+    crate::cut_turn_usage::recover_cut_turns(&runtime.db, Some(&cut.session_id)).await;
     let data_dir = runtime.data_dir.clone();
     let looked_at = cut.clone();
     let verdict = run_db(&runtime.db, move |db| {
@@ -114,15 +116,13 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
             return later();
         }
         Verdict::Refused(reason) => {
-            let Ok(drains) = close(runtime, &cut, reason).await else {
-                return later();
-            };
+            let closed = close(runtime, &cut, reason).await;
             drop(session_guard);
             drop(policy_guard);
-            if drains {
+            if let Ok(true) = closed {
                 send_the_line(runtime, &cut.session_id).await;
             }
-            return RestartStep::Settled;
+            return settle(closed);
         }
     };
     let slot = match find_work_place(runtime, &cut.session_id, pm_enabled).await {
@@ -130,6 +130,16 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
         Ok(WorkPlace::Admitted(slot)) => Some(slot),
         Ok(WorkPlace::Stopped) => {
             return settle(close(runtime, &cut, RestartContinueReason::Stopped).await);
+        }
+        Ok(WorkPlace::TeamsFull) => {
+            crate::held_queue::tell_waiting_for_team_slot(
+                &runtime.db,
+                &runtime.realtime,
+                &cut.session_id,
+                &cut.cut_turn_id,
+            )
+            .await;
+            return later();
         }
         Ok(WorkPlace::Full) | Err(_) => return later(),
     };
@@ -161,6 +171,18 @@ async fn continue_cut_turn(runtime: &LimitResumeRuntime, cut: RestartContinue) -
             .contains(&code) =>
         {
             return later();
+        }
+        Err(DbError::Conflict {
+            code: TEAM_BUDGET_SPENT,
+            ..
+        }) => {
+            let closed = close(runtime, &cut, RestartContinueReason::Budget).await;
+            drop(session_guard);
+            drop(policy_guard);
+            if let Ok(true) = closed {
+                send_the_line(runtime, &cut.session_id).await;
+            }
+            return settle(closed);
         }
         Err(DbError::Forbidden { .. }) => {
             return settle(close(runtime, &cut, RestartContinueReason::PolicyDenied).await);
@@ -312,6 +334,9 @@ const fn why_not_continued(reason: RestartContinueReason) -> Option<&'static str
         ),
         RestartContinueReason::PolicyDenied => Some(
             "지금 설정이나 권한으로는 시작할 수 없어 자동으로 잇지 않았어요. 설정을 확인하고 이어 하기를 눌러 주세요.",
+        ),
+        RestartContinueReason::Budget => Some(
+            "이 팀이 정한 양을 모두 써서 자동으로 잇지 않았어요. 이어 하기를 누르면 100만을 더 쓸 수 있어요.",
         ),
         RestartContinueReason::Unavailable => Some(
             "문제가 생겨 자동으로 잇지 않았어요. 작업 폴더와 첨부 파일이 그대로인지 보고 이어 하기를 눌러 주세요.",

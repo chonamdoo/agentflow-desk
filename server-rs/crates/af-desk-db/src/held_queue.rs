@@ -9,6 +9,7 @@ use crate::models::{
     QueuedMessageRecord, TURN_STOP_REASON_SYSTEM_INTERRUPTED, serialize_session_record_value,
 };
 use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
+use crate::team_budget::{TeamSlot, team_slot_on_conn};
 use crate::write::{append_event_on_conn, now_iso, set_policy_flag_on_tx, with_write_tx};
 use crate::write_sessions::{
     clear_home_bound_turn_flag_on_tx, finalize_aborted_subagents_on_conn, queued_owner_message_id,
@@ -43,6 +44,7 @@ pub enum PreStartTurnOutcome {
     Ready,
     Held,
     BlockedByHeld,
+    WaitsForTeamSlot,
     NotQueued,
 }
 
@@ -1356,6 +1358,7 @@ impl DeskDb {
         service_tier_supported: Option<&dyn Fn(&str, Option<&str>, &str) -> bool>,
     ) -> Result<(PreStartTurnOutcome, bool), DbError> {
         let now = now_iso();
+        let team_turn_limit = self.team_turn_limit();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let row: Option<TurnPreStartRow> = tx
@@ -1387,9 +1390,6 @@ impl DeskDb {
                 }
                 let session = get_session_on_conn(tx, session_id)?;
                 if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)? {
-                    return Ok((PreStartTurnOutcome::BlockedByHeld, false));
-                }
-                if !crate::restart_continue::lets_line_start_on_conn(tx, session_id)? {
                     return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                 }
                 if !allow_held {
@@ -1426,14 +1426,18 @@ impl DeskDb {
                             return Ok((PreStartTurnOutcome::Held, changed));
                         }
                     }
-                    if held_state.as_deref() == Some(HELD_STATE_ARCHIVED_LEFTOVER) {
-                        tx.execute(
-                            "UPDATE turns SET held_state = NULL, held_reason = NULL
-                             WHERE session_id = ?1 AND id = ?2",
-                            params![session_id, turn_id],
-                        )?;
-                    }
-                } else if matches!(
+                }
+                if !crate::restart_continue::lets_line_start_on_conn(tx, session_id)?
+                    || crate::team_budget::holds_back_line_on_conn(tx, session_id)?
+                {
+                    return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                }
+                if team_slot_on_conn(tx, session_id, Some(turn_id), team_turn_limit)?
+                    == TeamSlot::Full
+                {
+                    return Ok((PreStartTurnOutcome::WaitsForTeamSlot, false));
+                }
+                if matches!(
                     held_state.as_deref(),
                     Some(HELD_STATE_HELD) | Some(HELD_STATE_ARCHIVED_LEFTOVER)
                 ) {
@@ -1441,6 +1445,14 @@ impl DeskDb {
                         "UPDATE turns SET held_state = NULL, held_reason = NULL
                          WHERE session_id = ?1 AND id = ?2",
                         params![session_id, turn_id],
+                    )?;
+                }
+                if crate::team_budget::is_team_spent_on_conn(tx, session_id)? {
+                    crate::team_budget::renew_team_to_continue_on_conn(tx, session_id)?;
+                }
+                if crate::restart_continue::holds_back_host_on_conn(tx, session_id)? {
+                    crate::restart_continue::close_restart_continue_on_conn(
+                        tx, session_id, crate::restart_continue::RestartContinueReason::Replaced,
                     )?;
                 }
                 let started = DeskDb::start_queued_turn_on_tx(
@@ -1452,7 +1464,10 @@ impl DeskDb {
                     service_tier_supported,
                 )?;
                 if !started {
-                    return Ok((PreStartTurnOutcome::NotQueued, false));
+                    return Err(DbError::Conflict {
+                        code: "queued_turn_missing",
+                        message: format!("Queued turn {turn_id} is no longer waiting"),
+                    });
                 }
                 let resolved = if allow_held {
                     resolve_held_inbox_if_empty_on_tx(tx, session_id, &now)?

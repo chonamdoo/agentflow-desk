@@ -192,6 +192,14 @@ fn codex_cut(tokens: i64) -> Vec<Value> {
     steps
 }
 
+fn codex_cut_at_limit(tokens: i64) -> Vec<Value> {
+    let mut steps = codex_opening("lead");
+    let count = codex_count(&codex_usage(tokens));
+    steps.push(json!(["write", "rollout:lead", [count]]));
+    steps.push(json!(["gate", "never"]));
+    steps
+}
+
 fn cut_by_share(tokens: i64) -> Vec<Value> {
     let mut steps = codex_opening("lead");
     steps.push(json!(["send", {"type": "token_count",
@@ -226,6 +234,42 @@ fn codex_team(recording: &Value, hold: bool) -> Vec<Value> {
         .find_map(|row| row.pointer("/payload/info/total_token_usage"))
         .expect("leader total");
     steps.extend(codex_closing(last));
+    steps
+}
+
+fn codex_with_mate(lead: i64, mate: i64, gate: Option<&str>) -> Vec<Value> {
+    let spawned = |stage: &str, status: &str| {
+        json!({"type": stage, "item": {"id": "spawn0", "type": "collab_tool_call",
+            "tool": "spawn_agent", "sender_thread_id": "@id:lead",
+            "receiver_thread_ids": ["@id:mate0"], "prompt": null, "agents_states": {},
+            "status": status}})
+    };
+    let usage = codex_usage(lead);
+    let mut steps = codex_opening("lead");
+    steps.push(json!(["write", "rollout:lead", [codex_count(&usage)]]));
+    steps.extend(sends(&[
+        spawned("item.started", "in_progress"),
+        spawned("item.completed", "completed"),
+    ]));
+    let started = |turn: &str, parent: Option<&str>| {
+        json!({"timestamp": "@now", "type": "event_msg", "payload": {"type": "task_started",
+            "turn_id": turn, "turn_attribution": {"parent_turn_id": parent,
+                "root_turn_id": "turn-1"}}})
+    };
+    let record = json!({"timestamp": "@now", "type": "token_usage_record", "payload": {
+        "turn_id": "turn-2", "root_turn_id": "turn-1", "turn_token_usage": codex_usage(mate)}});
+    let rows = json!([
+        {"timestamp": "@now", "type": "session_meta", "payload": {"agent_path": "/root/alpha"}},
+        started("turn-1", None),
+        started("turn-2", Some("turn-1")),
+        record,
+        codex_count(&codex_usage(mate)),
+    ]);
+    steps.push(json!(["write", "rollout:mate0", rows]));
+    if let Some(gate) = gate {
+        steps.push(json!(["gate", gate]));
+    }
+    steps.extend(codex_closing(&usage));
     steps
 }
 
@@ -440,8 +484,12 @@ impl Room {
                 .get(&format!("/api/sessions/{}/snapshot", self.sid))
                 .await;
             let turns = snap["turns"].as_array().expect("turns");
-            if snap["session"]["status"] != "running" && turns.len() == self.turns {
-                return turns[self.turns - 1]["status"].clone();
+            let last = turns.last().map_or(&Value::Null, |turn| &turn["status"]);
+            if snap["session"]["status"] != "running"
+                && turns.len() == self.turns
+                && last != "queued"
+            {
+                return last.clone();
             }
             assert!(tokio::time::Instant::now() < deadline, "{snap}");
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -477,6 +525,22 @@ impl Room {
     async fn killed_and_started_again(&mut self) {
         self.server.kill().await.expect("kill server");
         self.start_again().await;
+    }
+
+    async fn budget_notices(&self) -> Vec<Value> {
+        let path = format!("/api/sessions/{}/snapshot", self.sid);
+        let snap = self.get(&path).await;
+        let items = snap["items"].as_array().expect("items");
+        let is_ours = |item: &&Value| {
+            let code = item["code"].as_str().unwrap_or_default();
+            item["kind"] == "notice" && code.starts_with("team_budget_")
+        };
+        items
+            .iter()
+            .map(|entry| &entry["item"])
+            .filter(is_ours)
+            .cloned()
+            .collect()
     }
 
     fn with_db<T>(&self, read: impl FnOnce(&DeskDb) -> T) -> T {
@@ -903,7 +967,7 @@ async fn codex_adds_only_what_a_thread_grew_across_cuts_and_resumes() {
 async fn a_codex_total_without_a_known_start_never_claims_to_be_complete() {
     let turns = [
         codex_finished(600_000),
-        codex_finished(900_000),
+        codex_with_mate(900_000, 50_000, None),
         codex_finished(950_000),
     ];
     let mut room = Room::open("codex", &turns, &[]).await;
@@ -918,7 +982,7 @@ async fn a_codex_total_without_a_known_start_never_claims_to_be_complete() {
         .expect("forget the thread totals");
     });
     room.start_again().await;
-    for (total, sum) in [(900_000, 1_500_000), (950_000, 1_550_000)] {
+    for (total, sum) in [(900_000, 1_550_000), (950_000, 1_600_000)] {
         room.say().await;
         assert_eq!(room.turn_end().await, "completed");
         assert_eq!(room.usage().await, (sum, false));
@@ -926,6 +990,12 @@ async fn a_codex_total_without_a_known_start_never_claims_to_be_complete() {
         room.with_db(|db| confirm_last_codex_turn_again(db, &room.sid, total));
         room.start_again().await;
         assert_eq!(room.usage().await, (sum, false), "confirmed again");
+        let told = room.budget_notices().await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0]["data"]["baseline"], "missing", "{told:?}");
+        assert_eq!(told[0]["data"]["usedTokens"], 950_000, "{told:?}");
+        let message = told[0]["message"].as_str().expect("message");
+        assert!(message.contains("옛 대화라 실제보다 많게 셌을 수 있어요"));
     }
     shutdown_subagent_server(&mut room.server).await;
     let (threads, unsure) = room.with_db(|db| {
@@ -987,6 +1057,31 @@ async fn a_stopped_team_keeps_its_share_and_the_switch_leaves_only_the_leader() 
     room.post("interrupt", json!({})).await;
     assert_eq!(room.turn_end().await, "interrupted");
     assert_eq!(room.usage().await, (154_724, false));
+    room.stop().await;
+
+    let turns = [
+        codex_with_mate(500_000, 350_000, Some("killed")),
+        codex_cut_at_limit(700_000),
+        codex_finished(750_000),
+    ];
+    let mut room = Room::open("codex", &turns, &[]).await;
+    room.reached("killed").await;
+    room.usage_when(|(total, _)| total == 850_000).await;
+    let goes_on = json!({"sessions": {"continueAfterRestart": true}});
+    room.ask(Method::PATCH, "/api/settings", goes_on).await;
+    room.killed_and_started_again().await;
+    room.turns += 1;
+    assert_eq!(room.turn_end().await, "interrupted");
+    assert_eq!(room.usage().await, (1_050_000, false));
+    let told = room.budget_notices().await;
+    let codes: Vec<&Value> = told.iter().map(|notice| &notice["code"]).collect();
+    assert_eq!(codes, ["team_budget_warning", "team_budget_spent"]);
+    room.killed_and_started_again().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(room.turn_end().await, "interrupted");
+    room.say().await;
+    assert_eq!(room.turn_end().await, "completed");
+    assert_eq!(room.budget_notices().await, told);
     room.stop().await;
 
     let mut agy = agy_team(&recorded["agy_team"]);

@@ -120,9 +120,10 @@ enum Mutation {
     ServerMessageAfterBudget,
     SendNowOverlapsTeam,
     WaitForUnreadable,
+    ChargeLateUsageToNewTurn,
 }
 
-const MUTATIONS: [(Mutation, &str); 28] = [
+const MUTATIONS: [(Mutation, &str); 29] = [
     (Mutation::CloseOnFirstAnswer, "TT1"),
     (Mutation::CloseOnStaleAnswer, "TT1"),
     (Mutation::CloseWithoutNotice, "TT1"),
@@ -151,6 +152,7 @@ const MUTATIONS: [(Mutation, &str); 28] = [
     (Mutation::CloseWhileToolRuns, "TT18"),
     (Mutation::AcceptMissingResult, "TT19"),
     (Mutation::WaitForUnreadable, "L_TT"),
+    (Mutation::ChargeLateUsageToNewTurn, "TT20"),
 ];
 
 fn init(by_user: bool) -> State {
@@ -288,6 +290,9 @@ fn violation(prev: &State, next: &State, label: &str) -> Option<&'static str> {
         return Some("TT12 상한을 넘은 턴이 계속 돎");
     }
     if !prev.second && next.second {
+        if prev.budget_stop && next.used != Used::Low {
+            return Some("TT20 지난 턴의 늦은 사용량을 새 팀에 더함");
+        }
         if prev.budget_stop
             && !label.starts_with("env:사람")
             && (prev.from_server || !matches!(prev.message, Message::Queued | Message::Unsure))
@@ -808,6 +813,9 @@ fn transitions(s: &State, m: &Mutation) -> Vec<Step<State>> {
             && (!(s.budget_stop && s.from_server) || m == Mutation::ServerMessageAfterBudget)
         {
             let mut next = next_turn(s, !s.narrow && !s.from_server);
+            if s.budget_stop && m == Mutation::ChargeLateUsageToNewTurn {
+                next.used = Used::Near;
+            }
             next.message = Message::Handled;
             push(
                 &mut out,

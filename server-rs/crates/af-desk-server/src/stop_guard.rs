@@ -1,3 +1,4 @@
+use af_desk_db::team_budget::{TEAM_BUDGET_SPENT, TEAM_BUDGET_SPENT_MESSAGE};
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
@@ -61,12 +62,20 @@ pub fn enforce_stop_policy(
 pub enum StopEnforceError {
     Denied(PolicyDenyReason),
     StateUnavailable(DbError),
+    TeamBudgetSpent,
 }
 
 impl StopEnforceError {
     pub fn http_response(self, csp_host: Option<&str>, skip_csp: bool) -> Response<Full<Bytes>> {
         match self {
             Self::Denied(reason) => stop_deny_http_response(reason, csp_host, skip_csp),
+            Self::TeamBudgetSpent => crate::routes_wave0::json_error_opts(
+                StatusCode::CONFLICT,
+                TEAM_BUDGET_SPENT,
+                TEAM_BUDGET_SPENT_MESSAGE,
+                csp_host,
+                skip_csp,
+            ),
             Self::StateUnavailable(err) => match err {
                 DbError::NotFound { code, message } => crate::routes_wave0::json_error_opts(
                     StatusCode::NOT_FOUND,
@@ -149,12 +158,14 @@ impl StopEnforceError {
         match self {
             Self::Denied(reason) => reason.as_str(),
             Self::StateUnavailable(_) => unavailable_code,
+            Self::TeamBudgetSpent => TEAM_BUDGET_SPENT,
         }
     }
 
     pub fn message(&self) -> String {
         match self {
             Self::Denied(reason) => stop_deny_message(*reason).to_string(),
+            Self::TeamBudgetSpent => TEAM_BUDGET_SPENT_MESSAGE.to_string(),
             Self::StateUnavailable(err) => {
                 log_stop_state_unavailable(err);
                 STOP_STATE_UNAVAILABLE_MESSAGE.to_string()

@@ -36,7 +36,17 @@ impl DeskDb {
         session_id: &str,
         holds_work: impl FnOnce(&crate::models::SessionRecord) -> bool,
     ) -> Result<agent_facts::AgentFacts, DbError> {
-        SessionsDb(&self.handle).read_agent_facts(session_id, holds_work)
+        let mut facts = SessionsDb(&self.handle).read_agent_facts(session_id, holds_work)?;
+        if let Some(work) = facts.work.as_mut() {
+            for task in work.tasks.iter().filter(|task| !task.is_accepted()) {
+                if let Some(id) = task.session_id.as_deref()
+                    && let Some(session) = work.sessions.get_mut(id)
+                {
+                    session.waits_for_team_slot = self.waits_for_team_slot(id)?;
+                }
+            }
+        }
+        Ok(facts)
     }
 
     pub fn pm_work_session_notes(&self, session_id: &str) -> Result<WorkSessionNotes, DbError> {
@@ -70,6 +80,10 @@ impl DeskDb {
 
     pub fn list_pm_work_parents(&self) -> Result<Vec<String>, DbError> {
         SessionsDb(&self.handle).list_pm_work_parents()
+    }
+
+    pub fn pause_spent_pm_teams(&self, parent_session_id: &str) -> Result<usize, DbError> {
+        SessionsDb(&self.handle).pause_spent_pm_teams(parent_session_id)
     }
 
     pub fn pm_work_plan_parent(&self, plan_id: &str) -> Result<Option<String>, DbError> {

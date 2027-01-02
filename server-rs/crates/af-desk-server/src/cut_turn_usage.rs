@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use af_desk_db::rusqlite::{OptionalExtension, params};
+use af_desk_db::team_budget::check_team_budget_on_tx;
 use af_desk_db::write_usage::{
-    RecoveredUsage, recover_cut_turn_usage_on_conn, usage_open_turn_key, usage_open_turn_key_prefix,
+    RecoveredUsage, UsageStage, recover_cut_turn_usage_on_conn, usage_open_turn_key,
+    usage_open_turn_key_prefix,
 };
 use af_desk_db::{DbError, DeskDb, RecordTurnUsageInput};
 use chrono::{DateTime, Utc};
@@ -202,6 +204,12 @@ fn settle(db: &DeskDb, left: &LeftOpen, recovered: Option<&RecoveredUsage>) -> R
                 ..RecordTurnUsageInput::default()
             };
             recover_cut_turn_usage_on_conn(tx, turn, recovered)?;
+            check_team_budget_on_tx(
+                tx,
+                &left.turn.session_id,
+                &left.usage_turn_id,
+                UsageStage::Cut,
+            )?;
         }
         tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&left.key])?;
         Ok(())

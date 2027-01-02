@@ -2654,7 +2654,8 @@ async fn run_room_cli_pass(
                         params.model.map(ToString::to_string),
                     ))
                 }
-                crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
+                crate::policy_shadow::StopEnforceError::StateUnavailable(_)
+                | crate::policy_shadow::StopEnforceError::TeamBudgetSpent => {
                     TurnExecutionResult::Stopped {
                         trigger: StopTrigger::RoomInactive,
                         unsettled_tokens: 0,

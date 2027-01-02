@@ -5089,6 +5089,15 @@ pub async fn handle(
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         if let Some(turn) = turn {
                             turn.spawn(ctx.db, &ctx.state.session, ctx.realtime, ctx.data_dir);
+                        } else {
+                            crate::session_runner::drain_next_queued_turn(
+                                ctx.db,
+                                &ctx.state.session,
+                                ctx.realtime,
+                                ctx.data_dir,
+                                &sid,
+                            )
+                            .await;
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                     }

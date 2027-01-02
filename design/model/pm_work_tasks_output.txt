@@ -143,7 +143,8 @@ D22 작업 세션 변이 검출: 10 / 10
   CloseWhileToolRuns -> TT18
   AcceptMissingResult -> TT19
   WaitForUnreadable -> L_TT
-팀 턴 변이 검출: 28 / 28
+  ChargeLateUsageToNewTurn -> TT20
+팀 턴 변이 검출: 29 / 29
 결과 요청 모델  상태 135  전이 214  반례 0  순환 0
   도달 earlier_result_accepted_while_next_team_works
   도달 earlier_result_outlives_a_lost_later_team

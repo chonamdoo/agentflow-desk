@@ -2350,6 +2350,7 @@ impl DeskDb {
                     let _ = upsert_completion_check_item_on_conn(tx, &fresh, None, &now)?;
                     return Ok(TryStartAutoTurnOutcome::Closed(fresh));
                 };
+                crate::team_budget::refuse_spent_team_on_conn(tx, &chain.session_id)?;
                 let chain_updated = tx.execute(
                     "UPDATE completion_check_chains \
                      SET state = 'retry_running', updated_at = ?2 \
@@ -2376,6 +2377,7 @@ impl DeskDb {
                         message: format!("Queued completion check turn {auto_turn_id} missing"),
                     });
                 }
+                crate::team_budget::pin_started_turn_on_conn(tx, &chain.session_id, auto_turn_id)?;
                 tx.execute(
                     "UPDATE sessions SET status = 'running', updated_at = ?2 WHERE id = ?1",
                     params![chain.session_id, now],

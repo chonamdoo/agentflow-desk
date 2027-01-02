@@ -745,6 +745,22 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
         })
     }
 
+    fn start_waiting_line<'a>(
+        &'a self,
+        db: &'a Arc<DeskDb>,
+        realtime: &'a Arc<Batch4State>,
+        data_dir: &'a Path,
+        session_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(crate::session_runner::drain_next_queued_turn(
+            db,
+            &self.0.session,
+            realtime,
+            data_dir,
+            session_id,
+        ))
+    }
+
     fn wake_pm<'a>(
         &'a self,
         db: &'a Arc<DeskDb>,
