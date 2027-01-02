@@ -8511,13 +8511,9 @@ async fn has_open_pm_work_request_for_turn(
 ) -> bool {
     let sid = session_id.to_string();
     let tid = turn_id.to_string();
-    run_db(db, move |d| {
-        Ok(d.pm_work_task_for_session(&sid)?
-            .and_then(|task| task.open_request().cloned())
-            .is_some_and(|req| req.turn_id.as_deref() == Some(tid.as_str())))
-    })
-    .await
-    .unwrap_or(false)
+    run_db(db, move |d| d.has_pm_work_request_for_turn(&sid, &tid))
+        .await
+        .unwrap_or(false)
 }
 
 fn turn_team_results(
@@ -16489,10 +16485,10 @@ pub fn spawn_session_turn_holding_workspace(
             emit_native_provider_limit: true,
         };
         let genui_blocks = match &outcome {
-            Ok(output) => {
+            Ok(output) if output.reply == TurnReply::Answered => {
                 build_session_turn_genui_blocks(&db, &data_dir, &session, &output.parsed.text).await
             }
-            Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
+            Ok(_) | Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
         let mut pending_turn_results = turn_results.stage().await;
         let prepared_checkpoint = if outcome.is_ok() {

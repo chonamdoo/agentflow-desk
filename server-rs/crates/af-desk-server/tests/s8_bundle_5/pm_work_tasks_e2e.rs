@@ -11130,6 +11130,14 @@ for line in sys.stdin:
         "say": "",
         "steps": [work_tool("submit_result", json!({ "title": "Missing content" }))]
     }));
+    fx.rule_with(json!({
+        "when": "# claude-early",
+        "say": "",
+        "steps": [
+            work_tool("submit_result", json!({ "title": "Early result", "content": "done" })),
+            { "hold": "claude-early" }
+        ]
+    }));
     let mut slices = vec![
         slice(
             "claude-ok",
@@ -11143,6 +11151,11 @@ for line in sys.stdin:
         ),
         slice(
             "claude-bad",
+            claude.id(),
+            json!({ "completion": "human_approval" }),
+        ),
+        slice(
+            "claude-early",
             claude.id(),
             json!({ "completion": "human_approval" }),
         ),
@@ -11180,6 +11193,60 @@ for line in sys.stdin:
         }
     };
 
+    fx.held("claude-early").await;
+    let early_view = fx
+        .until(&desk, "claude-early request opened", |view| {
+            task(view, "claude-early")["request"]["id"].is_string()
+        })
+        .await;
+    let early = task(&early_view, "claude-early");
+    let early_sid = early["sessionId"].as_str().expect("early sid").to_string();
+    let (early_status, early_resp) = fx
+        .answer(
+            &early,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(early_status, StatusCode::OK, "{early_resp}");
+    let after_early = fx
+        .until(&desk, "claude-early accepted before turn end", |view| {
+            task(view, "claude-early")["request"].is_null()
+        })
+        .await;
+    assert_eq!(
+        task(&after_early, "claude-early")["status"],
+        "done",
+        "{after_early}"
+    );
+    fx.release("claude-early");
+    let early_snap = wait_turn_done(early_sid.clone(), 1).await;
+    assert_eq!(
+        early_snap["turns"][0]["status"], "completed",
+        "{early_snap}"
+    );
+    assert!(early_snap["turns"][0]["error"].is_null(), "{early_snap}");
+    let early_turn_id = early_snap["turns"][0]["id"]
+        .as_str()
+        .expect("early turn id");
+    assert!(
+        !fx.db()
+            .has_pm_work_request_for_turn(&early_sid, early_turn_id)
+            .expect("flag check"),
+        "turn flag must be cleared after turn completion"
+    );
+    let early_text = early_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| &row["item"])
+        .find(|item| item["kind"] == "assistant_message")
+        .and_then(|item| item["text"].as_str())
+        .expect("early assistant message");
+    assert!(
+        early_text.is_empty(),
+        "claude-early leaked text: {early_text}"
+    );
+
     let view = fx
         .until(&desk, "empty-reply tasks settled", |view| {
             let ok_names: &[&str] = if cfg!(target_os = "macos") {
@@ -11187,10 +11254,11 @@ for line in sys.stdin:
             } else {
                 &["claude-ok", "codex-ok"]
             };
-            ok_names.iter().all(|name| {
-                task(view, name)["status"] == "needs_review"
-                    && task(view, name)["reason"] == "result"
-            })
+            task(view, "claude-bad")["sessionId"].is_string()
+                && ok_names.iter().all(|name| {
+                    task(view, name)["status"] == "needs_review"
+                        && task(view, name)["reason"] == "result"
+                })
         })
         .await;
 

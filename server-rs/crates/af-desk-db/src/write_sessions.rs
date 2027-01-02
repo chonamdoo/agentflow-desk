@@ -6308,6 +6308,7 @@ impl DeskDb {
             record_delivered_input(tx, sid, tid, trid, &item)?;
         }
         clear_home_bound_turn_flag_on_tx(tx, sid, trid)?;
+        crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, sid, trid)?;
         let updated_val = serialize_session_record_value(&updated)?;
         append_event_on_conn(
             tx,
@@ -6490,6 +6491,20 @@ impl DeskDb {
                         |r| r.get::<_, i64>(0),
                     )?
                     != 0;
+                let effective_text = if has_unfinished && text.trim().is_empty() {
+                    tx.query_row(
+                        "SELECT json_extract(data, '$.text') FROM items \
+                         WHERE session_id = ?1 AND id = ?2 AND turn_id = ?3 AND thread_id = ?4",
+                        params![sid, unfinished_id, trid, tid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .filter(|prev| !prev.trim().is_empty())
+                    .unwrap_or_else(|| text.clone())
+                } else {
+                    text.clone()
+                };
                 let item_id = if has_unfinished {
                     unfinished_id
                 } else {
@@ -6499,7 +6514,7 @@ impl DeskDb {
                     "id": item_id,
                     "kind": "assistant_message",
                     "status": "completed",
-                    "text": text
+                    "text": effective_text
                 });
                 if let Some(evidence) = file_evidence {
                     item_json["fileEvidence"] = evidence;
@@ -6542,6 +6557,7 @@ impl DeskDb {
                 )?;
                 cancel_open_tool_calls_on_conn(tx, Some(&sid), &now)?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
+                crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, &sid, &trid)?;
                 let has_runnable_queued =
                     crate::held_queue::has_runnable_queued_turn_on_conn(tx, &sid)?;
                 tx.execute(
@@ -6997,6 +7013,7 @@ impl DeskDb {
                     params![sid, trid, now, error_json],
                 )?;
                 clear_home_bound_turn_flag_on_tx(tx, &sid, &trid)?;
+                crate::pm_swarm::work::clear_work_request_turn_flag_on_conn(tx, &sid, &trid)?;
                 finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                 let clear_resume = i64::from(
                     is_resume_poisoning_failure_code(Some(code.as_str()))
