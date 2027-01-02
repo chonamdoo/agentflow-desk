@@ -800,7 +800,7 @@ impl TurnLauncher for AgyAdapter {
             })
             .flatten(),
             attachments: request.attachments.to_vec(),
-            extra_readable_dirs: request.extra_readable_dirs.to_vec(),
+            extra_readable_dirs: request.allowed_extra_readable_dirs().to_vec(),
             extra_attachment_roots: Vec::new(),
             require_inline_image: false,
         };
@@ -814,7 +814,7 @@ impl TurnLauncher for AgyAdapter {
             args.push(SANDBOX_ARG.to_string());
         }
         let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
-        for extra_dir in request.extra_readable_dirs {
+        for extra_dir in request.allowed_extra_readable_dirs() {
             if !extra_dir.as_os_str().is_empty()
                 && !readable_dirs.iter().any(|existing| existing == extra_dir)
             {

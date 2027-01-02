@@ -2339,7 +2339,7 @@ impl ClaudeAdapter {
             None => {
                 let mut dirs =
                     crate::chat_attachments::collect_attachment_parent_dirs(request.attachments);
-                for extra_dir in request.extra_readable_dirs {
+                for extra_dir in request.allowed_extra_readable_dirs() {
                     if !extra_dir.as_os_str().is_empty()
                         && !dirs.iter().any(|existing| existing == extra_dir)
                     {
@@ -2371,8 +2371,7 @@ impl ClaudeAdapter {
         }
         let has_attachments = !request.attachments.is_empty();
         let has_web_url = request.permission.grants_web_url(request.prompt);
-        let has_extra_readable_dirs = !request.extra_readable_dirs.is_empty()
-            && request.permission.profile() != ToolProfile::NoTools;
+        let has_extra_readable_dirs = !request.allowed_extra_readable_dirs().is_empty();
         if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
             let mut scoped_rules: Vec<String> = Vec::new();
             if let Some(cwd) = effective_cwd {
