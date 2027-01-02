@@ -607,8 +607,8 @@ impl ProviderAdapter for GrokAdapter {
         capabilities: Capabilities {
             room_routing: BotRouting::ResponseTags,
             bot_routing: BotRouting::ResponseTags,
-            auto_fallback: false,
-            auto_fallback_priority: None,
+            auto_fallback: true,
+            auto_fallback_priority: Some(4),
             af_coding_delegation: false,
             text_only_one_shot: true,
             display_only_text: None,

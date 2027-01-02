@@ -1,5 +1,4 @@
 agy af_coding_delegation #5017
-agy auto_fallback #5004
 agy concurrent_multi_account #5012
 agy history_hide #5010
 agy identity_verification #5012
@@ -20,7 +19,6 @@ codex live_tool_approval #4996
 codex reports_compaction #5008
 codex subagent_stop #4996
 grok af_coding_delegation #5017
-grok auto_fallback #5004
 grok history_hide #5010
 grok reports_compaction #5008
 grok room_routing #5013

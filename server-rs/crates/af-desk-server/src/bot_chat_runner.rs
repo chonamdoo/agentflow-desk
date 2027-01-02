@@ -5648,7 +5648,32 @@ fn is_auto_poolable_harness(harness: &str) -> bool {
     SupportedProvider::from_id(harness).is_ok_and(|p| p.descriptor().capabilities.auto_fallback)
 }
 
+fn retain_auto_slots(
+    slots: &mut Vec<ResolvedSubagentSlot>,
+    data_dir: &Path,
+    primary_provider: &str,
+    primary_account_id: Option<&str>,
+) {
+    let mut seen = std::collections::BTreeSet::new();
+    slots.retain(|slot| {
+        let Ok(provider) = SupportedProvider::from_id(&slot.harness) else {
+            return false;
+        };
+        provider.descriptor().capabilities.auto_fallback
+            && crate::providers::read_only_supported(Some(data_dir), provider)
+            && (provider.account_capabilities().supports_multi_account()
+                || ((slot.harness != primary_provider
+                    || slot.account_id.as_deref() == primary_account_id)
+                    && seen.insert(slot.harness.clone())))
+    });
+    slots.truncate(SUBAGENT_MAX_SLOTS);
+    for (idx, item) in slots.iter_mut().enumerate() {
+        item.slot = idx;
+    }
+}
+
 fn build_auto_account_slots(
+    data_dir: &Path,
     eligible_accounts: &[EligibleAccount],
     primary_provider: &str,
     primary_account_id: Option<&str>,
@@ -5662,10 +5687,7 @@ fn build_auto_account_slots(
     });
     let mut non_primary = Vec::new();
     let mut matching_primary = Vec::new();
-    for acc in eligible_accounts
-        .iter()
-        .filter(|acc| is_auto_poolable_harness(&acc.harness))
-    {
+    for acc in eligible_accounts {
         let effort = SupportedProvider::from_id(&acc.harness)
             .ok()
             .and_then(|provider| {
@@ -5694,11 +5716,89 @@ fn build_auto_account_slots(
     }
     let mut combined = non_primary;
     combined.extend(matching_primary);
-    combined.truncate(SUBAGENT_MAX_SLOTS);
-    for (idx, item) in combined.iter_mut().enumerate() {
-        item.slot = idx;
-    }
+    retain_auto_slots(
+        &mut combined,
+        data_dir,
+        primary_provider,
+        primary_account_id,
+    );
     combined
+}
+
+fn filter_bot_candidates(
+    db: &DeskDb,
+    data_dir: &Path,
+    accounts: &mut [Value],
+    windows: &[RateLimitWindowRecord],
+) -> Result<BTreeMap<String, Option<String>>, DbError> {
+    let probes = crate::provider_secrets_store::read_probes_map(data_dir);
+    crate::account_failover::merge_probe_snapshots_into_accounts(accounts, &probes);
+    let mut exhausted: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let now = chrono::Utc::now();
+    if windows.iter().any(|w| w.used_percent == Some(100.0)) {
+        let (meta, _) = crate::quota_summary::load_active_window_meta_and_generations(db)?;
+
+        for window in windows {
+            let Some(scope) = crate::quota_summary::window_meta_lookup(&meta, window) else {
+                continue;
+            };
+            if !crate::account_failover::provider_account_capabilities_for(&window.provider)
+                .per_account_usage_source
+                || !crate::quota_summary::window_is_current(window, scope, now)
+            {
+                continue;
+            }
+            let (_, _, _, zero) =
+                crate::quota_summary::classify_window_quota_origin(window, Some(scope), None, now);
+            if zero == Some(true)
+                && accounts.iter().any(|a| {
+                    a["id"] == window.account_id && a["authGeneration"] == scope.auth_generation
+                })
+            {
+                let reset = exhausted.entry(window.account_id.clone()).or_default();
+                *reset = crate::account_failover::earliest_rfc3339(
+                    reset.as_deref(),
+                    window.resets_at.as_deref(),
+                );
+            }
+        }
+    }
+    for acc in accounts {
+        let Some(id) = acc["id"].as_str() else {
+            continue;
+        };
+        let Some(generation) = acc["authGeneration"].as_i64() else {
+            continue;
+        };
+        let failed = probes.get(id).is_some_and(|probe| {
+            let transient = probe
+                .failure_class
+                .as_deref()
+                .and_then(crate::account_auth_runtime::AccountFailureClass::parse)
+                .is_some_and(|failure| failure.is_transient_recheckable());
+            probe.auth_generation == Some(generation)
+                && (matches!(
+                    probe.auth_state.as_str(),
+                    "needs_login" | "not_connected" | "missing_key"
+                ) || (probe.auth_state == "error" && !transient)
+                    || probe.verification_state.as_deref() == Some("needs_login")
+                    || probe
+                        .login_expires_at
+                        .as_deref()
+                        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                        .is_some_and(|expires| expires <= now))
+        });
+        if failed
+            || matches!(
+                acc["failureClass"].as_str(),
+                Some("auth_required" | "cli_auth_expired" | "account_org_mismatch" | "cli_missing")
+            )
+            || crate::account_selection::account_is_billing_inactive(acc)
+        {
+            acc["enabled"] = Value::Bool(false);
+        }
+    }
+    Ok(exhausted)
 }
 
 fn resolve_subagent_pool_on_db(
@@ -5720,8 +5820,8 @@ fn resolve_subagent_pool_on_db(
 
     let disabled = read_disabled_providers(data_dir);
     let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
-    let accounts = db.list_provider_accounts().unwrap_or_default();
-    let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+    let windows = db.usage_limits()?.windows;
+    let mut accounts = db.list_provider_accounts()?;
     let secret_keys = read_vault_secret_keys(data_dir);
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -5771,8 +5871,14 @@ fn resolve_subagent_pool_on_db(
         }
     }
 
-    let eligible_accounts =
+    let exhausted = if config.mode == SUBAGENT_MODE_AUTO {
+        filter_bot_candidates(db, data_dir, &mut accounts, &windows)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut eligible_accounts =
         collect_eligible_accounts(&accounts, &disabled, &windows, &secret_keys, now_ms);
+    eligible_accounts.retain(|acc| !exhausted.contains_key(&acc.id));
     let explicit_slots = resolve_explicit_subagent_slots(
         &config.sub_agents,
         &accounts,
@@ -5782,33 +5888,27 @@ fn resolve_subagent_pool_on_db(
         now_ms,
         cached_discovery,
     );
-    let auto_slots = build_auto_account_slots(
-        &eligible_accounts,
-        primary_provider,
-        primary_account_id,
-        cached_discovery,
-    );
-    let auto_poolable_accounts = eligible_accounts
-        .iter()
-        .filter(|acc| is_auto_poolable_harness(&acc.harness))
-        .count();
-
     let slots = match config.mode.as_str() {
         SUBAGENT_MODE_MANUAL => explicit_slots,
         SUBAGENT_MODE_AUTO => {
-            let mut auto_explicit: Vec<ResolvedSubagentSlot> = explicit_slots
-                .into_iter()
-                .filter(|slot| is_auto_poolable_harness(&slot.harness))
-                .collect();
-            for (idx, item) in auto_explicit.iter_mut().enumerate() {
-                item.slot = idx;
-            }
-            if !config.sub_agents.is_empty() && !auto_explicit.is_empty() {
+            let mut auto_explicit = explicit_slots;
+            retain_auto_slots(
+                &mut auto_explicit,
+                data_dir,
+                primary_provider,
+                primary_account_id,
+            );
+            if !auto_explicit.is_empty() {
                 auto_explicit
-            } else if auto_poolable_accounts >= 2 {
-                auto_slots
             } else {
-                Vec::new()
+                let slots = build_auto_account_slots(
+                    data_dir,
+                    &eligible_accounts,
+                    primary_provider,
+                    primary_account_id,
+                    cached_discovery,
+                );
+                if slots.len() >= 2 { slots } else { Vec::new() }
             }
         }
         _ => Vec::new(),
@@ -6757,6 +6857,7 @@ async fn run_pass_with_failover_and_evidence(
     let owner_rotation_eligible = turn.initiator_kind == UsageInitiatorKind::Owner
         && turn.elevation_grant == af_protocol::policy::ElevationGrant::Owner
         && !live_class_b_disabled
+        && is_auto_poolable_harness(&norm_primary_provider)
         && crate::account_failover::provider_supports_owner_auto_rotation(provider_caps)
         && live_settings.is_owner_auto_rotate_enabled(&norm_primary_provider);
     let evidence_zero_side_effects =
@@ -6781,19 +6882,13 @@ async fn run_pass_with_failover_and_evidence(
         && evidence_zero_side_effects(&last_evidence, primary_cli.file_sink.as_ref())
     {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let data_dir_for_db = runtime.data_dir.clone();
-        let Ok((accounts, _windows)) = run_db(&runtime.db, move |db| {
-            let mut accounts = db.list_provider_accounts()?;
-            let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
-            crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
-            let windows = db.usage_limits()?.windows;
-            Ok((accounts, windows))
+        let Ok(max_attempts) = run_db(&runtime.db, |db| {
+            Ok(db.list_provider_accounts()?.len().min(16))
         })
         .await
         else {
             return Err(Box::new((last_err, last_evidence)));
         };
-        let max_attempts = accounts.len().min(16);
         let mut attempts_done = 0usize;
         let mut current_cursor_account = effective_failed_account
             .clone()
@@ -6813,15 +6908,11 @@ async fn run_pass_with_failover_and_evidence(
                 break;
             }
             let data_dir_iter = runtime.data_dir.clone();
-            let Ok((iter_accounts, iter_windows)) = run_db(&runtime.db, move |db| {
-                let mut accounts = db.list_provider_accounts()?;
-                let probes = crate::provider_secrets_store::read_probes_map(&data_dir_iter);
-                crate::account_failover::merge_probe_snapshots_into_accounts(
-                    &mut accounts,
-                    &probes,
-                );
+            let Ok((iter_accounts, iter_windows, exhausted)) = run_db(&runtime.db, move |db| {
                 let windows = db.usage_limits()?.windows;
-                Ok((accounts, windows))
+                let mut accounts = db.list_provider_accounts()?;
+                let exhausted = filter_bot_candidates(db, &data_dir_iter, &mut accounts, &windows)?;
+                Ok((accounts, windows, exhausted))
             })
             .await
             else {
@@ -6889,17 +6980,23 @@ async fn run_pass_with_failover_and_evidence(
                 attempted_account_ids.push(cand_id);
                 continue;
             }
-            if crate::account_failover::is_account_rate_limited(
-                &iter_windows,
-                &norm_primary_provider,
-                Some(&cand_id),
-                now_ms,
-            ) {
+            if exhausted.contains_key(&cand_id)
+                || crate::account_failover::is_account_rate_limited(
+                    &iter_windows,
+                    &norm_primary_provider,
+                    Some(&cand_id),
+                    now_ms,
+                )
+            {
                 let r = crate::account_failover::account_rate_limit_resets_at(
                     &iter_windows,
                     &norm_primary_provider,
                     Some(&cand_id),
                     now_ms,
+                );
+                let r = crate::account_failover::earliest_rfc3339(
+                    r.as_deref(),
+                    exhausted.get(&cand_id).and_then(Option::as_deref),
                 );
                 earliest_resets_at = crate::account_failover::earliest_rfc3339(
                     earliest_resets_at.as_deref(),
@@ -11701,7 +11798,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     }
 
     #[test]
-    fn subagent_pool_never_auto_pools_or_fails_over_onto_agy_but_keeps_manual_agy_slots() {
+    fn subagent_pool_checks_read_only_and_isolation_before_auto_delegation() {
         let dir = std::env::temp_dir().join(format!("bot-agy-pool-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
@@ -11721,9 +11818,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             }))
             .expect("account");
         }
-        let no_agy =
-            |slots: &[ResolvedSubagentSlot]| slots.iter().all(|slot| slot.harness != "agy");
-
         let codex_with_agy_accounts = resolve_subagent_pool_on_db(
             &db,
             &dir,
@@ -11779,23 +11873,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("mixed auto pool");
         assert_eq!(mixed_pool.slots.len(), 2);
-        assert!(no_agy(&mixed_pool.slots));
-        assert!(
-            !build_auto_account_slots(
-                &collect_eligible_accounts(
-                    &db.list_provider_accounts().expect("accounts"),
-                    &[],
-                    &[],
-                    &BTreeMap::new(),
-                    0,
-                ),
-                "agy",
-                Some("acc-agy-1"),
-                None,
-            )
-            .iter()
-            .any(|slot| slot.harness == "agy")
-        );
+        assert!(mixed_pool.slots.iter().all(|slot| slot.harness != "agy"));
 
         db.update_bot(
             "agy-pool",
@@ -11857,7 +11935,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(switched_auto.slots.len(), 1);
         assert_eq!(switched_auto.slots[0].harness, "claude");
         assert_eq!(switched_auto.slots[0].slot, 0);
-        assert!(no_agy(&switched_auto.slots));
 
         db.update_bot(
             "agy-pool",
@@ -11882,9 +11959,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             0,
             None,
         )
-        .expect("auto pool falls back to non-agy auto slots");
-        assert_eq!(only_agy_auto.slots.len(), 2);
-        assert!(no_agy(&only_agy_auto.slots));
+        .expect("explicit auto pool");
+        assert!(only_agy_auto.slots.iter().all(|slot| slot.harness != "agy"));
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

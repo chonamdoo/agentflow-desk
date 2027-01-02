@@ -281,7 +281,7 @@ provider_registry! {
         display_name: "Grok Build",
         allowlist_enrollment: AllowlistEnrollment::FillOnce,
         managed_local_cli: true,
-        stores_account_failover: false,
+        stores_account_failover: true,
         supports_isolated_bot_resume: false,
         usage_mode: UsageMode::PerTurnDelta,
         usage_tokens: UsageTokenOverlap {

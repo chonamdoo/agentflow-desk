@@ -332,8 +332,8 @@ impl ProviderAdapter for AgyAdapter {
         capabilities: Capabilities {
             room_routing: BotRouting::DeskMcpTools,
             bot_routing: BotRouting::DeskMcpTools,
-            auto_fallback: false,
-            auto_fallback_priority: None,
+            auto_fallback: true,
+            auto_fallback_priority: Some(3),
             af_coding_delegation: false,
             text_only_one_shot: false,
             display_only_text: Some(crate::providers::display_text::DisplayOnlyText {

@@ -1423,7 +1423,7 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(agy.login_deferred_to_session);
     assert!(agy.manual_refresh_only);
     assert_eq!(agy.model_refresh, desk_protocol::ModelRefreshDto::Manual);
-    assert!(!agy.capabilities.auto_fallback);
+    assert!(agy.capabilities.auto_fallback);
     assert!(agy.capabilities.routing_tools);
     assert_eq!(agy.cli_sync_path.as_deref(), Some(".gemini/GEMINI.md"));
     assert_eq!(agy.config_root.as_deref(), Some("agy"));
@@ -1434,7 +1434,7 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(!grok.login_deferred_to_session);
     assert!(grok.manual_refresh_only);
     assert_eq!(grok.model_refresh, desk_protocol::ModelRefreshDto::Manual);
-    assert!(!grok.capabilities.auto_fallback);
+    assert!(grok.capabilities.auto_fallback);
     assert!(!grok.capabilities.routing_tools);
     assert!(grok.capabilities.read_only);
     assert_eq!(grok.cli_sync_path.as_deref(), Some(".grok/AGENTS.md"));
