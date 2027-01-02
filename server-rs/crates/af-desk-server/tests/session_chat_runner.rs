@@ -6147,7 +6147,10 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {{"result": {{"hooks": []}}}},
+            "result": {{"result": {{"hooks": [
+                {{"name": "plugin/desk-ask-first/0", "matcher": "^Bash$", "disabled": False}},
+                {{"name": "plugin/desk-ask-first/1", "matcher": "^(Edit|Write|Delete|WebFetch|Task|[Mm]onitor|mcp__.*)$", "disabled": False}},
+            ]}}}},
         }}) + "\n")
         sys.stdout.flush()
     elif method == "session/set_config_option":
@@ -6189,8 +6192,10 @@ for line in sys.stdin:
             }}) + "\n")
             sys.stdout.flush()
     elif method == "session/prompt":
+        prompt_text = json.dumps(msg.get("params", {{}}))
         with open(os.path.join(capture_dir, f"turn-{{seq}}.json"), "w") as f:
             json.dump(record, f)
+        reply_text = "<rewritten_prompt>pass2-effort-check</rewritten_prompt>" if "rewritten_prompt" in prompt_text else "effort-ok"
         sys.stdout.write(json.dumps({{
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -6198,7 +6203,7 @@ for line in sys.stdin:
                 "sessionId": session_id,
                 "update": {{
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {{"type": "text", "text": "effort-ok"}},
+                    "content": {{"type": "text", "text": reply_text}},
                 }},
             }},
         }}) + "\n")
@@ -6372,6 +6377,105 @@ for line in sys.stdin:
             "timed out waiting for unsupported_effort rejection: {text}"
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let (acct_st, acct_body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "providerKind": "grok",
+            "label": "Grok Max Default",
+            "authMode": "subscription_cli",
+            "defaultEffort": "max",
+            "enabled": true,
+        })),
+    )
+    .await
+    .expect("create grok account with out-of-range defaultEffort");
+    assert_eq!(acct_st, StatusCode::CREATED, "{acct_body}");
+    let grok_acct_id = acct_body["account"]["id"]
+        .as_str()
+        .or_else(|| acct_body["id"].as_str())
+        .expect("grok account id");
+
+    let (bot_st, bot_body) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "grok-dd-bot",
+            "slug": "grok-dd-bot",
+            "displayName": "Grok DD",
+            "role": "reviewer",
+            "executionMode": "rewrite_and_execute",
+            "agentHarness": "grok",
+            "model": "grok-4.7",
+            "providerAccountId": grok_acct_id,
+            "instructionsMd": "Use <rewritten_prompt>...</rewritten_prompt> in pass1."
+        })),
+    )
+    .await
+    .expect("create grok deep-drill bot");
+    assert_eq!(bot_st, StatusCode::CREATED, "{bot_body}");
+
+    let (room_st, room_body) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "grok-dd-effort-room",
+            "name": "Grok Effort Filter Room",
+            "mode": "pipeline",
+            "memberBotIds": ["grok-dd-bot"],
+        })),
+    )
+    .await
+    .expect("create room");
+    assert_eq!(room_st, StatusCode::CREATED, "{room_body}");
+
+    let (rm_st, rm_body) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/grok-dd-effort-room/messages",
+        Some(json!({ "content": "verify deep-drill filters out-of-range defaultEffort" })),
+    )
+    .await
+    .expect("send room message");
+    assert_eq!(rm_st, StatusCode::OK, "{rm_body}");
+
+    for turn_name in ["turn-3.json", "turn-4.json"] {
+        let cap = capture_dir.join(turn_name);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !cap.exists() {
+            if tokio::time::Instant::now() >= deadline {
+                let (_, rv) = http_req(port, Method::GET, "/api/rooms/grok-dd-effort-room", None)
+                    .await
+                    .expect("get room");
+                let files: Vec<String> = fs::read_dir(&capture_dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect();
+                panic!("timed out waiting for {turn_name}; files={files:?}; room={rv}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rec: Value =
+            serde_json::from_str(&fs::read_to_string(&cap).expect("read capture")).expect("json");
+        assert!(
+            rec["effort"].is_null(),
+            "{turn_name} must filter out-of-range defaultEffort max: {rec}"
+        );
+        let sent_max = rec["set_config_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|call| call["configId"] == "reasoning_effort" && call["value"] == "max");
+        assert!(
+            !sent_max,
+            "{turn_name} must not send reasoning_effort=max: {rec}"
+        );
     }
 
     drop(srv);

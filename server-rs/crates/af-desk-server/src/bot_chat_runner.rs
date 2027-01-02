@@ -5303,6 +5303,7 @@ struct ResolvedSubagentSlot {
     account_id: Option<String>,
     role: Option<String>,
     effort: Option<String>,
+    effort_from_account_default: bool,
     profile_dir: Option<String>,
 }
 
@@ -5417,6 +5418,22 @@ pub fn resolve_account_default_effort(db: &DeskDb, account_id: Option<&str>) -> 
         }
     };
     normalize_valid_effort(acct.get("defaultEffort").and_then(Value::as_str))
+}
+
+pub fn filter_effort_for_cached_model<'a>(
+    model_discovery: Option<&crate::model_discovery::ModelDiscoveryCache>,
+    provider: SupportedProvider,
+    model: Option<&str>,
+    effort: Option<&'a str>,
+) -> Option<&'a str> {
+    effort.filter(|cand| {
+        let Some(supported) =
+            model_discovery.and_then(|cache| cache.cached_model_efforts(provider, model))
+        else {
+            return true;
+        };
+        supported.iter().any(|item| item == cand)
+    })
 }
 
 fn is_account_rate_limited(
@@ -5535,6 +5552,7 @@ fn resolve_explicit_subagent_slots(
             .map(ToString::to_string);
         let mut model = spec.model.clone();
         let mut effort = spec.effort.clone();
+        let mut effort_from_account_default = false;
         let mut profile_dir = None;
 
         if let Some(ref req_aid) = account_id {
@@ -5545,7 +5563,10 @@ fn resolve_explicit_subagent_slots(
                 continue;
             };
             model = model.or_else(|| eligible.default_model.clone());
-            effort = effort.or_else(|| eligible.default_effort.clone());
+            if effort.is_none() {
+                effort = eligible.default_effort.clone();
+                effort_from_account_default = effort.is_some();
+            }
             profile_dir = eligible.profile_dir.clone();
         } else {
             let any_account_for_harness = accounts.iter().any(|a| {
@@ -5561,7 +5582,10 @@ fn resolve_explicit_subagent_slots(
                 };
                 account_id = Some(eligible.id.clone());
                 model = model.or_else(|| eligible.default_model.clone());
-                effort = effort.or_else(|| eligible.default_effort.clone());
+                if effort.is_none() {
+                    effort = eligible.default_effort.clone();
+                    effort_from_account_default = effort.is_some();
+                }
                 profile_dir = eligible.profile_dir.clone();
             } else if is_account_rate_limited(windows, &harness, None, now_ms) {
                 continue;
@@ -5575,6 +5599,7 @@ fn resolve_explicit_subagent_slots(
             account_id,
             role: spec.role.clone(),
             effort,
+            effort_from_account_default,
             profile_dir,
         });
     }
@@ -5609,6 +5634,7 @@ fn build_auto_account_slots(
             account_id: Some(acc.id.clone()),
             role: acc.label.clone(),
             effort: acc.default_effort.clone(),
+            effort_from_account_default: acc.default_effort.is_some(),
             profile_dir: acc.profile_dir.clone(),
         };
         if acc.harness != primary_provider || effective_primary != Some(acc.id.as_str()) {
@@ -8774,6 +8800,26 @@ async fn run_bot_passes(
     })
     .await
     .map_err(bot_db_error)?;
+    let cached_discovery = runtime
+        .state
+        .env
+        .model_discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    for slot in &mut pool.slots {
+        if slot.effort_from_account_default
+            && let Ok(provider) = SupportedProvider::from_id(&slot.harness)
+        {
+            slot.effort = filter_effort_for_cached_model(
+                cached_discovery.as_deref(),
+                provider,
+                slot.model.as_deref(),
+                slot.effort.as_deref(),
+            )
+            .map(str::to_string);
+        }
+    }
 
     if turn.model_selection.is_some() {
         pool.failover_on_limit = false;
@@ -10508,6 +10554,7 @@ mod tests {
                 profile_dir: None,
                 model: Some("claude-sonnet-5-5".to_string()),
                 effort: Some("high".to_string()),
+                effort_from_account_default: false,
                 role: Some("code reviewer".to_string()),
             },
             ResolvedSubagentSlot {
@@ -10517,6 +10564,7 @@ mod tests {
                 profile_dir: None,
                 model: Some("gpt-5.4".to_string()),
                 effort: None,
+                effort_from_account_default: false,
                 role: Some("verifier".to_string()),
             },
         ];
@@ -11028,6 +11076,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 account_id: Some("acc-codex".to_string()),
                 role: Some("코드 조사".to_string()),
                 effort: Some("medium".to_string()),
+                effort_from_account_default: false,
                 profile_dir: None,
             },
             ResolvedSubagentSlot {
@@ -11037,6 +11086,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 account_id: Some("acc-claude".to_string()),
                 role: Some("보조 검증".to_string()),
                 effort: Some("high".to_string()),
+                effort_from_account_default: false,
                 profile_dir: None,
             },
         ];
