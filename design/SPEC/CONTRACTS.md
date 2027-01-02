@@ -883,9 +883,9 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   3. 공장을 켠 시각 이후 열린 이슈이거나 `af-factory` 라벨이 붙어 있다. 이슈 제목과 본문은 "신뢰하지 않는 외부 입력"으로 표시해 넘긴다.
   4. 사람이 중단한 run(`aborted`)은 자동 재시도 0회이며 사람의 명시적 `Retry` 전까지 다시 시작하지 않는다. `kill switch`로 중단된 항목은 사람의 명시적 `Resume` 전까지 다시 시작하지 않는다(I4, X19).
   이 규칙은 §7.7 공장 루프에만 적용하며, §18.4의 역할 세션(`wakeRole`) 출처 금지(`external`, `schedule`)를 완화하지 않는다.
-- **정지 장치 상호작용 (`boot-hold` · `estop` · `kill switch` · 코어 `hold`).** pass 문지기의 정지 우선순위는 **`boot-hold` > `estop` > `!enabled` > `global_kill_switch` > `project_kill_switch` > `!autonomous_mode`**다:
+- **정지 장치 상호작용 (`boot-hold` · `kill switch` · 코어 `hold`; 레거시 `estop`은 `#5237`로 전면 폐기 예정).** pass 문지기의 정지 우선순위는 **`boot-hold` > (`estop`, PR 3에서 제거) > `!enabled` > `global_kill_switch` > `project_kill_switch` > `!autonomous_mode`**다:
   - **`boot-hold` (§26.4):** `HostMode != Normal`이면 공장 루프는 기동하지 않으며, pass 문지기에서도 `af`·`gh` 호출 0건으로 즉시 종료한다(`af abort` 미송신). `factory/{tick,scout,admit,resume}`과 자율 모드 상향은 `409 host_boot_hold`로 거절한다.
-  - **Desk 봇 `estop` (§26.3):** `desk_flags.estop = 1`이면 공장 루프는 문지기에서 즉시 종료해 새 `af`·`gh` 호출을 0건으로 막되, 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다(§26.3 코딩 `af` 비침범 유지).
+  - **Desk 봇 `estop` (§26.3, 2027-01-02 `#5237` 폐기 결정):** PR 3 전환 전 구버전에서는 `desk_flags.estop = 1`일 때 새 `af`·`gh` 호출을 0건으로 막되 `af abort`를 보내지 않는다. PR 3 이행 시 레거시 `estop=1` DB의 `projects.autonomy_mode`는 `assisted`로 하향해 `kill switch`로 인한 `af abort` 없이 새 실행만 멈춘다.
   - **전역·프로젝트 `kill switch`:** `HostMode::Normal`이고 `estop == false`일 때 사람이 켠 `kill switch`는 포트 호출 직전마다 메모리·DB 플래그를 다시 확인해 공장 루프의 새 `af start`·`af publish`를 0건으로 막고, PR이 아직 없는 미종결 빌드에만 `af abort --run <run> --cause user`를 보낸다(PR이 이미 열린 항목은 유지; 붙이기 루프 §7.3의 읽기 전용 board 관측은 계속된다).
   - **코어 `af hold` (§16.2, §17) 및 중단 절차 (§2.3, §6):** 공장 루프는 코어의 표지·commit gate·조정·보류 이행 의무를 바꾸지 않는다. 코어 보류 중 `af start`는 코어가 `2 (on_hold)`로 거절한다.
 - **시작 보류 사유 (`startThrottle`, ADR-0035 §5.3, #708).** 공장 루프는 비용을 봐야 하는 pass(진행 중 항목 예산 또는 유효한 일일 예산이 있을 때)에서 오늘 비용(`af cost --since <오늘 시작>`)이 `Unknown`이거나 그 호출이 실패하면 새 `af start`를 내지 않고, 일일 예산 정지 판정도 건너뛴다. 이 동작은 그대로 두고, 이유를 공장 상태 응답에 보인다.
@@ -979,6 +979,8 @@ card_state(req, run):
 장애 `link`·`merge`·`reassign`·`tracking`은 필요한 값이 없으면 `400 invalid_request`로 거절하고 아무것도 바꾸지 않는다. `tracking`에서 `assigned`의 `false`와, `coreTrack`·`deskTrack`·트랙 안 `issueRef`·`independentReview`의 `reviewer`·`reviewedSha`의 `null`은 지우는 값으로 받는다. 그 밖의 칸의 `null`은 바꿀 값으로 치지 않는다. 지우기도 기존 기록 보호와 리뷰 판정 검사를 통과해야 한다. 병합된 트랙을 통째로 지우면 `409 immutable_merge_history`(트랙 안 `issueRef`의 `null`은 병합 뒤에도 받는다), 판정에 필요한 리뷰어나 SHA를 비우면 `400 reviewer_required`·`400 review_sha_required`로 거절한다.
 
 `POST /api/prs/:id/merge`는 본문에 비어 있지 않은 `sha` 또는 `headSha`를 필수로 요구한다(둘 다 주면 대소문자를 구분하지 않고 일치해야 한다). 형식 오류·비문자열·불일치는 `400 invalid_request`다. 프로젝트 범위·권한과 PR 조회를 통과한 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 실시간 PR head SHA가 다르면 `409 head_sha_mismatch`, PR이 열려 있지 않으면 `409 github_merge_conflict`다. 병합 실행 시에는 검증된 SHA를 `--match-head-commit`으로 그대로 전달한다.
+
+**전역 E-Stop 폐기 응답 (`#5237`, PR 3~4 전환 기간).** `POST /api/bots/estop` 및 `POST /api/bots/estop/release-challenge`는 인증 뒤 본문(`active`·`estopEpoch`·빈 본문)과 무관하게 HTTP **`410 Gone`**과 `{"error":{"code":"estop_retired","message":"전체 봇 멈춤은 없어졌어요. 이 요청으로 멈춘 것은 없어요. 봇이나 대화를 하나씩 멈춰 주세요."}}`를 반환하며 어떤 상태도 바꾸지 않는다. PR 5에서 임시 `410` 스텁 라우트와 함께 제거한다.
 
 ---
 
@@ -1690,7 +1692,7 @@ gates:
 
 - 5번 전에 끊기면 멈춤으로 돌아가고 `backup`이 남아 있다. 같은 명령을 다시 부르면 된다.
 - DB만 바뀐 채 끊긴 뒤 사람이 `resume`해도, 돌아갈 판은 다시 `boot-hold`로 뜬다. 고친 판의 `deploy`는 `normal`이 필요하므로 사람이 `resume`한 뒤에만 복원한 DB를 연다. 이 `deploy`는 막지 않는다. 막으면 `restore_mismatch`에서 나갈 길이 없다.
-- 복원은 §26.4의 정화를 그대로 적용한다: `estop` 유지, `estop_epoch` 상향, 미결 승인 무효, 루틴 일시정지, 잊은 기억의 철회 유지.
+- 복원은 §26.4의 정화를 그대로 적용한다: 활성 `estop` 값은 1회성 이행 함수로 정리(`#5237` PR 3 발효; 전환 전 구버전만 유지), `estop_epoch` 상향, 미결 승인 무효, 루틴 일시정지, 잊은 기억의 철회 유지.
 - 철회 표(`bot_memory_tombstones`)에 열이 더해진 DB 위에 백업을 복원하면, 돌아갈 판의 `host restore`가 철회 기억을 읽고 지문은 백업 때와 같다. `server-rs/crates/af-desk-server/tests/host_cli.rs`의 `restoring_the_deploy_backup_over_a_newer_schema_keeps_forgotten_notes_forgotten`이 이 경우를 시험한다. `[미확인]` 철회 표의 이름이 바뀌거나 표가 없어진 구조. 복원이 실패하거나 지문이 다르면 멈춤을 유지한다.
 
 **개발 규칙.** 앞 판이 읽지 못하는 데이터를 쓰는 변경은 구조가 그대로여도 마이그레이션을 하나 넣는다. 지문은 값의 형식이 바뀐 것을 알 수 없다.
@@ -1936,11 +1938,24 @@ gates:
 
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
-- **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 서버가 시작하는 모든 실행(§30.1의 실행 지점 전부: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 새 `af start` 호출, 블랙박스 노드와 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)을 즉시 정지**(새 시작은 누가 시작했든 `estop_active`로 거부하고, 돌던 실행은 §30.3대로 끊으며, `WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
-- **공장 루프와의 구분 (§7.7).** `desk_flags.estop = 1`일 때 공장 루프(§7.7)는 pass 문지기에서 즉시 정지해 새 `af` 호출을 0건으로 막되, 이 절의 비침범 규칙대로 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다. 반면 사람이 공장 전용 `kill switch`를 켠 경우(`HostMode::Normal`·`estop == false`)에만 §7.7 규칙으로 PR이 없는 미종결 빌드에 `af abort --cause user`를 보낸다.
-- **모바일 세션의 해제.** 모바일 세션의 `estop` 해제는 생체 서명 검증 뒤에만 허용한다.
-- 봇·세션 토큰은 `estop`을 해제할 수 없다. MCP `desk_bots_estop`의 해제는 설치 토큰만 허용한다.
-- **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
+> **2027-01-02 소유자 결정 (`#5237`, `ADR-0035` §11): 전역 E-Stop 전면 폐기.**
+> 5-PR 전환(PR 1 모델·ADR·계약 → PR 2 복원 안전·이행 준비 → PR 3 부팅 이행 활성·`410 estop_retired` → PR 4 내부 검사·변이 게이트 정리 → PR 5 임시 와이어 호환·`410` 스텁 제거)을 거쳐 `desk_flags.estop`·`POST /api/bots/estop`·`/release-challenge`·MCP `desk_bots_estop`를 전면 폐기한다. **독립 안전장치**(`host_boot_hold`, `scope_paused`, `project_paused`, `settings.automations.enabled`, 개별 봇/대화/작업/루틴/그룹방 일시정지·중단, 공장 `kill-switch`, `workspace_lease` 폴더 잠금, 승인·보관 보호)와 **단조 증가 `estop_epoch` 세대 카운터**(원격 작업 계획 서명·복원 차단막·승인 세대 무효화)는 그대로 보존한다.
+>
+> **구버전 `desk_flags.estop = 1` DB 1회성 안전 이행 7대 불변식 (PR 3 발효):**
+> 1. **부팅 이행 순서**: `finish_connection`에서 끊긴 턴 재시작 예약(`server-rs/crates/af-desk-db/src/migrate.rs:874`)보다 **먼저** 실행해 중단된 턴이 재시작 예약으로 다시 생성되지 않게 한다.
+> 2. **복원 재기록 중지**: 백업 복원(`server-rs/crates/af-desk-server/src/host_adopt.rs:2563-2592`)이 마이그레이션 뒤에 `estop='1'`을 다시 쓰지 않도록 바꾸고, 복원 시 세대 증가(승인 무효화)만 유지한다.
+> 3. **`estop_epoch` 세대 카운터 보존**: `server-rs/crates/af-protocol/src/hybrid_worker.rs:945`, `:1342` 등 원격 서명·복원 차단막·14개 DB 테이블에서 쓰이므로 `0`으로 초기화하지 않고 단조 증가(+1) 값으로 보존한다.
+> 4. **무단 자동 실행 `0`회 (파일-DB 2단계 크래시 안전 순서)**: ① `settings.json` 파일에 `automations.enabled = false`를 먼저 원자적으로 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤, ② SQLite 트랜잭션에서 `desk_flags.estop`을 지운다(두 단계 사이 크래시·실패 시 다음 부팅에서 `desk_flags.estop`이 남아 멱등 재실행한다). 같은 트랜잭션에서 `estopped`/`active` 봇을 모두 `paused`로 전환하고(기존 해제처럼 `active` 복귀 금지), `automation_schedules.enabled_override`는 `true` 덮어쓰기만 해제한다(명시적 `false` 덮어쓰기는 보존, `NULL` 일괄 초기화 금지, `server-rs/crates/af-desk-server/src/automation_engine.rs:714-728`). 팩토리 `autonomy_mode`는 `assisted`로 하향하고(`server-rs/crates/af-desk-server/src/factory/loop_task.rs:1268`), 대기 한도 재개·재시작 이어 하기·완료 점검·워크플로 핸드오프는 만료 처리한다(`pm_swarm_slices` 행 삭제 금지). `ESTOPPED` 방은 `HALTED_LOOP`로 전환해 영구 잠금을 해소한다(`estop=0` DB 잔존 방 포함). 진행 중인 코딩 `af` run에는 신호나 `af abort`를 보내지 않는다.
+> 5. **폐기 쓰기 API 계약**: `POST /api/bots/estop`·`/release-challenge`는 `410 Gone` (`code: "estop_retired"`)을 반환하고 본문의 `active`/`estopEpoch`를 해석하지 않는다.
+> 6. **임시 읽기 호환 조건**: `GET /api/bots/status`의 임시 `estop: false` 호환은 1회성 이행 성공 후에만 반환한다(이행 전·실패 시 `false` 강제 금지). 클라이언트는 `ok`·`botCount`만 필수로 읽고 `estop` 누락·오류를 "해제됨"으로 안내하지 않는다.
+> 7. **독립 안전장치 보존**: 위 독립 안전장치와 개별 제어 동사(`PATCH /api/bots/{botId}`, `POST /api/bots/{botId}/conversations/{conversationId}/stop`, `POST /api/bots/rooms/{roomId}/halt`, `PATCH /api/bots/{botId}/routines/{routineId}`)는 그대로 유지한다.
+
+- **재기동 토큰 무효화 (`F-05` 보존 규칙).** 서버 재기동 시 `estop_epoch` 세대 카운터를 보존하며, `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다. *(전환 전 구버전에만 적용되던 `desk_flags.estop` 재수화 및 읽기 실패 시 `estopped = true` 강제는 PR 3 발효와 함께 폐기한다.)*
+- *(아래 네 항목은 PR 3 발효 전 구버전 전환 호환 규칙이다)*
+  - **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 서버가 시작하는 모든 실행(§30.1의 실행 지점 전부: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 새 `af start` 호출, 블랙박스 노드와 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)을 즉시 정지**(새 시작은 누가 시작했든 `estop_active`로 거부하고, 돌던 실행은 §30.3대로 끊으며, `WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
+  - **공장 루프와의 구분 (§7.7).** `desk_flags.estop = 1`일 때 공장 루프(§7.7)는 pass 문지기에서 즉시 정지해 새 `af` 호출을 0건으로 막되, 이 절의 비침범 규칙대로 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다. 반면 사람이 공장 전용 `kill switch`를 켠 경우(`HostMode::Normal`·`estop == false`)에만 §7.7 규칙으로 PR이 없는 미종결 빌드에 `af abort --cause user`를 보낸다.
+  - **모바일 세션의 해제.** 모바일 세션의 `estop` 해제는 생체 서명 검증 뒤에만 허용한다.
+  - **해제 토큰 제한.** 봇·세션 토큰은 `estop`을 해제할 수 없다. MCP `desk_bots_estop`의 해제는 설치 토큰만 허용한다.
 - **호스트 제어 평면 경계(`F-06`, §6·§7 연동).** TypeScript 측 `fenced-lease`나 OOB 직렬 큐는 Core `af` 최종 writer가 lock 안에서 호스트 lease epoch를 원자적으로 검증하도록 `design/model/src/bin/abort_model.rs`·`gates_model.rs`와 `CONTRACTS.md`를 선행 개정하기 전까지 `af` 쓰기 루프에 배선하지 않는다. 사람의 `af abort` / `af hold`는 어떤 경우에도 OOB 큐 뒤에 줄 서지 않고 §7.2 직접 호출 경로를 유지한다.
 
 ### 26.4 서버 DB(`<home>/agentflow.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`, `C-1`)
@@ -1950,7 +1965,7 @@ gates:
 - **기억한 비밀 값을 디스크에서 지우지 못할 때(`#2878`).** 전에 디스크에 기억한 비밀 값을 메모리에만 두도록 바꾸거나 연결의 종류를 바꾸는 저장은, 디스크의 옛 값을 지울 수 없으면 아무것도 바꾸지 않고 `500 vault_write_failed`로 거절하며, 이유와 다시 저장하는 방법을 응답에 적는다.
 - **비밀 값 파일 보존(`#2878`).** 연결과 MCP의 비밀 값을 디스크에 기억하라는 저장에서, 서버는 전에 저장한 비밀 값 파일(`<home>/vault.enc.json`)이 있는데 읽지 못하면 파일을 바꾸지 않고 `500 vault_write_failed`로 거절하며, 이유와 다시 저장하는 방법을 응답에 적는다. 브라우저 로그인으로 연결하는 경우에는 로그인을 시작할 때 같은 조건을 먼저 확인해 같은 코드로 거절한다. 그 밖에 메모리에만 두는 저장과 이미 연결된 비밀 값은 그대로 동작한다. 전에 저장한 파일이 없는 경우의 동작은 바꾸지 않는다.
 - **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
-  1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
+  1. `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 단조 증가 세대 차단막을 보존한다. **(`#5237` 개정, PR 3 발효)**: 구 `desk_flags.estop = MAX(live_estop, backup_estop)` 재기록은 폐기한다. 스테이징 단계(`sanitize_and_verify_restored_desk_db`)는 스테이징 `agentflow.db`의 SQLite 정화(`automations.enabled = 0`, `automation_schedules.enabled_override = true` 해제·`false` 보존, `estopped`/`active` 봇 `paused`, `ESTOPPED` 방 `HALTED_LOOP`, 세대 `MAX+1`)만 수행하며 라이브 `settings.json`을 건드리지 않으므로 스테이징 실패 시 운영 경로 무변경이 보장된다. 교체 커밋 단계에서 병합 `estop`(`live || backup`, `1`·`true`·`on`)이 활성이면 ① 라이브 `settings.json`에 `automations.enabled = false`를 먼저 원자 저장·확정(`server-rs/crates/af-desk-db-base/src/write.rs:108`, `write_atomic_json_file`)한 뒤 ② 스테이징 DB를 `rename()`한다(두 단계 사이 크래시 시 자동화 꺼짐만 남고 라이브 DB는 무변경으로 fail-safe이며 다음 부팅에서 멱등 재실행한다).
   2. 모든 봇의 `policy_epoch`를 `MAX(COALESCE(policy_epoch, 0), COALESCE(live_epoch, 0)) + 1`로 상향한다.
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
   4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
@@ -2833,7 +2848,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 | 순서 | 판정 | 입력 | 거부 코드 (HTTP) |
 |---|---|---|---|
-| 1 | 정지 (§30.3) | `HostMode`, `desk_flags.estop`, 범위 일시정지, 프로젝트 일시정지 | `host_boot_hold`(409), `estop_active`(403), `scope_paused`(409), `project_paused`(409) |
+| 1 | 정지 (§30.3) | `HostMode`, *(레거시 `desk_flags.estop`은 `#5237` PR 3에서 제거)*, 범위 일시정지, 프로젝트 일시정지 | `host_boot_hold`(409), *(레거시 `estop_active`(403) — PR 4에서 제거)*, `scope_paused`(409), `project_paused`(409) |
 | 2 | 프로바이더 끄기 (§30.4) | 요청한 경유 프로바이더, `settings.providers.disabled` | `provider_disabled`(409) |
 | 2a | 제공자 계약 (§30.8, `P23`–`P25`). 아래 네 조건을 이 순서로 본다 | 경유 프로바이더의 등록부 계약, 요청 계정의 프로바이더, 요청한 부모 소유자 | `credential_forwarding_forbidden`(403), `completion_spoofing_forbidden`(403), `permission_escalation_denied`(403), `provider_contract_unsupported`(409) |
 | 2b | 구독 계정 해결·신원·격리·동시 실행 (설치형 구독 런타임만, §26.7 `#1982`, `providers.multi_account_login == available`일 때 적용; 아래 다섯 조건을 이 순서로 보며, 명시된 지정 계정이 삭제·보관·비활성 상태이면 2b에서 거절하지 않고 순서 6 `account_unavailable` 판정으로 넘긴다) | 요청 `accountId`, 프로젝트 기본값, `verificationState`, `isolationStatus`, 제공자 능력 표(`concurrentMultiAccount`), 활성 계정 실행 상태 | `account_multi_login_unsupported`(409), `account_selection_required`(409), `account_identity_unverified`(409), `account_login_required`(409), `account_concurrent_unsupported`(409) |
@@ -2852,10 +2867,11 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 ### 30.3 정지 (`P1`)
 
-- **전체 정지.** `desk_flags.estop = 1`이면 모든 실행 지점의 새 시작을 `estop_active`로 거부한다(§26.3). 소유자가 화면에서 직접 시작한 요청도 같다.
+- **전체 정지 *(2027-01-02 `#5237` 전면 폐기 결정)*.** PR 3 이행 이후에는 `desk_flags.estop` 켜짐 상태가 존재하지 않으며 `POST /api/bots/estop`·`/release-challenge`는 `410 estop_retired`를 반환한다(§26.3, §11). 전환 전 구버전에서는 `desk_flags.estop = 1`일 때 모든 실행 지점의 새 시작을 `estop_active`로 거부한다.
 - **범위 일시정지.** 그 범위에 속한 실행만 `scope_paused`로 거부한다: 자동화 전체 끄기(`settings.automations.enabled = false`), 공장 `kill switch`(§7.7), 봇 일시정지. 프로젝트 단위 정지(공장 `project_kill_switch`, 프로젝트별 자동화 일시정지)는 그 프로젝트의 해당 범위 실행을 `project_paused`로 거부한다(예외: §51 고객 프로젝트 완료 검사는 일반 코딩 세션이라도 `projects.kill_switch`를 직접 읽어 `project_paused`로 중단한다). 자동화 하나의 `enabled = false`, 자동화 하나의 전역 일시정지(`/pause`), 루틴 하나의 `paused`는 "일정·이벤트에 의한 자동 시작을 하지 않는다"는 일정 설정이며 정지 입력(`scope_paused`)이 아니다. 수동 실행 요청("지금 실행")과 실행 지점이 아닌 워크플로 `dryRun`은 이 설정으로 거부하지 않는다(워크플로 `dryRun`은 실행 지점이 아니므로 정지 판정 밖이다). 정책 함수 안에서는 시작한 주체를 보지 않고, 스케줄러가 자동 시작을 만들지 않는 것으로만 작동한다. 공장 pass 문지기의 우선순위와 공장 고유 사유는 §7.7 그대로다.
-- **돌던 실행.** 전체 정지가 켜지면 Desk가 띄운 프로바이더 프로세스 가운데 코딩 `af` run에 묶이지 않은 것은 종류와 무관하게 끊고 종결 사유 `estop_active`를 남긴다. 코딩 `af` run에 묶인 프로세스(§7의 `af` 세션)와 run 자체에는 신호도 `af abort`도 보내지 않는다(§26.3). 신호는 Desk가 직접 띄운 자식의 프로세스 그룹에만 보낸다.
-- **해제.** 해제 권한은 §26.3 그대로다. 해제는 끊긴 실행을 다시 시작하지 않는다.
+- **돌던 실행 *(전환 전 구버전 기준; PR 3 이후 전역 정지 없음)*.** 전체 정지가 켜지면 Desk가 띄운 프로바이더 프로세스 가운데 코딩 `af` run에 묶이지 않은 것은 종류와 무관하게 끊고 종결 사유 `estop_active`를 남긴다. 코딩 `af` run에 묶인 프로세스(§7의 `af` 세션)와 run 자체에는 신호도 `af abort`도 보내지 않는다(§26.3). 신호는 Desk가 직접 띄운 자식의 프로세스 그룹에만 보낸다.
+- **개별 제어와 와이어 호환 (`#5237`).** 전역 정지 대체 API나 일괄 해제 API는 새로 만들지 않는다. 클라이언트는 `PATCH /api/bots/{botId}` (`{"state": "paused" | "active"}`), `POST /api/bots/{botId}/conversations/{conversationId}/stop`, `POST /api/bots/rooms/{roomId}/halt`, `PATCH /api/bots/{botId}/routines/{routineId}` (`{"paused": bool}`)를 개별 호출한다. `GET /api/bots/status`의 필수 필드는 `ok`·`botCount`뿐이며, 임시 `estop: false`는 1회성 이행 성공 후에만 반환하고 PR 5에서 제거한다.
+- **해제.** *(전환 전 구버전 기준)* 해제 권한은 §26.3 그대로다. 해제는 끊긴 실행을 다시 시작하지 않는다.
 
 ### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`, `P11`–`P13`)
 
@@ -5689,6 +5705,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2027-01-02 · 전체 봇 멈춤(E-Stop) 전면 폐기 1단계: 형식 모델·ADR-0035·계약 개정 (`§7.7`·`§11`·`§26.3`·`§26.4`·`§30.2`·`§30.3`, #5237)
+
+2027-01-02 소유자 결정(`#5237`)에 따라 전역 E-Stop(`desk_flags.estop`, `POST /api/bots/estop`, `/release-challenge`, MCP `desk_bots_estop`)을 전면 폐기하고 독립 안전장치(`host_boot_hold`, `scope_paused`, `project_paused`, `settings.automations.enabled`, 개별 봇/대화/작업/루틴/그룹방 중지)와 단조 증가 `estop_epoch` 세대 카운터만 보존하는 5-PR 전환 계약을 확정했다. `design/model/src/bin/abort_model/estop_retirement.rs`, `design/model/src/bin/policy_model/estop_retirement.rs`를 추가하고 `abort_model`(모델 16·`d22_orchestration`·`session_stop`), `gates_model`(`d22_gates`), `factory_loop_model`을 개정했다. `docs/adr/0035-promise-ledger-and-single-policy-function.md`에 §11 개정 절을 더했고, 이 문서에 구버전 `desk_flags.estop = 1` DB 1회성 안전 이행 7대 불변식(`migrate.rs:874` 선행 실행, `host_adopt.rs:2563-2592` 복원 재기록 중지, `estop_epoch` 보존, 봇 `paused`·자동화/override 정리·팩토리 `assisted`·`ESTOPPED` 방 해소, `410 Gone` `estop_retired`, 이행 성공 후에만 임시 `estop: false`, `GET /api/bots/status` 필수 `ok`·`botCount`)을 명문화했다. 1단계는 `design/model/`, `docs/adr/`, `design/SPEC/` 문서·모델만 변경한다.
 
 ### 2027-01-02 · 설치 출처 미상(`install_origin_unknown`) 소유자 확인 복구 (`§20.2`·`§30.1`·`§30.2`·`§30.4`, #4973)
 

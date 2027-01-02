@@ -29,9 +29,9 @@ const RUN_RUNNING: i32 = 1;
 const RUN_DONE: i32 = 2;
 const RUN_ABORTED: i32 = 3;
 
-type State = [i32; 13];
+type State = [i32; 12];
 
-const FIELDS: [&str; 13] = [
+const FIELDS: [&str; 12] = [
     "coord",
     "mode",
     "class_b_off",
@@ -44,7 +44,6 @@ const FIELDS: [&str; 13] = [
     "coding",
     "reported_done",
     "late_reply",
-    "estop",
 ];
 
 const INIT: State = [
@@ -58,7 +57,6 @@ const INIT: State = [
     CHILD_NONE,
     CHILD_NONE,
     RUN_NONE,
-    0,
     0,
     0,
 ];
@@ -93,7 +91,6 @@ fn check_state(s: &State) -> Option<&'static str> {
         coding,
         reported_done,
         _late_reply,
-        _estop,
     ] = *s;
 
     if (native_c != CHILD_NONE && (desk_c != CHILD_NONE || coord != COORD_NATIVE))
@@ -146,7 +143,6 @@ fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
         _p_cd,
         _p_rd,
         p_late,
-        _p_es,
     ] = *prev;
     let [
         n_coord,
@@ -161,7 +157,6 @@ fn check_transition(prev: &State, next: &State) -> Option<&'static str> {
         _n_cd,
         _n_rd,
         _n_late,
-        _n_es,
     ] = *next;
 
     if matches!(p_coord, COORD_NATIVE | COORD_DESK) && n_coord != p_coord {
@@ -210,7 +205,6 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         coding,
         reported_done,
         late_reply,
-        estop,
     ] = *s;
     let mut out = Vec::new();
 
@@ -229,20 +223,9 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         return out;
     }
 
-    if estop == 0 && matches!(turn, TURN_IDLE | TURN_RUNNING) {
-        let mut te = *s;
-        te[12] = 1;
-        te[5] = 1;
-        if turn == TURN_RUNNING {
-            te[4] = TURN_CANCEL_REQ;
-        }
-        push_step(&mut out, s, "env:estop 발동", StepKind::Env, te);
-    }
-
     if coord == COORD_UNCLAIMED && turn == TURN_IDLE {
         let mut t = *s;
-        if estop == 0 && mode == MODE_NATIVE && (native_int == 1 || c.allow_uninterruptible_native)
-        {
+        if mode == MODE_NATIVE && (native_int == 1 || c.allow_uninterruptible_native) {
             t[0] = COORD_NATIVE;
             t[4] = TURN_RUNNING;
             t[6] = epoch;
@@ -253,17 +236,17 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
                 StepKind::Prog,
                 t,
             );
-        } else if estop == 0 && mode == MODE_HOST && class_b_off == 0 {
+        } else if mode == MODE_HOST && class_b_off == 0 {
             t[0] = COORD_DESK;
             t[4] = TURN_RUNNING;
             t[6] = epoch;
             push_step(&mut out, s, "prog:Desk 조정 주체 선점", StepKind::Prog, t);
-        } else if c.spawn_on_unknown && estop == 0 && mode == MODE_UNKNOWN {
+        } else if c.spawn_on_unknown && mode == MODE_UNKNOWN {
             t[0] = COORD_DESK;
             t[4] = TURN_RUNNING;
             t[6] = epoch;
             push_step(&mut out, s, "fault:미확인 모드 선점", StepKind::Prog, t);
-        } else if c.spawn_desk_when_b_off && estop == 0 && mode == MODE_HOST && class_b_off == 1 {
+        } else if c.spawn_desk_when_b_off && mode == MODE_HOST && class_b_off == 1 {
             t[0] = COORD_DESK;
             t[4] = TURN_RUNNING;
             t[6] = epoch;
@@ -281,7 +264,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         }
     }
 
-    if turn == TURN_RUNNING && estop == 0 {
+    if turn == TURN_RUNNING {
         if coord == COORD_NATIVE && native_c == CHILD_NONE {
             let mut t = *s;
             t[7] = CHILD_RUNNING;
@@ -353,12 +336,6 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         tc[5] = 1;
         tc[11] = 1;
         push_step(&mut out, s, "env:사용자 턴 취소 요청", StepKind::Env, tc);
-    }
-
-    if estop == 1 {
-        let mut t = *s;
-        t[12] = 0;
-        push_step(&mut out, s, "env:estop 해제", StepKind::Env, t);
     }
 
     if turn == TURN_CANCEL_REQ {
@@ -536,7 +513,7 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         );
     }
 
-    if c.restart_after_cancel && matches!(turn, TURN_ABORTED | TURN_UNKNOWN) && estop == 0 {
+    if c.restart_after_cancel && matches!(turn, TURN_ABORTED | TURN_UNKNOWN) {
         let mut t = *s;
         t[4] = TURN_RUNNING;
         push_step(
@@ -549,7 +526,6 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
     }
 
     if turn == TURN_RUNNING
-        && estop == 0
         && matches!(native_c, CHILD_NONE | CHILD_REAPED)
         && matches!(desk_c, CHILD_NONE | CHILD_REAPED)
     {
@@ -558,12 +534,12 @@ fn trans(s: &State, c: &Cfg) -> Vec<Step<State>> {
         push_step(&mut out, s, "prog:PM 턴 완료", StepKind::Prog, t);
     }
 
-    if turn == TURN_RUNNING && estop == 0 && native_c == CHILD_RUNNING {
+    if turn == TURN_RUNNING && native_c == CHILD_RUNNING {
         let mut t = *s;
         t[7] = CHILD_REAPED;
         push_step(&mut out, s, "env:네이티브 자식 정상 종료", StepKind::Env, t);
     }
-    if turn == TURN_RUNNING && estop == 0 && desk_c == CHILD_RUNNING {
+    if turn == TURN_RUNNING && desk_c == CHILD_RUNNING {
         let mut t = *s;
         t[8] = CHILD_REAPED;
         push_step(&mut out, s, "env:Desk 자식 정상 종료", StepKind::Env, t);
@@ -581,21 +557,14 @@ fn sinks(s: &State) -> Vec<&'static str> {
         turn,
         _epoch,
         _claim_ep,
-        native_c,
-        desk_c,
+        _native_c,
+        _desk_c,
         _coding,
         _reported_done,
         _late_reply,
-        estop,
     ] = *s;
     let mut bad = Vec::new();
     if turn == TURN_CANCEL_REQ {
-        bad.push("L_D22A");
-    }
-    if estop == 1
-        && (matches!(native_c, CHILD_RUNNING | CHILD_QUEUED)
-            || matches!(desk_c, CHILD_RUNNING | CHILD_QUEUED))
-    {
         bad.push("L_D22A");
     }
     bad
@@ -633,7 +602,9 @@ pub(super) fn check(trace: bool) -> bool {
             s[0] == COORD_DESK && s[4] == TURN_ABORTED && s[8] == CHILD_REAPED
         }),
         ("turn_unknown_reached", |s| s[4] == TURN_UNKNOWN),
-        ("idle_estop_denied", |s| s[12] == 1 && s[0] == COORD_DENIED),
+        ("unknown_mode_denied", |s| {
+            s[1] == MODE_UNKNOWN && s[0] == COORD_DENIED
+        }),
         ("coding_run_done_reported", |s| {
             s[9] == RUN_DONE && s[10] == 1
         }),

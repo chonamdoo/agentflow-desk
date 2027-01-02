@@ -1,5 +1,7 @@
 #[path = "policy_model/d22_policy.rs"]
 mod d22_policy;
+#[path = "policy_model/estop_retirement.rs"]
+mod estop_retirement;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
@@ -3161,6 +3163,7 @@ fn main() -> ExitCode {
         ok = false;
     }
     ok &= d22_policy::check();
+    ok &= estop_retirement::check();
     println!(
         "결과: {}",
         if ok {
