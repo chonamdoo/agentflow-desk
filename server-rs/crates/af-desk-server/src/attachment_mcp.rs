@@ -1,4 +1,5 @@
 mod document;
+mod office;
 
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -252,7 +253,8 @@ fn decode(entry: &AllowedAttachment, bytes: Vec<u8>) -> Result<String, ReadError
         {
             Err(ReadError::Parse)
         }
-        "pdf" | "docx" | "xlsx" | "pptx" => document::extract(&ext, &bytes),
+        "pdf" => document::extract(&bytes),
+        "docx" | "xlsx" | "pptx" => office::extract(&ext, &bytes),
         _ if !ext.is_empty()
             && ext != "rtf"
             && crate::chat_attachments::infer_text_ext_from_name(&entry.file_name).is_none() =>

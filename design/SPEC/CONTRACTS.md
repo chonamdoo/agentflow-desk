@@ -1006,9 +1006,10 @@ card_state(req, run):
 
 `--allow-file`에는 정규화한 경로를 넘긴다. 프롬프트의 등록 경로가 다르면 `--registered-path`로 함께 넘겨 같은 파일인지 확인한다. 두 경로와 고유 파일명에 해당하지 않는 요청은 파일 시스템을 조회하기 전에 거절한다. UTF-8 `.rtf`는 서식 코드를 포함한 원문을 읽는다.
 
-문서 추출기는 검증한 바이트만 표준 입력으로 받는다. Python 3을 격리 모드로 실행한다. macOS에서는 `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/Library/Developer/CommandLineTools/usr/bin/python3`, `/Applications/Xcode.app/Contents/Developer/usr/bin/python3` 순으로 찾는다. Linux에서는 `/usr/bin/python3`, `/usr/local/bin/python3` 순으로 찾는다. PDF는 앞 1,024바이트 안의 `%PDF-`를 확인하고 `pdftotext`로 텍스트 층만 읽는다. OCR은 수행하지 않는다. DOCX는 본문, XLSX는 공유 문자열·인라인 문자열과 저장된 셀 값, PPTX는 슬라이드의 텍스트를 읽는다. 시트와 슬라이드는 파일 번호순이다. 관계 파일의 링크, 매크로, 수식은 실행하지 않는다.
+Office(DOCX/XLSX/PPTX)는 서버 내장 순수 Rust 파서로 처리하며, PDF만 시스템 `pdftotext`가 필요하다. DOCX는 본문, XLSX는 공유 문자열·인라인 문자열과 저장된 셀 값, PPTX는 슬라이드의 텍스트를 읽는다. 시트와 슬라이드는 파일 번호순이다. 관계 파일의 링크, 매크로, 수식은 실행하지 않는다.
 
-- 추출 한 번에 본문 2 MiB, CPU 3초, 경과 시간 5초를 허용한다. Linux에서는 주소 공간을 384 MiB로 제한한다. macOS에서는 추출기 프로세스 그룹의 상주 메모리를 합산한다. 384 MiB를 초과하거나 조회에 연속 3회 실패하면 그룹을 종료한다. 시간 초과 시에도 그룹을 종료한다.
+- 본문은 2 MiB, 추출 시간은 5초로 제한한다.
+- PDF는 앞 1,024바이트 안의 %PDF-를 확인하고 텍스트 층만 읽는다. OCR은 수행하지 않는다. /opt/homebrew/bin, /usr/local/bin, /usr/bin 순으로 실행 파일을 찾는다. 검증한 바이트만 표준 입력으로 넘긴다. 추출기 프로세스 그룹의 상주 메모리 합계가 384 MiB를 초과하거나 조회에 연속 3회 실패하면 그룹을 종료한다. 시간 초과 시에도 그룹을 종료한다.
 - Office 문서는 중앙 디렉터리 512 KiB, 엔트리 512개까지 허용한다. 해제 크기가 100 KiB를 넘는 엔트리는 압축 크기의 100배까지만 허용한다. 실제로 읽을 XML 파일의 해제 크기 합계는 16 MiB로 제한한다. 헤더에 적힌 크기보다 더 많은 바이트가 나오면 즉시 중단한다. XML 깊이는 64단계, 전체 요소는 250,000개까지다. 디스크에 압축을 풀지 않는다.
 
 ---

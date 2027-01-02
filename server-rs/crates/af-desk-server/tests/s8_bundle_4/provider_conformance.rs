@@ -3310,69 +3310,163 @@ fn codex_attachment_mcp_document_extraction_and_limits() {
 
     let root = Path::new("/tmp").join(format!("af-documents-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
-    let fixtures = r#"
-from pathlib import Path
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
-import zlib
-
-def pack(name, parts):
-    with ZipFile(name, "w", ZIP_DEFLATED) as z:
-        for key, value in parts:
-            z.writestr(key, value)
-
-doc = "word/document.xml"
-body = '<w:document xmlns:w="urn:w" xmlns:mc="urn:mc"><w:body><w:p><w:r><w:t>첨부 &amp; text</w:t></w:r><w:tabs><w:tab/></w:tabs><mc:AlternateContent><mc:Choice><w:r><w:t>!</w:t><w:tab/><w:t>end</w:t></w:r></mc:Choice><mc:Fallback><w:p><w:r><w:t>duplicate</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>'
-pack("report.docx", [(doc, body)])
-pack("book.xlsx", [("xl/sharedStrings.xml", "<sst><si><t>Price</t><rPh><t>ruby</t></rPh></si></sst>"),
-                   ("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"/><c><v>42</v></c><c t="inlineStr"><is><t>USD</t></is></c></row></sheetData></worksheet>')])
-pack("slides.pptx", [("ppt/slides/slide%d.xml" % n, '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:r><a:t>Slide</a:t></a:r><a:tabLst><a:tab/></a:tabLst><a:r><a:t> %d</a:t></a:r></a:p></p:sld>' % n) for n in (10, 2)])
-pack("bomb.docx", [(doc, "<document>" + "x" * (1 << 20) + "</document>")])
-big = b"".join(i.to_bytes(4, "little") + bytes(60) for i in range(270000))
-pack("expanded.docx", [(doc, big)])
-pack("media.docx", [(doc, body), ("word/media/big", big), ("word/settings.xml", b"x" * (100 << 10))])
-for source, target, offset, value in [("bomb.docx", "forged.docx", 24, (64).to_bytes(4, "little")),
-                                      ("report.docx", "encrypted.docx", 8, b"\x01\x00")]:
-    raw = bytearray(Path(source).read_bytes())
-    start = raw.index(b"PK\x01\x02") + offset
-    raw[start:start + len(value)] = value
-    Path(target).write_bytes(raw)
-Path("memo.rtf").write_text(r"{\rtf1 note}")
-with ZipFile("output.xlsx", "w") as z:
-    z.writestr("xl/sharedStrings.xml", "<sst><si><t>" + "x" * 4096 + "</t></si></sst>")
-    z.writestr("xl/worksheets/sheet1.xml", "<worksheet><row>" + '<c t="s"><v>0</v></c>' * 513 + "</row></worksheet>")
-pack("deep.docx", [(doc, "<document>" + "<p>" * 65 + "</p>" * 65 + "</document>")])
-pack("count.docx", [(doc, body)] + [(str(i), "") for i in range(512)])
-pack("escape.docx", [(doc, body), ("../outside", "unsafe")])
-link = ZipInfo("word/link")
-link.external_attr = 0o120777 << 16
-pack("link.docx", [(doc, body), (link, "outside")])
-pack("entity.docx", [(doc, '<!DOCTYPE document [<!ENTITY e SYSTEM "file:///outside">]><document><t>&e;</t></document>')])
-pack("broken.docx", [(doc, "<document>")])
-Path("broken.pdf").write_bytes(b"%PDF-1.7\nbroken")
-Path("other.zip").write_text("unsupported")
-with open("large.txt", "wb") as f:
-    f.truncate((8 << 20) + 1)
-
-stream = zlib.compress(b"BT /F1 12 Tf 30 80 Td (PDF proof) Tj ET")
-objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-           b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
-           b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-           b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream"]
-pdf = b"   %PDF-1.4\n"
-xref = b"xref\n0 6\n0000000000 65535 f \n"
-for i, obj in enumerate(objects, 1):
-    xref += b"%010d 00000 n \n" % len(pdf)
-    pdf += b"%d 0 obj\n" % i + obj + b"\nendobj\n"
-Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % len(pdf))
-"#;
-    assert!(
-        Command::new("python3")
-            .current_dir(&root)
-            .args(["-I", "-S", "-c", fixtures])
-            .status()
-            .unwrap()
-            .success()
+    struct Documents(PathBuf);
+    impl Drop for Documents {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _documents = Documents(root.clone());
+    let work = root.join("parts");
+    let pack = |name: &str, parts: &[(&str, &[u8])]| {
+        let mut cmd = Command::new("/usr/bin/zip");
+        cmd.current_dir(&work)
+            .args(["-q", "-X", "-9"])
+            .arg(root.join(name));
+        for (path, bytes) in parts {
+            let target = work.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, bytes).unwrap();
+            cmd.arg(path);
+        }
+        assert!(cmd.status().unwrap().success());
+    };
+    let doc = "word/document.xml";
+    let body = r#"<w:document xmlns:w="urn:w" xmlns:mc="urn:mc"><w:body><w:p><w:r><w:t>첨부 &amp; text</w:t></w:r><w:tabs><w:tab/></w:tabs><mc:AlternateContent><mc:Choice><w:r><w:t>&#33;</w:t><w:tab/><w:t>&#x65;nd</w:t></w:r></mc:Choice><mc:Fallback><w:p><w:r><w:t>duplicate</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>"#.as_bytes();
+    pack("report.docx", &[(doc, body)]);
+    let strings = "xl/sharedStrings.xml";
+    let sheet = "xl/worksheets/sheet1.xml";
+    pack("book.xlsx", &[
+        (strings, b"<sst><si><t>Price</t><rPh><t>ruby</t></rPh></si></sst>"),
+        (sheet, br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"/><c><v>42</v></c><c t="inlineStr"><is><t>USD</t></is></c></row></sheetData></worksheet>"#)
+    ]);
+    let slide = |n| {
+        format!(
+            r#"<p:sld xmlns:p="urn:p" xmlns:a="urn:a" xmlns:mc="urn:mc"><a:p><a:r><a:t>Slide</a:t></a:r><a:tabLst><a:tab/></a:tabLst><a:r><a:t> {n}</a:t></a:r><mc:Fallback><a:t>duplicate</a:t></mc:Fallback></a:p></p:sld>"#
+        )
+    };
+    pack(
+        "slides.pptx",
+        &[
+            ("ppt/slides/slide10.xml", slide(10).as_bytes()),
+            ("ppt/slides/slide2.xml", slide(2).as_bytes()),
+        ],
     );
+    pack(
+        "bomb.docx",
+        &[(
+            doc,
+            format!("<document>{}</document>", "x".repeat(1 << 20)).as_bytes(),
+        )],
+    );
+    let mut big = vec![0u8; 270_000 * 64];
+    for (i, chunk) in big.chunks_exact_mut(64).enumerate() {
+        chunk[..4].copy_from_slice(&(i as u32).to_le_bytes());
+    }
+    pack("expanded.docx", &[(doc, &big)]);
+    pack(
+        "media.docx",
+        &[
+            (doc, body),
+            ("word/media/big", &big),
+            ("word/settings.xml", &vec![b'x'; 100 << 10]),
+        ],
+    );
+    drop(big);
+    let alter = |source: &str, target: &str, local: Option<usize>, central: usize, data: &[u8]| {
+        let mut raw = fs::read(root.join(source)).unwrap();
+        let start = raw.windows(4).position(|s| s == b"PK\x01\x02").unwrap();
+        assert_eq!(raw[start + 10], 8);
+        let at = start + central;
+        raw[at..at + data.len()].copy_from_slice(data);
+        if let Some(at) = local {
+            raw[at..at + data.len()].copy_from_slice(data);
+        }
+        fs::write(root.join(target), raw).unwrap();
+    };
+    alter(
+        "bomb.docx",
+        "forged.docx",
+        Some(22),
+        24,
+        &64u32.to_le_bytes(),
+    );
+    alter("report.docx", "encrypted.docx", None, 8, &[1]);
+    alter("report.docx", "escape.docx", None, 46, b"../x/");
+    alter(
+        "report.docx",
+        "link.docx",
+        None,
+        40,
+        &0o120777u16.to_le_bytes(),
+    );
+    alter("report.docx", "crc.docx", Some(14), 16, &[0; 4]);
+    alter("report.docx", "zip64.docx", None, 24, &[255; 4]);
+    let mut count = fs::read(root.join("report.docx")).unwrap();
+    let end = count.len() - 22;
+    count[end + 8..end + 12].copy_from_slice(&[1, 2, 1, 2]);
+    fs::write(root.join("count.docx"), count).unwrap();
+    pack(
+        "output.xlsx",
+        &[
+            (
+                strings,
+                format!("<sst><si><t>{}</t></si></sst>", "x".repeat(4096)).as_bytes(),
+            ),
+            (
+                sheet,
+                format!(
+                    "<worksheet><row>{}</row></worksheet>",
+                    r#"<c t="s"><v>0</v></c>"#.repeat(513)
+                )
+                .as_bytes(),
+            ),
+        ],
+    );
+    pack(
+        "deep.docx",
+        &[(
+            doc,
+            format!(
+                "<document>{}{}</document>",
+                "<p>".repeat(65),
+                "</p>".repeat(65)
+            )
+            .as_bytes(),
+        )],
+    );
+    pack("entity.docx",&[(doc,br#"<!DOCTYPE document [<!ENTITY e SYSTEM "file:///outside">]><document><t>&e;</t></document>"#)]);
+    pack("broken.docx", &[(doc, b"<document>")]);
+    fs::remove_dir_all(work).unwrap();
+    fs::write(root.join("memo.rtf"), br"{\rtf1 note}").unwrap();
+    fs::write(root.join("broken.pdf"), b"%PDF-1.7\nbroken").unwrap();
+    fs::write(root.join("other.zip"), b"unsupported").unwrap();
+    fs::File::create(root.join("large.txt"))
+        .unwrap()
+        .set_len((8 << 20) + 1)
+        .unwrap();
+    let stream = "BT /F1 12 Tf 30 80 Td (PDF proof) Tj ET";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        &format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ),
+    ];
+    let mut pdf = String::from("   %PDF-1.4\n");
+    let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    fs::write(root.join("report.pdf"), pdf).unwrap();
     let files: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| {
@@ -3499,11 +3593,11 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
         ("ATTACHMENT_TOO_LARGE", &["large.txt"]),
         (
             "ATTACHMENT_UNSUPPORTED_FORMAT",
-            &["other.zip", "encrypted.docx"],
+            &["other.zip", "encrypted.docx", "zip64.docx"],
         ),
         (
             "ATTACHMENT_PARSE_FAILED",
-            &["broken.pdf", "broken.docx", "entity.docx"],
+            &["broken.pdf", "broken.docx", "entity.docx", "crc.docx"],
         ),
         (
             "ATTACHMENT_BOUNDARY_DENIED",
@@ -3535,5 +3629,4 @@ Path("report.pdf").write_bytes(pdf + xref + b"trailer\n<< /Size 6 /Root 1 0 R >>
     }
     drop(input);
     assert!(child.wait().unwrap().success());
-    fs::remove_dir_all(root).unwrap();
 }

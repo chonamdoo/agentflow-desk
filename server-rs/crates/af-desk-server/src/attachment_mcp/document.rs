@@ -8,39 +8,36 @@ use std::time::{Duration, Instant};
 
 use super::ReadError;
 
-const MAX_OUTPUT: usize = 2 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg(target_os = "macos")]
-const PYTHON: &[&str] = &[
-    "/opt/homebrew/bin/python3",
-    "/usr/local/bin/python3",
-    "/Library/Developer/CommandLineTools/usr/bin/python3",
-    "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
-];
-#[cfg(not(target_os = "macos"))]
-const PYTHON: &[&str] = &["/usr/bin/python3", "/usr/local/bin/python3"];
-
-fn spawn_decoder(kind: &str) -> Result<Child, ReadError> {
-    for path in PYTHON {
-        let Ok(python) = Path::new(path).canonicalize() else {
+fn spawn_decoder() -> Result<Child, ReadError> {
+    for path in [
+        "/opt/homebrew/bin/pdftotext",
+        "/usr/local/bin/pdftotext",
+        "/usr/bin/pdftotext",
+    ] {
+        let pdftotext = Path::new(path);
+        let Ok(meta) = pdftotext.metadata() else {
             continue;
         };
-        if !python.is_file() {
+        if !meta.is_file() {
             continue;
         }
-        #[cfg(target_os = "macos")]
-        if python == Path::new("/usr/bin/python3") {
-            continue;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
         }
-        let mut command = Command::new(python);
+        let mut command = Command::new(pdftotext);
         #[cfg(unix)]
         command.process_group(0);
         if let Ok(child) = command
             .env_clear()
             .current_dir("/")
-            .args(["-I", "-S", "-B", "-c", include_str!("extract.py"), kind])
-            .arg(MAX_OUTPUT.to_string())
+            .args(["-", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -52,20 +49,29 @@ fn spawn_decoder(kind: &str) -> Result<Child, ReadError> {
     Err(ReadError::Unsupported)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn group_rss_kib(pgid: u32) -> Option<usize> {
-    let output = Command::new("/bin/ps")
-        .env_clear()
-        .args(["-g", &pgid.to_string(), "-o", "rss="])
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
+    let mut ps = Command::new("/bin/ps");
+    #[cfg(target_os = "macos")]
+    ps.args(["-g", &pgid.to_string(), "-o", "rss="]);
+    #[cfg(not(target_os = "macos"))]
+    ps.args(["-e", "-o", "pgid=,rss="]);
+    let output = ps.env_clear().output().ok()?;
+    if !output.status.success() || output.stdout.trim_ascii().is_empty() {
         return None;
     }
-    std::str::from_utf8(&output.stdout)
-        .ok()?
-        .split_whitespace()
-        .try_fold(0usize, |sum, rss| sum.checked_add(rss.parse().ok()?))
+    let rows = std::str::from_utf8(&output.stdout).ok()?.lines();
+    #[cfg(not(target_os = "macos"))]
+    let rows = rows.filter_map(|row| {
+        let mut fields = row.split_whitespace();
+        if fields.next()?.parse::<u32>().ok()? != pgid {
+            return None;
+        }
+        fields.next()
+    });
+    let mut rows = rows.peekable();
+    rows.peek()?;
+    rows.try_fold(0usize, |sum, rss| sum.checked_add(rss.trim().parse().ok()?))
 }
 
 fn stop_decoder(child: &mut Child) {
@@ -75,9 +81,9 @@ fn stop_decoder(child: &mut Child) {
     let _ = child.wait();
 }
 
-pub(super) fn extract(kind: &str, bytes: &[u8]) -> Result<String, ReadError> {
+pub(super) fn extract(bytes: &[u8]) -> Result<String, ReadError> {
     let deadline = Instant::now() + TIMEOUT;
-    let mut child = spawn_decoder(kind)?;
+    let mut child = spawn_decoder()?;
     let mut input = child.stdin.take().ok_or(ReadError::Parse)?;
     let output = child.stdout.take().ok_or(ReadError::Parse)?;
     thread::scope(|scope| {
@@ -87,7 +93,7 @@ pub(super) fn extract(kind: &str, bytes: &[u8]) -> Result<String, ReadError> {
             output.take(MAX_OUTPUT as u64 + 1).read_to_end(&mut buf)?;
             Ok::<_, std::io::Error>(buf)
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         let mut missed_samples = 0;
         let status = loop {
             if writer.is_finished() && reader.is_finished() {
@@ -100,7 +106,7 @@ pub(super) fn extract(kind: &str, bytes: &[u8]) -> Result<String, ReadError> {
                     }
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             let over_budget = match group_rss_kib(child.id()) {
                 Some(kib) => {
                     missed_samples = 0;
@@ -111,7 +117,7 @@ pub(super) fn extract(kind: &str, bytes: &[u8]) -> Result<String, ReadError> {
                     missed_samples >= 3
                 }
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(unix))]
             let over_budget = false;
             if over_budget || Instant::now() >= deadline {
                 stop_decoder(&mut child);
@@ -129,13 +135,10 @@ pub(super) fn extract(kind: &str, bytes: &[u8]) -> Result<String, ReadError> {
         }
         match status.code() {
             Some(0) => {}
-            Some(20) => return Err(ReadError::Unsupported),
-            Some(21) => return Err(ReadError::Limit),
             #[cfg(unix)]
             None if matches!(status.signal(), Some(libc::SIGXCPU | libc::SIGKILL)) => {
                 return Err(ReadError::Limit);
             }
-            Some(23) => return Err(ReadError::Boundary),
             _ => return Err(ReadError::Parse),
         }
         writer
