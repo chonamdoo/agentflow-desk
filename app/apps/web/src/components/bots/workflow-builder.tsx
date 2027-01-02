@@ -1075,12 +1075,13 @@ function SingleBotWorkflowBuilder({
     : "";
   const isScheduleEditorOpen = (creating || editing !== null) && triggerType === "schedule";
   const isUsingServerTimezone = isScheduleEditorOpen && triggerTimezone === "";
-  const isStoredNonIanaTimezone =
+  const isUsingStoredTimezone =
     isScheduleEditorOpen &&
     !isUsingServerTimezone &&
     isEditingExistingSchedule &&
-    triggerTimezone === storedScheduleTimezone &&
-    !isValidLocalIanaTimezone(triggerTimezone);
+    triggerTimezone === storedScheduleTimezone;
+  const isStoredNonIanaTimezone =
+    isUsingStoredTimezone && !isValidLocalIanaTimezone(triggerTimezone);
   const scheduleIntlTimeZone = triggerTimezone ? toIntlTimeZone(triggerTimezone) : null;
   const scheduleTzChoices = useMemo(() => {
     const set = new Set<string>([
@@ -1116,9 +1117,14 @@ function SingleBotWorkflowBuilder({
     request: schedulePreviewRequest,
     targetKey: `workflow:${editing?.workflowId ?? "new"}`,
   });
+  const isStoredTimezoneUnpreviewable =
+    isStoredNonIanaTimezone ||
+    (isUsingStoredTimezone &&
+      serverSchedulePreview.status === "rejected" &&
+      serverSchedulePreview.code === "invalid_timezone");
   const schedulePreviewNotice: SchedulePreviewNotice = isUsingServerTimezone
     ? { tone: "muted", text: t("bots.workflows.schedule.serverTzPreviewUnavailable") }
-    : isStoredNonIanaTimezone
+    : isStoredTimezoneUnpreviewable
       ? {
           tone: "muted",
           text: t("bots.workflows.schedule.nonIanaPreviewUnavailable", { tz: triggerTimezone }),
@@ -1577,7 +1583,7 @@ function SingleBotWorkflowBuilder({
                     </div>
                   ) : null}
                   {!isUsingServerTimezone &&
-                  !isStoredNonIanaTimezone &&
+                  !isStoredTimezoneUnpreviewable &&
                   scheduleIntlTimeZone &&
                   zoneObservesDst(scheduleIntlTimeZone) ? (
                     <div

@@ -1255,6 +1255,32 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
         createdAt: 1,
         updatedAt: 1,
       },
+      {
+        workflowId: "wf_lowercase",
+        botId: "bot-1",
+        version: 1,
+        definitionSha256: "3".repeat(64),
+        name: "Lowercase Zone Flow",
+        description: "",
+        enabled: false,
+        trigger: { type: "schedule", cron: "0 9 * * 1-5", timezone: "america/new_york" },
+        skillIds: [],
+        definition: {
+          workflowId: "wf_lowercase",
+          version: 1,
+          botId: "bot-1",
+          steps: [
+            {
+              kind: "check",
+              stepName: "c",
+              predicate: { stateKey: "ready", op: "equals", expected: true },
+              outputKey: "o",
+            },
+          ],
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      },
     ];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -1268,6 +1294,12 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       if (url.pathname === "/api/schedules/preview" && init?.method === "POST") {
         const body = JSON.parse(String(init?.body)) as { timezone: string };
         previewCalls.push(body.timezone);
+        if (body.timezone === "america/new_york") {
+          return Response.json(
+            { error: "invalid_timezone", message: "unknown timezone" },
+            { status: 400 },
+          );
+        }
         return Response.json({
           timezone: body.timezone,
           timezoneRule: "local",
@@ -1318,5 +1350,17 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     expect(fixedPreview.textContent).toContain("server computer's timezone");
     expect(fixedPreview.textContent).not.toContain("Invalid timezone");
     expect(previewCalls).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+
+    const lowercaseCard = screen.getByTestId("workflow-card-wf_lowercase");
+    fireEvent.click(within(lowercaseCard).getByRole("button", { name: "편집" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("workflow-schedule-preview").textContent).toContain(
+        "preview is unavailable for stored timezone (america/new_york)",
+      );
+    });
+    expect(screen.getByTestId("workflow-schedule-preview").getAttribute("role")).toBe("status");
+    expect(screen.queryByTestId("workflow-schedule-dst-note")).toBeNull();
+    expect(previewCalls).toEqual(["america/new_york"]);
   });
 });

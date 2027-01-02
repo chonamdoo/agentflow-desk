@@ -32,7 +32,7 @@ export type SchedulePreviewState =
   | { readonly status: "ready"; readonly response: SchedulePreviewResponse }
   | { readonly status: "unsupported" }
   | { readonly status: "readonly" }
-  | { readonly status: "rejected" }
+  | { readonly status: "rejected"; readonly code: string }
   | { readonly status: "error" };
 
 export type SchedulePreviewNotice = {
@@ -338,7 +338,9 @@ async function fetchSchedulePreview(
       if (error.status === 0 || error.code === "network" || error.code === "offline") {
         return { status: "offline" };
       }
-      if ([400, 401, 403, 422].includes(error.status)) return { status: "rejected" };
+      if ([400, 401, 403, 422].includes(error.status)) {
+        return { status: "rejected", code: error.code };
+      }
     }
     return { status: "error" };
   }

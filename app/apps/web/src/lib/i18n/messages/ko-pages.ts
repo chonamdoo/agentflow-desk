@@ -2527,8 +2527,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.workflows.skills.unpinnedBadge": "미고정",
   "bots.workflows.schedule.timezone": "시간대",
   "bots.workflows.schedule.serverTzOption": "서버 시간대 (미지정)",
-  "bots.workflows.schedule.serverTzNote":
-    "저장된 시간대가 없어 서버 컴퓨터의 시간대로 실행됩니다.",
+  "bots.workflows.schedule.serverTzNote": "저장된 시간대가 없어 서버 컴퓨터의 시간대로 실행됩니다.",
   "bots.workflows.schedule.serverTzPreviewUnavailable":
     "다음 3회: 서버 시간대를 알 수 없어 미리보기를 표시하지 않습니다. 시간대를 고르면 정확한 시각을 볼 수 있습니다.",
   "bots.workflows.schedule.nonIanaPreviewUnavailable":
