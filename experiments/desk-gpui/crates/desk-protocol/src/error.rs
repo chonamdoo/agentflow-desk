@@ -121,6 +121,13 @@ impl DeskError {
                 .is_some_and(|c| c == "request_already_settled")
     }
 
+    pub fn is_project_skill_approval_conflict(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 409, .. })
+            && self.api_error_code().as_deref().is_some_and(|c| {
+                c == crate::agent_config::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE
+            })
+    }
+
     pub fn is_turn_not_active(&self) -> bool {
         matches!(self, Self::HttpStatus { status: 409, .. })
             && self

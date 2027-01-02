@@ -8,6 +8,112 @@ use crate::af_ops::AfAttachRetryRequest;
 
 pub const AF_INBOX_READ_ONLY_CODE: &str = "af_inbox_read_only";
 
+const PLAN_BODY_KEYS: [&str; 4] = ["plan", "content", "markdown", "text"];
+
+fn strip_plan_markdown_fence(raw: &str) -> &str {
+    let trimmed = crate::decision_evidence::trim_ascii_whitespace(raw);
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(first_nl) = after_open.find('\n') else {
+        return trimmed;
+    };
+    let info = after_open[..first_nl].trim();
+    if !info.is_empty()
+        && !info.eq_ignore_ascii_case("json")
+        && !info.eq_ignore_ascii_case("markdown")
+        && !info.eq_ignore_ascii_case("md")
+        && !info.eq_ignore_ascii_case("text")
+    {
+        return trimmed;
+    }
+    let body = &after_open[first_nl + 1..];
+    let body_trimmed = body.trim_end_matches([' ', '\t', '\r', '\n']);
+    let Some(inner) = body_trimmed.strip_suffix("```") else {
+        return trimmed;
+    };
+    crate::decision_evidence::trim_ascii_whitespace(inner)
+}
+
+fn is_empty_plan_json_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => is_empty_plan_body(s),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => {
+            if map.is_empty() {
+                return true;
+            }
+            for key in PLAN_BODY_KEYS {
+                if let Some(val) = map.get(key)
+                    && !is_empty_plan_json_value(val)
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn is_empty_plan_body(raw: &str) -> bool {
+    let unfenced = strip_plan_markdown_fence(raw);
+    let visible_only: String = unfenced
+        .chars()
+        .filter(|&ch| {
+            !ch.is_whitespace() && !crate::decision_evidence::is_bidi_or_invisible_control(ch)
+        })
+        .collect();
+    if visible_only.is_empty()
+        || matches!(visible_only.as_str(), "{}" | "[]" | "null" | "\"\"" | "''")
+    {
+        return true;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(unfenced) {
+        return is_empty_plan_json_value(&value);
+    }
+    false
+}
+
+pub fn extract_plan_body_from_tool_input(input: &Value) -> Option<String> {
+    match input {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) => {
+            let mut first_present: Option<String> = None;
+            for key in PLAN_BODY_KEYS {
+                if let Some(Value::String(s)) = map.get(key) {
+                    if !is_empty_plan_body(s) {
+                        return Some(s.clone());
+                    }
+                    if first_present.is_none() {
+                        first_present = Some(s.clone());
+                    }
+                }
+            }
+            if first_present.is_some() {
+                return first_present;
+            }
+            if map.is_empty() {
+                return Some("{}".to_string());
+            }
+            None
+        }
+        Value::Null => Some(String::new()),
+        _ => None,
+    }
+}
+
+pub fn extract_plan_body_from_text(raw: &str) -> String {
+    let trimmed = crate::decision_evidence::trim_ascii_whitespace(raw);
+    if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed)
+        && let Some(extracted) = extract_plan_body_from_tool_input(&value)
+    {
+        return extracted;
+    }
+    raw.to_string()
+}
+
 /// Classification of an [`InboxItem`] (`@codeden/contracts` `InboxItemKind`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxItemKind {

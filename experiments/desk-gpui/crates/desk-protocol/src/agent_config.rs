@@ -776,6 +776,8 @@ pub struct AgentSkillItem {
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub visibility: Option<String>,
@@ -784,6 +786,54 @@ pub struct AgentSkillItem {
 }
 
 /// Response from `GET /api/agent-config/skills`.
+pub const PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE: &str =
+    "project_skill_approval_version_conflict";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSkillApproval {
+    pub slug: String,
+    pub source: String,
+    pub sha256: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSkillCandidate {
+    pub approval: ProjectSkillApproval,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSkillCatalogIssue {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSkillTrustCatalog {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub candidates: Vec<ProjectSkillCandidate>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub saved: Vec<ProjectSkillApproval>,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub version: Option<u64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub issues: Vec<ProjectSkillCatalogIssue>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigSkillsResponse {
@@ -791,6 +841,8 @@ pub struct AgentConfigSkillsResponse {
     pub items: Vec<AgentSkillItem>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub skills: Vec<AgentSkillItem>,
+    #[serde(default)]
+    pub project_trust: Option<ProjectSkillTrustCatalog>,
 }
 
 impl AgentConfigSkillsResponse {
@@ -1172,6 +1224,29 @@ impl DeskClient {
         let url = self.url_with_optional_project("api/agent-config/skills", project_id)?;
         self.send_agent_config_url(Method::GET, url, Option::<&()>::None)
             .await
+    }
+
+    pub async fn patch_project_approved_skills(
+        &self,
+        project_id: &str,
+        approvals: &[ProjectSkillApproval],
+        expected_version: u64,
+    ) -> Result<Value, DeskError> {
+        let clean_pid = project_id.trim();
+        if clean_pid.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        let patch = serde_json::json!({
+            "projects": {
+                clean_pid: {
+                    "approvedSkills": approvals,
+                    "approvedSkillsVersion": expected_version,
+                }
+            }
+        });
+        self.patch_settings(&patch).await
     }
 
     /// Calls `GET /api/agent-config/diff`.

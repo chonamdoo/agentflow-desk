@@ -183,6 +183,8 @@ pub struct ThreadLoadedPayload {
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
     pub item_error_resets_at: HashMap<String, String>,
+    pub latest_turn_plan: Option<String>,
+    pub plans_by_turn: HashMap<String, String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub rail_meta_by_item_id:
@@ -413,6 +415,7 @@ pub enum BackendMsg {
         result: Result<Vec<QaRequest>, String>,
     },
     ResumableSessionsLoaded(Vec<ResumableSessionEntry>),
+    RequestResumeSessionRecovery(String),
     SessionResumeRecoveryResult {
         session_id: String,
         result: Result<ResumeRecoveryResponse, String>,
@@ -470,6 +473,7 @@ pub enum BackendMsg {
         scope_key: String,
         result: Result<Vec<SlashCommand>, String>,
     },
+    RefreshSlashCommands,
     SideChatStarted {
         parent_session_id: String,
         created_child_session_id: Option<String>,
@@ -1242,7 +1246,7 @@ pub enum BackendMsg {
         subagent_config: Option<BotSubagentConfig>,
         integrations: Vec<BotIntegrationRecord>,
         automations: Vec<AutomationItemRecord>,
-        skills: Vec<BotSkillItem>,
+        skills: Option<Vec<BotSkillItem>>,
         tone_file: Option<BotToneFile>,
     },
     BotModelPatchFailed {
@@ -1407,7 +1411,7 @@ pub enum BackendMsg {
     },
     BotSkillsLoaded {
         bot_id: String,
-        skills: Vec<BotSkillItem>,
+        skills: Option<Vec<BotSkillItem>>,
     },
     BotToneLoaded {
         bot_id: String,
@@ -3535,7 +3539,134 @@ fn build_from_discovered(
     })))
 }
 
+fn extract_other_plan_body(v: &serde_json::Value) -> Option<String> {
+    let kind = v
+        .get("kind")
+        .or_else(|| v.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if kind.as_deref() != Some("plan") {
+        return None;
+    }
+    for key in ["text", "body", "plan", "content", "markdown"] {
+        if let Some(raw) = v.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = raw.trim();
+            if !desk_protocol::is_empty_plan_body(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let steps = v
+        .get("steps")
+        .or_else(|| v.get("items"))
+        .and_then(serde_json::Value::as_array)?;
+    let lines: Vec<String> = steps
+        .iter()
+        .filter_map(|s| {
+            s.as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    ["text", "step", "title", "description"]
+                        .iter()
+                        .find_map(|k| {
+                            s.get(*k)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_string)
+                        })
+                })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    (!desk_protocol::is_empty_plan_body(&joined)).then_some(joined)
+}
+
+pub fn extract_snapshot_plans_by_turn(
+    snap: &SessionSnapshot,
+) -> (Option<String>, HashMap<String, String>) {
+    let mut plans_by_turn: HashMap<String, String> = HashMap::new();
+    let extract_plan = |rec: &desk_protocol::ItemRecord| -> Option<String> {
+        match &rec.item {
+            Item::Plan(p) => {
+                let trimmed = p.text.trim();
+                (!desk_protocol::is_empty_plan_body(trimmed)).then(|| trimmed.to_string())
+            }
+            Item::Other(v) => extract_other_plan_body(v),
+            _ => None,
+        }
+    };
+    for rec in &snap.items {
+        if let Some(plan) = extract_plan(rec) {
+            let tid = rec.turn_id.trim();
+            if !tid.is_empty() {
+                plans_by_turn.insert(tid.to_string(), plan);
+            }
+        }
+    }
+    let latest_turn_id = snap
+        .turns
+        .last()
+        .map(|t| t.id.trim())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            snap.items.iter().rev().find_map(|rec| {
+                let tid = rec.turn_id.trim();
+                (!tid.is_empty()).then_some(tid)
+            })
+        });
+    let latest_turn_plan = if let Some(ltid) = latest_turn_id {
+        plans_by_turn.get(ltid).cloned()
+    } else {
+        let mut found = None;
+        for rec in snap.items.iter().rev() {
+            if let Some(plan) = extract_plan(rec) {
+                found = Some(plan);
+                break;
+            }
+            if matches!(rec.item, Item::UserMessage(_)) {
+                break;
+            }
+        }
+        found
+    };
+    (latest_turn_plan, plans_by_turn)
+}
+
 pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> StartSessionRequest {
+    let parsed = crate::thread_pane::slash_commands::parse_composer_slash_skills(&submit.text);
+    let mut pinned_skills: Vec<String> = Vec::new();
+    for skill in submit
+        .pinned_skills
+        .into_iter()
+        .chain(parsed.skills.into_iter())
+    {
+        if pinned_skills.len() >= desk_protocol::MAX_PINNED_SKILLS {
+            break;
+        }
+        let trimmed = skill.trim();
+        if !trimmed.is_empty() && !pinned_skills.iter().any(|existing| existing == trimmed) {
+            pinned_skills.push(trimmed.to_string());
+        }
+    }
+    let prompt_text = if !pinned_skills.is_empty() {
+        let stripped = crate::thread_pane::slash_commands::strip_admitted_slash_skills(
+            &submit.text,
+            &pinned_skills,
+        );
+        if stripped.trim().is_empty() {
+            submit.text
+        } else {
+            stripped
+        }
+    } else {
+        submit.text
+    };
     StartSessionRequest {
         project_id: submit.project_id,
         provider: submit.provider,
@@ -3546,11 +3677,12 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         autonomy: submit.autonomy,
         purpose: None,
         title: None,
-        text: Some(submit.text),
+        text: Some(prompt_text),
         attachments: submit.attachments,
         create_worktree: None,
         work_key: submit.work_key,
         issue: submit.issue,
+        pinned_skills,
     }
 }
 
@@ -5008,6 +5140,7 @@ impl BackendController {
                     let limit_notification = snap.session.limit_notification.clone();
                     let (item_error_resets_at, latest_turn_id, latest_limit_resets_at) =
                         extract_error_resets_at(&snap);
+                    let (latest_turn_plan, plans_by_turn) = extract_snapshot_plans_by_turn(&snap);
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
                         .iter()
@@ -5041,6 +5174,8 @@ impl BackendController {
                         latest_turn_id,
                         latest_limit_resets_at,
                         item_error_resets_at,
+                        latest_turn_plan,
+                        plans_by_turn,
                         items: views,
                         item_thread_ids,
                         rail_meta_by_item_id,
@@ -5535,7 +5670,11 @@ impl BackendController {
         });
     }
 
-    pub fn decide_session_tool_approval(&self, approval: SessionToolApprovalRecord, approve: bool) {
+    pub fn decide_session_tool_approval(
+        &self,
+        approval: SessionToolApprovalRecord,
+        kind: crate::thread_pane::session_tool_approvals::ToolApprovalDecisionKind,
+    ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::ToolApprovalDecided {
@@ -5546,7 +5685,8 @@ impl BackendController {
             });
             return;
         };
-        let decision = if approve { "approve" } else { "deny" };
+        let decision = kind.wire_decision();
+        let reason = kind.wire_reason();
         self.runtime.spawn(async move {
             let result = client
                 .decide_session_tool_approval(
@@ -5554,7 +5694,7 @@ impl BackendController {
                     &approval.approval_id,
                     decision,
                     &approval.action_hash,
-                    None,
+                    reason,
                 )
                 .await
                 .map_err(|err| {
@@ -5888,6 +6028,7 @@ impl BackendController {
         request_seq: u64,
         scope_key: String,
         session_id: String,
+        project_id: Option<String>,
         provider: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
@@ -5901,10 +6042,27 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .list_session_slash_commands(&session_id, provider.as_deref())
-                .await
-                .map_err(|err| err.to_string());
+            let result = if let Some(pid) = project_id.as_deref() {
+                let (cmds_res, skills_res, global_res) = tokio::join!(
+                    client.list_session_slash_commands(&session_id, provider.as_deref()),
+                    client.get_agent_config_skills(Some(pid)),
+                    client.list_global_slash_commands(provider.as_deref()),
+                );
+                cmds_res
+                    .map(|cmds| {
+                        crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                            cmds,
+                            skills_res.ok().as_ref(),
+                            global_res.ok().as_deref(),
+                        )
+                    })
+                    .map_err(|err| err.to_string())
+            } else {
+                client
+                    .list_session_slash_commands(&session_id, provider.as_deref())
+                    .await
+                    .map_err(|err| err.to_string())
+            };
             let _ = tx
                 .send(BackendMsg::SlashCommandsLoaded {
                     connection,
@@ -5935,9 +6093,19 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let result = client
-                .list_project_slash_commands(&project_id, provider.as_deref())
-                .await
+            let (cmds_res, skills_res, global_res) = tokio::join!(
+                client.list_project_slash_commands(&project_id, provider.as_deref()),
+                client.get_agent_config_skills(Some(&project_id)),
+                client.list_global_slash_commands(provider.as_deref()),
+            );
+            let result = cmds_res
+                .map(|cmds| {
+                    crate::thread_pane::slash_commands::filter_slash_commands_by_project_trust(
+                        cmds,
+                        skills_res.ok().as_ref(),
+                        global_res.ok().as_deref(),
+                    )
+                })
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::SlashCommandsLoaded {
@@ -5989,6 +6157,21 @@ impl BackendController {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
                 item_id,
                 result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
+            return;
+        }
+        if approve
+            && crate::thread_pane::is_plan_approval_item(&item)
+            && desk_protocol::is_empty_plan_body(&desk_protocol::extract_plan_body_from_text(
+                &item.body,
+            ))
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err(
+                    "빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."
+                        .to_string(),
+                ),
             });
             return;
         }
@@ -6060,14 +6243,17 @@ impl BackendController {
                         RuntimeResponse::Cancel
                     }
                 } else {
+                    let is_plan = crate::thread_pane::is_plan_approval_item(&item);
                     let decision = if approve {
                         ApprovalDecision::AllowOnce
                     } else {
                         ApprovalDecision::Deny
                     };
+                    let message =
+                        (!approve && is_plan).then(|| "계획을 수정해 주세요.".to_string());
                     RuntimeResponse::Approval {
                         decision,
-                        message: None,
+                        message,
                         decided_by: Some(ApprovalDecider::User),
                     }
                 };
@@ -6076,8 +6262,65 @@ impl BackendController {
                     .await
                     .map_err(|e| e.to_string())
             } else {
+                let is_plan = crate::thread_pane::is_plan_approval_item(&item);
+                let body = if !approve && is_plan {
+                    serde_json::json!({
+                        "approved": false,
+                        "decision": "revise",
+                        "reason": "계획을 수정해 주세요.",
+                    })
+                } else {
+                    serde_json::json!({ "approved": approve })
+                };
                 client
-                    .resolve_inbox_item(&item.id, serde_json::json!({ "approved": approve }))
+                    .resolve_inbox_item(&item.id, body)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::InboxActionResult {
+                    item_id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn cancel_inbox_approval(&self, item: InboxItemView) {
+        let item_id = item.id.clone();
+        if item.is_af_managed() {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
+                item_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = if let (Some(sid), Some(req_id)) = (&item.session_id, &item.request_id) {
+                client
+                    .respond_session_request(sid, req_id, RuntimeResponse::Cancel)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                client
+                    .resolve_inbox_item(
+                        &item.id,
+                        serde_json::json!({
+                            "approved": false,
+                            "decision": "cancel",
+                        }),
+                    )
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -11666,6 +11909,23 @@ impl BackendController {
         });
     }
 
+    pub fn load_bot_skills(&self, bot_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotSkillsLoaded {
+                bot_id,
+                skills: None,
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let skills = client.list_bot_skills(&bot_id).await.ok();
+            let _ = tx
+                .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                .await;
+        });
+    }
+
     pub fn import_bot_skill_zip(&self, bot_id: String, zip_base64: String, filename: String) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
@@ -11685,7 +11945,10 @@ impl BackendController {
                 Ok(_) => match client.list_bot_skills(&bot_id).await {
                     Ok(skills) => {
                         let _ = tx
-                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .send(BackendMsg::BotSkillsLoaded {
+                                bot_id,
+                                skills: Some(skills),
+                            })
                             .await;
                         Ok(())
                     }
@@ -11711,7 +11974,10 @@ impl BackendController {
                 Ok(_) => match client.list_bot_skills(&bot_id).await {
                     Ok(skills) => {
                         let _ = tx
-                            .send(BackendMsg::BotSkillsLoaded { bot_id, skills })
+                            .send(BackendMsg::BotSkillsLoaded {
+                                bot_id,
+                                skills: Some(skills),
+                            })
                             .await;
                         Ok(())
                     }
@@ -11864,7 +12130,7 @@ impl BackendController {
                         let _ = tx
                             .send(BackendMsg::BotSkillsLoaded {
                                 bot_id: bot_id.clone(),
-                                skills,
+                                skills: Some(skills),
                             })
                             .await;
                     }
@@ -16138,7 +16404,7 @@ async fn fetch_and_emit_bot_scope(
         .map(|resp| resp.merged_entries())
         .unwrap_or_default();
     let automations = automations_res.unwrap_or_default();
-    let skills = skills_res.unwrap_or_default();
+    let skills = skills_res.ok();
     let _ = tx
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
@@ -24304,6 +24570,35 @@ Idle: 2
         assert_eq!(linked_req.work_key.as_deref(), Some("issue:42"));
         assert_eq!(linked_req.issue, linked_submit.issue);
 
+        let mut conflict_retry_submit = linked_submit.clone();
+        conflict_retry_submit.text =
+            "/skill:alpha-check /skill:beta-guide\n    fn check() {\n        let a  =  1;\n    }"
+                .to_string();
+        conflict_retry_submit.pinned_skills =
+            vec!["alpha-check".to_string(), "beta-guide".to_string()];
+        let first_attempt = build_new_session_start_request(conflict_retry_submit.clone());
+        assert_eq!(
+            first_attempt.pinned_skills,
+            vec!["alpha-check".to_string(), "beta-guide".to_string()]
+        );
+        assert_eq!(
+            first_attempt.text.as_deref(),
+            Some("    fn check() {\n        let a  =  1;\n    }")
+        );
+        let mut retry_without_work_key = conflict_retry_submit;
+        retry_without_work_key.work_key = None;
+        retry_without_work_key.text = first_attempt.text.clone().unwrap_or_default();
+        let retried_req = build_new_session_start_request(retry_without_work_key);
+        assert_eq!(retried_req.work_key, None);
+        assert_eq!(
+            retried_req.pinned_skills,
+            vec!["alpha-check".to_string(), "beta-guide".to_string()]
+        );
+        assert_eq!(
+            retried_req.text.as_deref(),
+            Some("    fn check() {\n        let a  =  1;\n    }")
+        );
+
         let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let req_log = Arc::clone(&requests);
@@ -24981,7 +25276,7 @@ Idle: 2
                 subagent_config: None,
                 integrations: Vec::new(),
                 automations: Vec::new(),
-                skills: Vec::new(),
+                skills: Some(Vec::new()),
                 tone_file: None,
             },
             BackendMsg::BotMessagesLoaded {
@@ -25043,7 +25338,7 @@ Idle: 2
             },
             BackendMsg::BotSkillsLoaded {
                 bot_id: "bot-1".to_string(),
-                skills: Vec::new(),
+                skills: Some(Vec::new()),
             },
             BackendMsg::BotToneLoaded {
                 bot_id: "bot-1".to_string(),
@@ -26450,6 +26745,178 @@ Idle: 2
         assert_eq!(mcp.badge, "search_docs");
         assert_eq!(mcp.body, "docs/search_docs");
         assert_eq!(mcp.meta.as_deref(), Some("실행 중"));
+
+        let t1_plan_rec = ItemRecord {
+            session_id: "s-plan".to_string(),
+            thread_id: "th-plan".to_string(),
+            turn_id: "turn-1".to_string(),
+            position: 1,
+            created_at: "2026-12-08T01:00:00Z".to_string(),
+            updated_at: "2026-12-08T01:00:00Z".to_string(),
+            item: Item::Plan(desk_protocol::TextItemFields {
+                id: "plan-item-1".to_string(),
+                status: ItemStatus::Completed,
+                text: "1. 백엔드 수정\n2. 검증 실행".to_string(),
+            }),
+        };
+        let mut snap: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "session": {
+                "id": "s-plan",
+                "status": "idle"
+            },
+            "turns": [
+                { "id": "turn-1", "threadId": "th-plan", "sessionId": "s-plan", "status": "running", "startedAt": "2026-12-08T01:00:00Z" }
+            ],
+            "items": []
+        }))
+        .expect("plan snapshot");
+        snap.items.push(t1_plan_rec);
+        let views = build_thread_items(&snap);
+        let rail_meta = build_thread_rail_meta(&snap, &views);
+        assert!(
+            !rail_meta.contains_key("plan-item-1"),
+            "Item::Plan uses ThreadRoleKind::Other so rail_meta skips it"
+        );
+        let (latest_t1, map_t1) = extract_snapshot_plans_by_turn(&snap);
+        assert_eq!(latest_t1.as_deref(), Some("1. 백엔드 수정\n2. 검증 실행"));
+        assert_eq!(
+            map_t1.get("turn-1").map(String::as_str),
+            Some("1. 백엔드 수정\n2. 검증 실행")
+        );
+
+        let mut approvals = crate::thread_pane::session_tool_approvals::ToolApprovals::default();
+        let load = approvals
+            .sync(
+                Some("s-plan"),
+                1,
+                crate::thread_pane::session_tool_approvals::ToolApprovalGate {
+                    connected: true,
+                    ..Default::default()
+                },
+            )
+            .expect("tool approvals load");
+        let mk_exit_plan = |approval_id: &str, turn_id: &str| {
+            serde_json::from_value::<desk_protocol::SessionToolApprovalRecord>(serde_json::json!({
+                "approvalId": approval_id,
+                "sessionId": "s-plan",
+                "turnId": turn_id,
+                "provider": "claude",
+                "requestId": approval_id,
+                "toolName": "ExitPlanMode",
+                "toolInput": {},
+                "riskLevel": "medium",
+                "mobileApprovable": true,
+                "actionHash": "hash-1",
+                "status": "pending",
+                "createdAt": "2026-12-08T01:00:01Z"
+            }))
+            .expect("exit plan approval record")
+        };
+        let same_turn_req = mk_exit_plan("req-plan-t1", "turn-1");
+        let other_turn_req = mk_exit_plan("req-plan-t2", "turn-2");
+        let no_turn_req = mk_exit_plan("req-plan-none", "");
+        approvals.loaded(
+            &load,
+            Ok(vec![
+                same_turn_req.clone(),
+                other_turn_req.clone(),
+                no_turn_req.clone(),
+            ]),
+        );
+        approvals.set_session_plan_context(latest_t1, map_t1, true);
+        assert!(
+            approvals.begin("tool-approval:req-plan-t1", true).is_some(),
+            "same-turn Item::Plan must unblock ExitPlanMode approval"
+        );
+        assert!(
+            approvals.begin("tool-approval:req-plan-t2", true).is_none(),
+            "different-turn ExitPlanMode without a plan in turn-2 must stay blocked"
+        );
+
+        snap.turns.push(desk_protocol::Turn {
+            id: "turn-2".to_string(),
+            thread_id: "th-plan".to_string(),
+            session_id: "s-plan".to_string(),
+            status: desk_protocol::TurnStatus::Running,
+            started_at: "2026-12-08T01:01:00Z".to_string(),
+            row_id: None,
+            completed_at: None,
+            error: None,
+            fork_point: None,
+            kind: None,
+        });
+        let (latest_t2, map_t2) = extract_snapshot_plans_by_turn(&snap);
+        assert_eq!(latest_t2, None);
+        assert_eq!(
+            map_t2.get("turn-1").map(String::as_str),
+            Some("1. 백엔드 수정\n2. 검증 실행")
+        );
+        let mut approvals_t2 = crate::thread_pane::session_tool_approvals::ToolApprovals::default();
+        let load_t2 = approvals_t2
+            .sync(
+                Some("s-plan"),
+                1,
+                crate::thread_pane::session_tool_approvals::ToolApprovalGate {
+                    connected: true,
+                    ..Default::default()
+                },
+            )
+            .expect("tool approvals load t2");
+        approvals_t2.loaded(
+            &load_t2,
+            Ok(vec![same_turn_req, other_turn_req, no_turn_req]),
+        );
+        approvals_t2.set_session_plan_context(latest_t2, map_t2, true);
+        assert!(
+            approvals_t2
+                .begin("tool-approval:req-plan-t2", true)
+                .is_none(),
+            "turn-2 ExitPlanMode must be blocked when only turn-1 has Item::Plan"
+        );
+        assert!(
+            approvals_t2
+                .begin("tool-approval:req-plan-none", true)
+                .is_none(),
+            "unscoped ExitPlanMode on turn-2 must not inherit turn-1 Item::Plan"
+        );
+        assert!(
+            approvals_t2
+                .begin("tool-approval:req-plan-t1", true)
+                .is_some(),
+            "turn-1 ExitPlanMode must still resolve turn-1 Item::Plan"
+        );
+        let mut empty_other_snap = snap.clone();
+        empty_other_snap.turns = vec![snap.turns[0].clone()];
+        empty_other_snap.items = vec![
+            ItemRecord {
+                turn_id: "turn-1".to_string(),
+                position: 1,
+                item: Item::Other(serde_json::json!({
+                    "kind": "plan",
+                    "title": "계획 준비 중",
+                    "steps": []
+                })),
+                ..snap.items[0].clone()
+            },
+            ItemRecord {
+                turn_id: "turn-3".to_string(),
+                position: 2,
+                item: Item::Other(serde_json::json!({
+                    "kind": "plan",
+                    "title": "4단계 계획",
+                    "steps": ["조사", "구현", "검증", "배포"]
+                })),
+                ..snap.items[0].clone()
+            },
+        ];
+        let (latest_other, map_other) = extract_snapshot_plans_by_turn(&empty_other_snap);
+        assert_eq!(latest_other, None);
+        assert!(!map_other.contains_key("turn-1"));
+        assert_eq!(
+            map_other.get("turn-3").map(String::as_str),
+            Some("조사\n구현\n검증\n배포")
+        );
     }
 
     #[test]
@@ -26780,6 +27247,7 @@ Idle: 2
             work_key: None,
             issue: None,
             autonomy: None,
+            pinned_skills: Vec::new(),
         });
 
         let msg = rx.try_recv().expect("session error message");

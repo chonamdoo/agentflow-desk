@@ -25,7 +25,11 @@ import { useSession } from "@/lib/queries";
 import { checkRunOf } from "@/lib/transcript/checks";
 import type { TranscriptState, TurnState } from "@/lib/transcript/reducer";
 import type { TimelineRow as Row } from "@/lib/transcript/timeline";
-import { useTurnHeardAt, useTurnWaitingWorkspaceLabel } from "@/lib/turn-progress";
+import {
+  useTurnHeardAt,
+  useTurnProgressLabel,
+  useTurnWaitingWorkspaceLabel,
+} from "@/lib/turn-progress";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ApprovalCard } from "./cards/approval-card";
@@ -60,6 +64,7 @@ function Working({
   );
   const heardAt = useTurnHeardAt(sessionId, turn.id);
   const waitingWorkspaceLabel = useTurnWaitingWorkspaceLabel(sessionId, turn.id);
+  const progressLabel = useTurnProgressLabel(sessionId, turn.id);
   const hasOnlyPlaceholderStep =
     derived.steps.length === 0 ||
     (derived.steps.length === 1 && derived.steps[0]?.id === `${turn.id}:think`);
@@ -77,6 +82,7 @@ function Working({
         stage={derived.stage}
         status={waitLabel ? "waiting" : undefined}
         statusText={waitLabel ?? undefined}
+        progressLabel={waitLabel ? null : progressLabel}
         startedAt={timing?.startedAtMs ?? turn.startedAt}
         lastActivityAt={Math.max(Date.parse(derived.lastActivityAt), heardAt ?? 0)}
         steps={waitLabel ? [] : derived.steps}

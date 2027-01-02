@@ -2141,7 +2141,61 @@ pub type SideChatHandler = Arc<
         + Sync,
 >;
 
-pub type ToolApprovalDecideHandler = Arc<dyn Fn(SessionToolApprovalRecord, bool) + Send + Sync>;
+pub type ToolApprovalDecideHandler = Arc<
+    dyn Fn(SessionToolApprovalRecord, session_tool_approvals::ToolApprovalDecisionKind)
+        + Send
+        + Sync,
+>;
+
+pub fn extract_latest_turn_plan_and_map(
+    items: &[ThreadItemView],
+    rail_meta: &HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+) -> (Option<String>, HashMap<String, String>, bool) {
+    let mut plans_by_turn: HashMap<String, String> = HashMap::new();
+    let mut turn_scoped = false;
+    for item in items {
+        if let Some(tid) = rail_meta
+            .get(&item.id)
+            .and_then(|m| m.turn_id.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            turn_scoped = true;
+            if item.badge == "계획" && !desk_protocol::is_empty_plan_body(&item.body) {
+                plans_by_turn.insert(tid.to_string(), item.body.clone());
+            }
+        }
+    }
+    let last_turn_id = items.iter().rev().find_map(|item| {
+        rail_meta
+            .get(&item.id)
+            .and_then(|m| m.turn_id.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    });
+    let mut latest_turn_plan = None;
+    for item in items.iter().rev() {
+        if let (Some(ltid), Some(tid)) = (
+            last_turn_id,
+            rail_meta
+                .get(&item.id)
+                .and_then(|m| m.turn_id.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty()),
+        ) && tid != ltid
+        {
+            break;
+        }
+        if item.badge == "계획" && !desk_protocol::is_empty_plan_body(&item.body) {
+            latest_turn_plan = Some(item.body.clone());
+            break;
+        }
+        if matches!(item.role_kind, ThreadRoleKind::User) {
+            break;
+        }
+    }
+    (latest_turn_plan, plans_by_turn, turn_scoped)
+}
 pub type QueueMessageHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type QueueEditHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
@@ -2893,6 +2947,8 @@ pub struct ThreadPane {
     context_menu_active_index: usize,
     context_menu_actions: Vec<ContextMenuAction>,
     on_decide_approval: Option<ApproveHandler>,
+    on_cancel_approval: Option<Arc<dyn Fn(InboxItemView) + Send + Sync>>,
+    latest_plan_text: Option<String>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
     resolve_message_model_selection: Box<MessageModelResolver>,
@@ -3296,6 +3352,8 @@ impl ThreadPane {
             context_menu_active_index: 0,
             context_menu_actions: Vec::new(),
             on_decide_approval: None,
+            on_cancel_approval: None,
+            latest_plan_text: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
             resolve_message_model_selection: Box::new(|_, _, _, _| None),
@@ -5762,6 +5820,10 @@ impl ThreadPane {
         self.on_decide_approval = Some(handler);
     }
 
+    pub fn set_on_cancel_approval(&mut self, handler: Arc<dyn Fn(InboxItemView) + Send + Sync>) {
+        self.on_cancel_approval = Some(handler);
+    }
+
     pub fn set_on_decide_tool_approval(&mut self, handler: ToolApprovalDecideHandler) {
         self.on_decide_tool_approval = Some(handler);
     }
@@ -5961,6 +6023,37 @@ impl ThreadPane {
             || self.tool_approvals.shows(self.session_id.as_deref())
     }
 
+    fn effective_plan_body_for_card(&self, card: &ToolApprovalCard) -> Option<String> {
+        if !card.is_plan {
+            return None;
+        }
+        if let Some(plan) = card.plan_body.as_deref()
+            && !desk_protocol::is_empty_plan_body(plan)
+        {
+            return Some(plan.to_string());
+        }
+        if !is_tool_approval_item(&card.item.id)
+            && card.item.session_id.as_deref() == self.session_id.as_deref()
+            && let Some(plan) = self.latest_plan_text.as_deref()
+            && !desk_protocol::is_empty_plan_body(plan)
+        {
+            return Some(plan.to_string());
+        }
+        card.plan_body.clone()
+    }
+
+    fn is_card_empty_plan(&self, card: &ToolApprovalCard) -> bool {
+        if !card.is_plan {
+            return false;
+        }
+        if is_tool_approval_item(&card.item.id) {
+            return card.is_empty_plan;
+        }
+        self.effective_plan_body_for_card(card)
+            .as_deref()
+            .is_none_or(desk_protocol::is_empty_plan_body)
+    }
+
     fn answer_approval_card(
         &mut self,
         card: &ToolApprovalCard,
@@ -5969,24 +6062,70 @@ impl ThreadPane {
     ) {
         if is_tool_approval_item(&card.item.id) {
             if let Some(record) = self.tool_approvals.begin(&card.item.id, approve) {
+                let kind = if approve {
+                    session_tool_approvals::ToolApprovalDecisionKind::Approve
+                } else if card.is_plan {
+                    session_tool_approvals::ToolApprovalDecisionKind::RevisePlan
+                } else {
+                    session_tool_approvals::ToolApprovalDecisionKind::Deny
+                };
                 if let Some(cb) = self.on_decide_tool_approval.clone() {
-                    cb(record, approve);
+                    cb(record, kind);
                 }
                 cx.notify();
             }
             return;
         }
+        if approve && self.is_card_empty_plan(card) {
+            return;
+        }
         let allowed = if approve {
             card.can_approve
+                || (card.is_plan && card.notice.is_none() && !self.is_card_empty_plan(card))
         } else {
             card.can_reject
         };
         if !allowed {
             return;
         }
+        let mut outbound = card.item.clone();
+        if approve
+            && card.is_plan
+            && desk_protocol::is_empty_plan_body(&desk_protocol::extract_plan_body_from_text(
+                &outbound.body,
+            ))
+            && let Some(resolved) = self.effective_plan_body_for_card(card)
+        {
+            outbound.body = resolved;
+        }
         self.record_inline_approval_decision(&card.item, approve);
         if let Some(cb) = &self.on_decide_approval {
-            cb(card.item.clone(), approve);
+            cb(outbound, approve);
+        }
+        cx.notify();
+    }
+
+    fn cancel_approval_card(&mut self, card: &ToolApprovalCard, cx: &mut Context<Self>) {
+        if !card.can_reject {
+            return;
+        }
+        if is_tool_approval_item(&card.item.id) {
+            if let Some(record) = self.tool_approvals.begin(&card.item.id, false) {
+                if let Some(cb) = self.on_decide_tool_approval.clone() {
+                    cb(
+                        record,
+                        session_tool_approvals::ToolApprovalDecisionKind::StopPlan,
+                    );
+                }
+                cx.notify();
+            }
+            return;
+        }
+        self.record_inline_approval_decision(&card.item, false);
+        if let Some(cb) = &self.on_cancel_approval {
+            cb(card.item.clone());
+        } else if let Some(cb) = &self.on_decide_approval {
+            cb(card.item.clone(), false);
         }
         cx.notify();
     }
@@ -10803,16 +10942,27 @@ impl ThreadPane {
     }
 
     pub(crate) fn capture_start_request(&self) -> StartSessionRequest {
-        capture_start_with_draft_autonomy(self.capture_start.as_ref(), self.draft_autonomy)
+        self.capture_start_request_for_text(self.composer.text())
+    }
+
+    pub(crate) fn capture_start_request_for_text(&self, text: &str) -> StartSessionRequest {
+        let mut req =
+            capture_start_with_draft_autonomy(self.capture_start.as_ref(), self.draft_autonomy);
+        req.pinned_skills = slash_commands::parse_composer_slash_skills(text).skills;
+        req
     }
 
     pub fn unchanged_start(&self, intent: &SendIntent) -> bool {
+        let mut current = self.capture_start_request();
+        if let Some(saved_start) = intent.content.start.as_ref() {
+            current.pinned_skills = saved_start.pinned_skills.clone();
+        }
         self.new_task_draft
             && self.outbox.active.as_ref() == Some(&intent.origin)
             && self.composer.text().is_empty()
             && self.pending_attachments.is_empty()
             && !self.sending()
-            && intent.content.start.as_ref() == Some(&self.capture_start_request())
+            && intent.content.start.as_ref() == Some(&current)
     }
 
     fn is_following_latest(&self) -> bool {
@@ -10866,7 +11016,23 @@ impl ThreadPane {
         self.effort_cycle.on_key_up(event.keystroke.key.as_str());
     }
 
+    pub fn set_turn_plans(
+        &mut self,
+        latest_turn_plan: Option<String>,
+        plans_by_turn: HashMap<String, String>,
+        turn_scoped: bool,
+    ) {
+        self.latest_plan_text = latest_turn_plan.clone();
+        self.tool_approvals
+            .set_session_plan_context(latest_turn_plan, plans_by_turn, turn_scoped);
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
+        let (latest_turn_plan, plans_by_turn, turn_scoped) =
+            extract_latest_turn_plan_and_map(&items, &self.rail_meta_by_item_id);
+        self.latest_plan_text = latest_turn_plan.clone();
+        self.tool_approvals
+            .set_session_plan_context(latest_turn_plan, plans_by_turn, turn_scoped);
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
         if !was_same_session {
@@ -12267,6 +12433,7 @@ impl ThreadPane {
             return;
         }
         let draft_text = self.composer.text().to_string();
+        let parsed_skills = slash_commands::parse_composer_slash_skills(&draft_text);
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(&draft_text))
             .flatten();
@@ -12275,7 +12442,12 @@ impl ThreadPane {
         if let Some(intent) = self.outbox.capture_composer_with_model(
             &mut self.composer,
             &mut self.pending_attachments,
-            || capture_start_with_draft_autonomy(capture_start.as_ref(), draft_autonomy),
+            || {
+                let mut req =
+                    capture_start_with_draft_autonomy(capture_start.as_ref(), draft_autonomy);
+                req.pinned_skills = parsed_skills.skills.clone();
+                req
+            },
             model_selection,
         ) {
             let saved_inline = self.inline_composer.clone();
@@ -12311,7 +12483,9 @@ impl ThreadPane {
             return None;
         }
         let text = text.into();
-        let start = self.new_task_draft.then(|| self.capture_start_request());
+        let start = self
+            .new_task_draft
+            .then(|| self.capture_start_request_for_text(text.as_ref()));
         let model_selection = (!self.new_task_draft)
             .then(|| self.active_send_model_selection(text.as_ref()))
             .flatten();
@@ -17756,9 +17930,18 @@ impl Render for ThreadPane {
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
                 for (ix, card_state) in approval_cards.into_iter().enumerate() {
                     let item = card_state.item.clone();
+                    let is_tool = is_tool_approval_item(&item.id);
+                    let is_plan = card_state.is_plan || is_plan_approval_item(&item);
+                    let effective_plan = self.effective_plan_body_for_card(&card_state);
+                    let empty_plan = self.is_card_empty_plan(&card_state);
                     let approve_card = card_state.clone();
                     let reject_card = card_state.clone();
-                    let can_approve = card_state.can_approve;
+                    let cancel_card = card_state.clone();
+                    let can_approve = if is_tool {
+                        card_state.can_approve && !empty_plan
+                    } else {
+                        card_state.notice.is_none() && !empty_plan
+                    };
                     let can_reject = card_state.can_reject;
                     let (approve_bg, approve_fg) = primary_action_style(palette, can_approve);
                     let mut ask_body = div()
@@ -17773,15 +17956,37 @@ impl Render for ThreadPane {
                         ));
                     let (shown_title, title_has_hidden) =
                         desk_protocol::visualize_bidi_and_invisible_chars(&item.title);
-                    let is_tool = is_tool_approval_item(&item.id);
                     let raw_body_text = if is_tool {
-                        item.body.clone()
+                        if is_plan
+                            && !empty_plan
+                            && !card_state.plan_body_from_input
+                            && let Some(plan) = effective_plan.as_deref()
+                            && !desk_protocol::trim_ascii_whitespace(plan).is_empty()
+                            && !item
+                                .body
+                                .contains(&desk_protocol::format_visible_bidi_and_invisible(plan))
+                        {
+                            if desk_protocol::trim_ascii_whitespace(&item.body).is_empty() {
+                                plan.to_string()
+                            } else {
+                                format!("{plan}\n{}", item.body)
+                            }
+                        } else {
+                            item.body.clone()
+                        }
+                    } else if is_plan
+                        && let Some(plan) = effective_plan.as_deref()
+                        && !desk_protocol::trim_ascii_whitespace(plan).is_empty()
+                    {
+                        humanize_approval_reason_ko(plan)
                     } else {
                         humanize_approval_reason_ko(&item.body)
                     };
                     let (shown_body_text, body_has_hidden) =
                         desk_protocol::visualize_bidi_and_invisible_chars(&raw_body_text);
-                    if card_state.has_hidden_bidi || title_has_hidden || body_has_hidden {
+                    let has_hidden_bidi =
+                        card_state.has_hidden_bidi || title_has_hidden || body_has_hidden;
+                    if has_hidden_bidi {
                         ask_body = ask_body.child(
                             div()
                                 .id(("thread-inline-approval-bidi-warning", ix))
@@ -17791,6 +17996,18 @@ impl Render for ThreadPane {
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.needs))
                                 .child(session_tool_approvals::HIDDEN_BIDI_NOTICE),
+                        );
+                    }
+                    if empty_plan {
+                        ask_body = ask_body.child(
+                            div()
+                                .id(("thread-inline-plan-empty-blocked", ix))
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.failed))
+                                .child("빈 계획은 승인할 수 없어요. 계획 내용이 채워진 뒤 다시 확인해 주세요."),
                         );
                     }
                     if let Some(notice) = card_state.notice {
@@ -17815,7 +18032,9 @@ impl Render for ThreadPane {
                                 .child(session_tool_approvals::TRUNCATED_NOTICE),
                         );
                     }
-                    if !desk_protocol::trim_ascii_whitespace(&item.body).is_empty() {
+                    if !desk_protocol::trim_ascii_whitespace(&raw_body_text).is_empty()
+                        && (!empty_plan || has_hidden_bidi)
+                    {
                         ask_body = ask_body.child(
                             div()
                                 .w_full()
@@ -17887,7 +18106,7 @@ impl Render for ThreadPane {
                                 .flex_shrink_0()
                                 .px(px(space::S3_5U))
                                 .rounded(px(radius::MD))
-                                .bg(reject_bg)
+                                .bg(if is_plan { rgb(palette.s2) } else { reject_bg })
                                 .when(can_reject, |s| {
                                     s.hover(|h| h.opacity(crate::theme::opacity::HOVER))
                                         .cursor_pointer()
@@ -17897,16 +18116,55 @@ impl Render for ThreadPane {
                                 })
                                 .when(!can_reject, |s| s.opacity(crate::theme::opacity::DISABLED))
                                 .border_1()
-                                .border_color(reject_border)
+                                .border_color(if is_plan {
+                                    rgba(palette.line)
+                                } else {
+                                    reject_border
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(reject_fg)
+                                .text_color(if is_plan { rgb(palette.fg) } else { reject_fg })
                                 .whitespace_nowrap()
-                                .child("거절"),
-                        );
+                                .child(if is_plan {
+                                    "고쳐 달라고 하기"
+                                } else {
+                                    "거절"
+                                }),
+                        )
+                        .when(is_plan, |row| {
+                            row.child(
+                                div()
+                                    .id(("thread-inline-plan-cancel", ix))
+                                    .h(px(component_size::CONTROL_MD))
+                                    .flex_shrink_0()
+                                    .px(px(space::S3_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(reject_bg)
+                                    .when(can_reject, |s| {
+                                        s.hover(|h| h.opacity(crate::theme::opacity::HOVER))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_approval_card(&cancel_card, cx);
+                                            }))
+                                    })
+                                    .when(!can_reject, |s| {
+                                        s.opacity(crate::theme::opacity::DISABLED)
+                                    })
+                                    .border_1()
+                                    .border_color(reject_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(reject_fg)
+                                    .whitespace_nowrap()
+                                    .child("그만두기"),
+                            )
+                        });
                     let card = crate::ui_components::nara::nara_ask(
                         crate::ui_components::nara::NaraAskCard {
                             question: format!("승인 필요 · {shown_title}"),
@@ -18442,6 +18700,65 @@ impl Render for ThreadPane {
                     .child(centered_reading_row(
                         self.render_limit_resume_banner(&banner, active_sid, palette, cx),
                     )),
+            );
+        }
+
+        let parsed_composer_skills =
+            slash_commands::parse_composer_slash_skills(self.composer.text());
+        if self.new_task_draft && parsed_composer_skills.has_multiple_slash_skills {
+            let mut skill_strip = div()
+                .id("composer-multi-slash-skill-notice")
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(if parsed_composer_skills.has_overflow_slash_skills {
+                            format!(
+                                "직접 지정한 스킬 {}개 (최대 {}개 고정, 나머지는 본문 유지):",
+                                parsed_composer_skills.skills.len(),
+                                desk_protocol::MAX_PINNED_SKILLS
+                            )
+                        } else {
+                            format!(
+                                "직접 지정한 스킬 {}개 (전송 시 각 1회 전달):",
+                                parsed_composer_skills.skills.len()
+                            )
+                        }),
+                );
+            for skill_id in &parsed_composer_skills.skills {
+                skill_strip = skill_strip.child(
+                    div()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg))
+                        .child(skill_id.clone()),
+                );
+            }
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt(px(space::S2U))
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(skill_strip)),
             );
         }
 
@@ -22015,6 +22332,27 @@ impl ThreadPane {
 
         card
     }
+}
+
+pub(crate) fn is_plan_approval_item(item: &InboxItemView) -> bool {
+    if item.factory_spec_target().is_some() {
+        return false;
+    }
+    let kind = item.kind.trim().to_ascii_lowercase();
+    if kind == "spec_approval" {
+        return false;
+    }
+    if kind == "plan_approval" {
+        return true;
+    }
+    if kind == "approval" || kind == "approval_request" {
+        let title_lower = item.title.trim().to_ascii_lowercase();
+        return title_lower.contains("exitplanmode")
+            || title_lower.contains("plan approval")
+            || title_lower.contains("계획 승인")
+            || title_lower.contains("계획 준비");
+    }
+    false
 }
 
 pub(crate) fn capture_start_with_draft_autonomy(

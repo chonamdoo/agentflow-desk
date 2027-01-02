@@ -1,3 +1,4 @@
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::error::DbError;
@@ -619,6 +620,245 @@ pub fn validate_schedule_payload_dates(payload: &Value) -> Result<(), DbError> {
             .filter(|&s| (0..=59).contains(&s))
             .ok_or_else(|| invalid_datetime("Second must be in 0..=59"))?;
         let _ = s;
+    }
+    Ok(())
+}
+
+const PLAN_BODY_KEYS: &[&str] = &[
+    "plan",
+    "content",
+    "markdown",
+    "text",
+    "rawInput",
+    "raw_input",
+];
+
+fn empty_plan_error() -> DbError {
+    DbError::InvalidInput {
+        code: "empty_plan_approval",
+        message: "Plan body is empty and cannot be approved".to_string(),
+    }
+}
+
+fn normalize_plan_text(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            ' ' | '\t' | '\n' | '\r' => Some(c),
+            _ if c.is_whitespace() => Some(' '),
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => None,
+            _ if c.is_control() => None,
+            _ => Some(c),
+        })
+        .collect()
+}
+
+fn unfence_plan(text: &str) -> &str {
+    let Some(inner) = text.strip_prefix("```") else {
+        return text;
+    };
+    let inner = inner.strip_suffix("```").unwrap_or(inner).trim();
+    for tag in ["markdown", "json", "text", "md"] {
+        if let Some(prefix) = inner.get(..tag.len())
+            && prefix.eq_ignore_ascii_case(tag)
+        {
+            let body = &inner[tag.len()..];
+            if body.is_empty() || body.starts_with([' ', '\t', '\r', '\n', '{', '[']) {
+                return body.trim();
+            }
+        }
+    }
+    inner
+}
+
+fn has_plan_text(raw: &str) -> bool {
+    let normalized = normalize_plan_text(raw);
+    let body = unfence_plan(normalized.trim());
+    if body.is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) => has_plan_value(&value),
+        Err(_) => true,
+    }
+}
+
+fn has_plan_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        Value::String(text) => has_plan_text(text),
+        Value::Array(items) => items.iter().any(has_plan_value),
+        Value::Object(map) => PLAN_BODY_KEYS
+            .iter()
+            .filter_map(|key| map.get(*key))
+            .any(has_plan_value),
+    }
+}
+
+fn is_plan_tool(name: &str) -> bool {
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(name.as_str(), "exitplanmode" | "planapproval" | "plan")
+}
+
+pub fn validate_plan_tool(name: &str, kind: Option<&str>, input: &Value) -> Result<(), DbError> {
+    if (is_plan_tool(name) || kind.is_some_and(is_plan_tool)) && !has_plan_value(input) {
+        return Err(empty_plan_error());
+    }
+    Ok(())
+}
+
+fn approval_fields<'a>(data: &'a Value, keys: [&str; 2]) -> impl Iterator<Item = &'a Value> {
+    keys.into_iter()
+        .filter_map(|key| data.get(key))
+        .filter(|v| !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()))
+}
+
+fn plan_title(title: &str) -> bool {
+    let label = title
+        .split(['(', ':', '['])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    is_plan_tool(label)
+        || label.starts_with("계획 승인")
+        || label.to_ascii_lowercase().starts_with("plan approval")
+}
+
+fn requires_plan_body(data: &Value, inbox_title: &str) -> bool {
+    let action = data
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(normalized_id);
+    let [name, kind] = [["toolName", "tool_name"], ["toolKind", "tool_kind"]]
+        .map(|keys| approval_fields(data, keys).find_map(Value::as_str));
+    if action.is_some_and(|s| s.eq_ignore_ascii_case("plan"))
+        || name.is_some_and(is_plan_tool)
+        || kind.is_some_and(is_plan_tool)
+    {
+        return true;
+    }
+    matches!(action, None | Some("tool" | "other"))
+        && (plan_title(inbox_title)
+            || data
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(plan_title)
+            || (action.is_none() && name.is_none() && kind.is_none()))
+}
+
+fn normalized_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    (!id.is_empty()).then_some(id)
+}
+
+fn matches_approval_request(
+    data: &Value,
+    expected: Option<&str>,
+    linked: bool,
+) -> Result<bool, DbError> {
+    let [camel, snake] = ["requestId", "request_id"].map(|key| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .and_then(normalized_id)
+    });
+    if !linked && !expected.is_some_and(|id| camel == Some(id) || snake == Some(id)) {
+        return Ok(false);
+    }
+    if camel.zip(snake).is_some_and(|(a, b)| a != b)
+        || expected.zip(camel.or(snake)).is_some_and(|(a, b)| a != b)
+    {
+        return Err(DbError::Conflict {
+            code: "request_id_mismatch",
+            message: "Linked approval request identifiers disagree".to_string(),
+        });
+    }
+    Ok(true)
+}
+
+pub fn validate_inbox_approval(
+    conn: &Connection,
+    session_id: Option<&str>,
+    item_id: Option<&str>,
+    request_id: Option<&str>,
+    title: &str,
+) -> Result<(), DbError> {
+    let item_id = item_id.and_then(normalized_id);
+    let request_id = request_id.and_then(normalized_id);
+    if let Some(session_id) = session_id
+        && (item_id.is_some() || request_id.is_some())
+    {
+        let selector = if item_id.is_some() {
+            "AND id = ?2"
+        } else {
+            "ORDER BY position DESC, id DESC"
+        };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT thread_id, turn_id, position, data FROM items \
+             WHERE session_id = ?1 AND (kind = 'approval_request' OR \
+               CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END = 'approval_request') {selector}"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            [Some(session_id), item_id].into_iter().flatten(),
+        ))?;
+        while let Some(row) = rows.next()? {
+            let data =
+                serde_json::from_str(&row.get::<_, String>(3)?).map_err(|_| empty_plan_error())?;
+            if matches_approval_request(&data, request_id, item_id.is_some())? {
+                if !requires_plan_body(&data, title) {
+                    return Ok(());
+                }
+                return validate_approval_body(conn, session_id, row, &data);
+            }
+        }
+    }
+    if item_id.is_some() || plan_title(title) {
+        return Err(empty_plan_error());
+    }
+    Ok(())
+}
+
+fn validate_approval_body(
+    conn: &Connection,
+    session_id: &str,
+    row: &rusqlite::Row<'_>,
+    data: &Value,
+) -> Result<(), DbError> {
+    if approval_fields(data, ["toolInput", "tool_input"])
+        .next()
+        .is_some_and(has_plan_value)
+    {
+        return Ok(());
+    }
+    let thread_id: String = row.get(0)?;
+    let turn_id: String = row.get(1)?;
+    let position: i64 = row.get(2)?;
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT data FROM items WHERE session_id = ?1 AND thread_id = ?2 AND turn_id = ?3 \
+             AND (kind = 'plan' OR CASE WHEN json_valid(data) THEN json_extract(data, '$.kind') END = 'plan') \
+             AND position < ?4 ORDER BY position DESC, id DESC LIMIT 1",
+            params![session_id, thread_id, turn_id, position],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let plan = previous
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if !plan
+        .as_ref()
+        .and_then(|v| v.get("text"))
+        .and_then(Value::as_str)
+        .is_some_and(has_plan_text)
+    {
+        return Err(empty_plan_error());
     }
     Ok(())
 }

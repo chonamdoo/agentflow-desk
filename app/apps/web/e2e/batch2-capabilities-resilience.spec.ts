@@ -7,6 +7,15 @@ const SCREENSHOT_DIR = resolve(
   import.meta.dirname,
   "../../../../.agent-flow/verify/pr5295-r2-screenshots",
 );
+const B6_SCREENSHOT_DIR = resolve(
+  import.meta.dirname,
+  "../../../../.agent-flow/verify/web-b6-screenshots",
+);
+
+function saveB6ShotPath(name: string) {
+  mkdirSync(B6_SCREENSHOT_DIR, { recursive: true });
+  return join(B6_SCREENSHOT_DIR, name);
+}
 
 interface RealProviderDescriptor {
   id: string;
@@ -448,6 +457,266 @@ test("#5055 and #5067 real server keeps unsupported capabilities visible and dis
     expect(unexpectedConsoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
     expect(unexpectedHttpErrors).toEqual([]);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#5083 real server distinguishes partial omission, all_omitted, auth_required, unavailable, and clean discovery without double counting", async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  let modeFile = "";
+  const server = await startE2eServer({
+    env: (base, env) => {
+      modeFile = join(base, "codex-discovery-mode");
+      writeFileSync(modeFile, "partial");
+      const bin = join(base, "codex-b6-discovery-stub");
+      writeFileSync(
+        bin,
+        `#!/bin/sh
+MODE=$(cat '${modeFile}' 2>/dev/null || echo partial)
+if [ "$1" = app-server ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+      *'"method":"account/read"'*)
+        if [ "$MODE" = "auth_required" ]; then
+          echo '{"id":42,"result":{"account":null}}'
+        else
+          echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}'
+        fi ;;
+      *'"method":"model/list"'*)
+        if [ "$MODE" = "partial" ]; then
+          echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","isDefault":true},{"model":"gpt-5.4"},{"model":""},{"model":"../bad/model"}]}}'
+          exit 0
+        elif [ "$MODE" = "all_omitted" ]; then
+          echo '{"id":2,"result":{"data":[{"model":""},{"model":"MODEL_PLACEHOLDER_1"},{"model":"../bad/model"}]}}'
+          exit 0
+        elif [ "$MODE" = "auth_required" ]; then
+          echo '{"id":2,"error":{"code":-32000,"message":"Authentication required: not logged in"}}'
+          exit 0
+        elif [ "$MODE" = "unavailable" ]; then
+          echo 'discovery transport failed' >&2
+          exit 1
+        else
+          echo '{"id":2,"result":{"data":[{"model":"gpt-5.4","isDefault":true}]}}'
+          exit 0
+        fi ;;
+      *) echo '{"id":3,"result":{}}' ;;
+    esac
+  done
+  exit 0
+fi
+printf '%s\\n' '{"type":"thread.started","thread_id":"b6-thread"}' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"ok"}}' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+`,
+        { mode: 0o755 },
+      );
+      const next: NodeJS.ProcessEnv = {
+        ...env,
+        AFDESK_TEST_PROVIDER_BIN: bin,
+        AFDESK_TEST_DISCOVERY_BIN_CODEX: bin,
+      };
+      delete next.AFDESK_AGY_PM_SANDBOX;
+      return next;
+    },
+  });
+  try {
+    await page.goto(server.launchUrl);
+    await api(server, page, "POST", "/setup/complete", {});
+    await applyAppTheme(server, page, "light");
+
+    const project = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    interface RefreshResultWire {
+      id: string;
+      status: string;
+      error: string | null;
+      omittedModelCount?: number;
+      omittedModelReasons?: Array<{ reason: string; count: number; samples?: string[] }>;
+      discoveryFailureKind?: string;
+      models: Array<{ id: string }>;
+    }
+    interface ProvidersModelsWire {
+      providers: Array<{
+        id: string;
+        capabilities: {
+          discoveryStatus?: string;
+          discoveryError?: string | null;
+          discoveryFailureKind?: string;
+          omittedModelCount?: number;
+          omittedModelReasons?: Array<{ reason: string; count: number; samples?: string[] }>;
+        };
+      }>;
+    }
+
+    const partialRefresh = await api<RefreshResultWire>(
+      server,
+      page,
+      "POST",
+      "/providers/codex/refresh-models",
+      {},
+    );
+    expect(partialRefresh.status).toBe("live");
+    expect(partialRefresh.models.map((m) => m.id)).toEqual(["gpt-5.4"]);
+    expect(partialRefresh.omittedModelCount).toBe(3);
+    expect(partialRefresh.discoveryFailureKind).toBeUndefined();
+    const dupReason = partialRefresh.omittedModelReasons?.find((r) => r.reason === "duplicate_id");
+    expect(dupReason?.count).toBe(1);
+    expect(dupReason?.samples).toContain("gpt-5.4");
+
+    const modelsResp = await api<ProvidersModelsWire>(server, page, "GET", "/providers/models");
+    const codexCaps = modelsResp.providers.find((p) => p.id === "codex")?.capabilities;
+    expect(codexCaps?.omittedModelCount).toBe(3);
+    expect(codexCaps?.discoveryStatus).toBe("live");
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/projects/${encodeURIComponent(project.project.id)}/new`);
+    await page
+      .getByRole("button", { name: /제공자와 모델/ })
+      .first()
+      .click();
+    const picker = page.getByTestId("model-picker");
+    await expect(picker).toBeVisible();
+    await picker.locator('[data-picker-tab="codex"]').click();
+    const partialNotice = picker.getByTestId("model-picker-omitted-models-notice");
+    await expect(partialNotice).toBeVisible();
+    await expect(partialNotice).toHaveAttribute("data-omitted-count", "3");
+    await expect(partialNotice).toContainText("3개");
+    await expect(partialNotice).toContainText("중복 모델 ID");
+    await expect(partialNotice).toContainText("gpt-5.4");
+    await expect(picker.getByTestId("model-picker-dropped-models-notice")).toHaveCount(0);
+    await page.screenshot({
+      path: saveB6ShotPath("5083-partial-omitted-picker-1280-light.png"),
+      animations: "disabled",
+    });
+
+    await applyAppTheme(server, page, "dark");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-partial-omitted-picker-1280-dark.png"),
+      animations: "disabled",
+    });
+
+    await page.setViewportSize({ width: 320, height: 568 });
+    await expect(partialNotice).toBeVisible();
+    await expectNoHorizontalOverflow(page);
+    await page.screenshot({
+      path: saveB6ShotPath("5083-partial-omitted-picker-320-dark.png"),
+      animations: "disabled",
+    });
+
+    await applyAppTheme(server, page, "light");
+    await page.keyboard.press("Escape");
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${server.url}/settings/providers`);
+    const visPartial = page.getByTestId("model-visibility-discovery-codex");
+    await expect(visPartial).toBeVisible();
+    await expect(visPartial).toHaveAttribute("data-discovery-kind", "partial_omitted");
+    await expect(visPartial).toContainText("gpt-5.4");
+
+    writeFileSync(modeFile, "all_omitted");
+    const allOmittedRefresh = await api<RefreshResultWire>(
+      server,
+      page,
+      "POST",
+      "/providers/codex/refresh-models",
+      {},
+    );
+    expect(allOmittedRefresh.status).toBe("failed");
+    expect(allOmittedRefresh.discoveryFailureKind).toBe("all_omitted");
+    expect(allOmittedRefresh.error).toBe("All discovered models were filtered");
+    expect(allOmittedRefresh.omittedModelCount).toBe(3);
+
+    await page.reload();
+    const visAllOmitted = page.getByTestId("model-visibility-discovery-codex");
+    await expect(visAllOmitted).toBeVisible();
+    await visAllOmitted.scrollIntoViewIfNeeded();
+    await expect(visAllOmitted).toHaveAttribute("data-discovery-kind", "all_omitted");
+    await expect(visAllOmitted).toHaveAttribute("data-discovery-failure-kind", "all_omitted");
+    await expect(visAllOmitted).toContainText("모두 제외");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-settings-1280-light.png"),
+      animations: "disabled",
+    });
+    await applyAppTheme(server, page, "dark");
+    await visAllOmitted.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-settings-1280-dark.png"),
+      animations: "disabled",
+    });
+
+    await applyAppTheme(server, page, "light");
+    await page.goto(`${server.url}/projects/${encodeURIComponent(project.project.id)}/new`);
+    await page
+      .getByRole("button", { name: /제공자와 모델/ })
+      .first()
+      .click();
+    const allOmittedPicker = page.getByTestId("model-picker");
+    await expect(allOmittedPicker).toBeVisible();
+    await allOmittedPicker.locator('[data-picker-tab="codex"]').click();
+    const pickerAllOmittedNotice = allOmittedPicker.locator(
+      '[data-testid="model-picker-omitted-models-notice"], [data-discovery-failure-kind="all_omitted"][data-omitted-count]',
+    );
+    await expect(pickerAllOmittedNotice.first()).toBeVisible();
+    await expect(pickerAllOmittedNotice.first()).toHaveAttribute("data-omitted-count", "3");
+    await expect(allOmittedPicker).toContainText("모두 제외");
+    await expect(allOmittedPicker).toContainText("지원하지 않는 모델 1건");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-picker-1280-light.png"),
+      animations: "disabled",
+    });
+    await applyAppTheme(server, page, "dark");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-all-omitted-picker-1280-dark.png"),
+      animations: "disabled",
+    });
+    await page.keyboard.press("Escape");
+    await page.goto(`${server.url}/settings/providers`);
+
+    writeFileSync(modeFile, "auth_required");
+    await page.getByRole("button", { name: /Codex 모델 다시 불러오기/ }).click();
+    await expect(page.getByTestId("model-visibility-discovery-codex")).toHaveAttribute(
+      "data-discovery-kind",
+      "auth_required",
+    );
+    await expect(page.getByTestId("model-visibility-discovery-codex")).toContainText("로그인 필요");
+    await page.screenshot({
+      path: saveB6ShotPath("5083-auth-required-settings-1280-dark.png"),
+      animations: "disabled",
+    });
+
+    writeFileSync(modeFile, "unavailable");
+    const unavailableRefresh = await api<RefreshResultWire>(
+      server,
+      page,
+      "POST",
+      "/providers/codex/refresh-models",
+      {},
+    );
+    expect(unavailableRefresh.status).toBe("failed");
+    expect(unavailableRefresh.discoveryFailureKind).toBe("unavailable");
+    expect(unavailableRefresh.omittedModelCount).toBeUndefined();
+    await page.reload();
+    await expect(page.getByTestId("model-visibility-discovery-codex")).toHaveAttribute(
+      "data-discovery-kind",
+      "unavailable",
+    );
+
+    writeFileSync(modeFile, "clean");
+    const cleanRefresh = await api<RefreshResultWire>(
+      server,
+      page,
+      "POST",
+      "/providers/codex/refresh-models",
+      {},
+    );
+    expect(cleanRefresh.status).toBe("live");
+    expect(cleanRefresh.omittedModelCount).toBe(0);
+    await page.reload();
+    await expect(page.getByTestId("model-visibility-discovery-codex")).toHaveCount(0);
   } finally {
     await server.stop();
   }

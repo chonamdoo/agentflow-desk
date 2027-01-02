@@ -31,7 +31,15 @@ import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem, NoticeItem } from "./items";
 import { MaterialRef } from "./project-materials";
-import { AfScope, BrokenExecutable, ModelInfoList, RuntimeResponse } from "./provider";
+import {
+  AfScope,
+  BrokenExecutable,
+  DiscoveryFailureKind,
+  ModelInfoList,
+  OmittedModelReasonSummary,
+  ProviderInfo,
+  RuntimeResponse,
+} from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ExcludeMemoryIds, QuoteRefs } from "./recall";
 import { NewTaskHeadroomSelection } from "./usage";
@@ -1057,8 +1065,16 @@ export const RefreshModelsResponse = z.object({
   status: z.enum(["live", "failed"]),
   error: z.string().nullable(),
   fetchedAt: z.string().nullable(),
+  omittedModelCount: z.int().nonnegative().optional().catch(undefined),
+  omittedModelReasons: z.array(OmittedModelReasonSummary).optional().catch(undefined),
+  discoveryFailureKind: DiscoveryFailureKind.nullable().optional().catch(undefined),
 });
 export type RefreshModelsResponse = z.infer<typeof RefreshModelsResponse>;
+
+export const ProviderModelsResponse = z.object({
+  providers: z.array(ProviderInfo),
+});
+export type ProviderModelsResponse = z.infer<typeof ProviderModelsResponse>;
 
 /** `POST /api/setup/login/:tool` response: what to run in a terminal. */
 export const LoginCommandResponse = z.object({

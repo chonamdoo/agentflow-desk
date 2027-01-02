@@ -3974,6 +3974,18 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         let active_id = self.selection.selected_bot_id_owned();
+        if let Some(withdrawn) = active_id
+            .as_deref()
+            .and_then(|bid| self.skills_by_bot.get(bid))
+            .and_then(|skills| skills.iter().find(|s| s.skill_id == skill_id))
+            .and_then(|s| s.withdrawn.as_ref())
+        {
+            self.error_message = Some(crate::bot_genui_skills_view::format_withdrawn_skill_notice(
+                withdrawn,
+            ));
+            cx.notify();
+            return;
+        }
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let prev_text = self.composer.text().to_string();
         let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
@@ -7527,6 +7539,15 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub fn clear_bot_skills(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.skills_by_bot.remove(bot_id).is_some() {
+            if self.selection.selected_bot_id() == Some(bot_id) {
+                self.slash_skill_active_index = 0;
+            }
+            cx.notify();
+        }
+    }
+
     pub fn apply_skill_release_result(
         &mut self,
         bot_id: &str,
@@ -8963,6 +8984,10 @@ impl BotsPane {
             .get(bot_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn loaded_skills_for_bot(&self, bot_id: &str) -> Option<Vec<BotSkillItem>> {
+        self.skills_by_bot.get(bot_id).cloned()
     }
 
     pub fn set_available_connectors(
@@ -12200,7 +12225,16 @@ impl BotsPane {
                     return;
                 }
                 "enter" | "tab" => {
-                    self.apply_slash_skill_pick(range, &filtered[active_ix].skill_id, cx);
+                    let chosen = &filtered[active_ix];
+                    if let Some(withdrawn) = chosen.withdrawn.as_ref() {
+                        self.error_message = Some(
+                            crate::bot_genui_skills_view::format_withdrawn_skill_notice(withdrawn),
+                        );
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    self.apply_slash_skill_pick(range, &chosen.skill_id, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -14097,6 +14131,16 @@ impl Render for BotsPane {
                     });
                 }),
                 Arc::new(move |picked, window, app| {
+                    if let Some(withdrawn) = picked.withdrawn.as_ref() {
+                        let notice =
+                            crate::bot_genui_skills_view::format_withdrawn_skill_notice(withdrawn);
+                        pane_for_pick.update(app, |this, cx| {
+                            this.error_message = Some(notice);
+                            this.focus_handle.focus(window);
+                            cx.notify();
+                        });
+                        return;
+                    }
                     let range = replace_range.clone();
                     pane_for_pick.update(app, |this, cx| {
                         this.apply_slash_skill_pick(range, &picked.skill_id, cx);
@@ -21344,12 +21388,15 @@ impl BotsPane {
         let bot_id_import = bot.bot_id.clone();
         let mut card = render_sunk_section(palette).child(
             div()
+                .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(space::S2U))
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
@@ -21358,6 +21405,8 @@ impl BotsPane {
                 .child(
                     div()
                         .id("import-bot-skill-zip")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S2U))
                         .py(px(space::S1U))
                         .rounded(px(radius::SM))
@@ -21400,7 +21449,12 @@ impl BotsPane {
                     } else {
                         format!("{} · pinned", skill.origin)
                     };
+                    let withdrawn_notice = skill
+                        .withdrawn
+                        .as_ref()
+                        .map(crate::bot_genui_skills_view::format_withdrawn_skill_notice);
                     let mut row = div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -21414,12 +21468,39 @@ impl BotsPane {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
+                                .gap(px(space::S0_5U))
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg))
-                                        .child(format!("{} ({})", skill.name, badge)),
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(type_scale::XS2))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(palette.fg))
+                                                .child(format!("{} ({})", skill.name, badge)),
+                                        )
+                                        .when(skill.withdrawn.is_some(), |title_row| {
+                                            title_row.child(
+                                                div()
+                                                    .id(("bot-pinned-skill-withdrawn-badge", idx))
+                                                    .flex_shrink_0()
+                                                    .px(px(space::S1_5U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(danger_bg)
+                                                    .border_1()
+                                                    .border_color(danger_border)
+                                                    .text_size(px(type_scale::XS3))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(danger_fg)
+                                                    .child("철회됨"),
+                                            )
+                                        }),
                                 )
                                 .when(!skill.description.is_empty(), |col| {
                                     col.child(
@@ -21429,12 +21510,23 @@ impl BotsPane {
                                             .line_clamp(1)
                                             .child(skill.description.clone()),
                                     )
+                                })
+                                .when_some(withdrawn_notice, |col, notice| {
+                                    col.child(
+                                        div()
+                                            .id(("bot-pinned-skill-withdrawn-notice", idx))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.failed))
+                                            .child(notice),
+                                    )
                                 }),
                         );
                     if let Some(unpin_cb) = on_unpin {
                         row = row.child(
                             div()
                                 .id(("unpin-bot-skill", idx))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(space::S2U))
                                 .py(px(space::S1U))
                                 .rounded(px(radius::SM))

@@ -338,10 +338,27 @@ impl BackendController {
                             .start
                             .as_ref()
                             .expect("new chat start options");
+                        let stripped_text = if !start.pinned_skills.is_empty() {
+                            let stripped =
+                                crate::thread_pane::slash_commands::strip_admitted_slash_skills(
+                                    &intent.content.text,
+                                    &start.pinned_skills,
+                                );
+                            if stripped.trim().is_empty() {
+                                None
+                            } else {
+                                Some(stripped)
+                            }
+                        } else {
+                            None
+                        };
+                        let prompt_text = stripped_text
+                            .as_deref()
+                            .unwrap_or(intent.content.text.as_ref());
                         match client
                             .start_session_excluding_memories(
                                 start,
-                                Some(&intent.content.text),
+                                Some(prompt_text),
                                 &files,
                                 intent.recall.as_ref().map_or(&[], |r| r.exclusions()),
                             )

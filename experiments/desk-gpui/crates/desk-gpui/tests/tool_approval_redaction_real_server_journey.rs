@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::thread_pane::login_again::SECRET_MASK;
 use crate::thread_pane::session_tool_approvals::{
-    BodyPreviewState, ToolApprovalGate, ToolApprovals, body_of,
+    BodyPreviewState, ToolApprovalDecisionKind, ToolApprovalGate, ToolApprovals, body_of,
 };
 
 const SECRET_TOKEN: &str = "sk-test5058secretvalue123456";
@@ -19,6 +19,7 @@ const END_SENTINEL: &str = "END_SENTINEL_5058";
 const BIDI_COMMAND: &str = "echo \u{202E}fdp.exe\u{200B} && echo 👨‍👩‍👧‍👦 🏴󠁧󠁢󠁥󠁮󠁧󠁿";
 const BIDI_EDGE_COMMAND: &str =
     "\u{2028}echo ★\u{200D}★ x\u{FE0F}\u{200D}\u{FE0F}y 🏴󠁧󠁢󠁥󠁮󠁧󠁿 한글 مرحبا שלום\u{2029}";
+const PLAN_BIDI_BODY: &str = "1. 배포 전 점검 \u{202E}txt.exe\u{200B} 확인";
 
 struct RealServer {
     child: Child,
@@ -75,10 +76,40 @@ fn write_fake_claude(path: &Path, log_path: &Path, long_command: &str) {
             "input": { "command": BIDI_EDGE_COMMAND },
         },
     });
+    let req5 = json!({
+        "type": "control_request",
+        "request_id": "req-5196-empty-plan",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "ExitPlanMode",
+            "input": {},
+        },
+    });
+    let req6 = json!({
+        "type": "control_request",
+        "request_id": "req-5196-bidi-plan",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "ExitPlanMode",
+            "input": { "plan": PLAN_BIDI_BODY },
+        },
+    });
+    let req7 = json!({
+        "type": "control_request",
+        "request_id": "req-5196-stop-plan",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "ExitPlanMode",
+            "input": { "plan": "1. 중단 확인 계획" },
+        },
+    });
     let req1_line = req1.to_string().replace('\'', "'\\''");
     let req2_line = req2.to_string().replace('\'', "'\\''");
     let req3_line = req3.to_string().replace('\'', "'\\''");
     let req4_line = req4.to_string().replace('\'', "'\\''");
+    let req5_line = req5.to_string().replace('\'', "'\\''");
+    let req6_line = req6.to_string().replace('\'', "'\\''");
+    let req7_line = req7.to_string().replace('\'', "'\\''");
     let log_str = log_path.to_string_lossy().replace('\'', "'\\''");
     let script = format!(
         "#!/bin/sh\n\
@@ -95,6 +126,15 @@ fn write_fake_claude(path: &Path, log_path: &Path, long_command: &str) {
          IFS= read -r _resp3 || true\n\
          printf '%s\\n' '{req4_line}'\n\
          IFS= read -r _resp4 || true\n\
+         printf '%s\\n' '{req5_line}'\n\
+         IFS= read -r _resp5 || true\n\
+         printf 'RESP5=%s\\n' \"$_resp5\" >> '{log_str}'\n\
+         printf '%s\\n' '{req6_line}'\n\
+         IFS= read -r _resp6 || true\n\
+         printf 'RESP6=%s\\n' \"$_resp6\" >> '{log_str}'\n\
+         printf '%s\\n' '{req7_line}'\n\
+         IFS= read -r _resp7 || true\n\
+         printf 'RESP7=%s\\n' \"$_resp7\" >> '{log_str}'\n\
          printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"content\":[{{\"type\":\"text\",\"text\":\"approval handled\"}}]}}}}'\n\
          printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"approval handled\",\"session_id\":\"cl-5058-1\"}}'\n"
     );
@@ -514,6 +554,162 @@ pub fn run() {
         ))
         .expect("approve edge approval");
     assert!(approvals.decided(&sent_edge, Ok(approved_edge)).0.is_some());
+
+    let empty_plan_records = wait_for_pending(&rt, &client, &session_id, "req-5196-empty-plan");
+    let empty_plan_pending = empty_plan_records
+        .iter()
+        .find(|record| record.request_id == "req-5196-empty-plan")
+        .expect("req-5196-empty-plan pending")
+        .clone();
+    let empty_plan_item_id = format!("tool-approval:{}", empty_plan_pending.approval_id);
+    let load5 = approvals
+        .reload_for(&session_id)
+        .expect("reload for empty plan");
+    approvals.loaded(&load5, Ok(empty_plan_records));
+    let empty_plan_card = approvals
+        .cards()
+        .into_iter()
+        .find(|card| card.item.id == empty_plan_item_id)
+        .expect("empty plan card");
+    assert!(empty_plan_card.is_plan);
+    assert!(empty_plan_card.is_empty_plan);
+    assert!(!empty_plan_card.can_approve);
+    assert!(empty_plan_card.can_reject);
+    assert!(
+        approvals.begin(&empty_plan_item_id, true).is_none(),
+        "empty ExitPlanMode must block approve"
+    );
+    let sent_empty_deny = approvals
+        .begin(&empty_plan_item_id, false)
+        .expect("empty ExitPlanMode still allows revise/deny");
+    let denied_empty_plan = rt
+        .block_on(client.decide_session_tool_approval(
+            &session_id,
+            &empty_plan_pending.approval_id,
+            ToolApprovalDecisionKind::RevisePlan.wire_decision(),
+            &empty_plan_pending.action_hash,
+            ToolApprovalDecisionKind::RevisePlan.wire_reason(),
+        ))
+        .expect("revise empty plan approval");
+    assert_eq!(
+        denied_empty_plan.decision_reason.as_deref(),
+        ToolApprovalDecisionKind::RevisePlan.wire_reason()
+    );
+    assert!(
+        approvals
+            .decided(&sent_empty_deny, Ok(denied_empty_plan))
+            .0
+            .is_some()
+    );
+
+    let bidi_plan_records = wait_for_pending(&rt, &client, &session_id, "req-5196-bidi-plan");
+    let bidi_plan_pending = bidi_plan_records
+        .iter()
+        .find(|record| record.request_id == "req-5196-bidi-plan")
+        .expect("req-5196-bidi-plan pending")
+        .clone();
+    let bidi_plan_item_id = format!("tool-approval:{}", bidi_plan_pending.approval_id);
+    let load6 = approvals
+        .reload_for(&session_id)
+        .expect("reload for bidi plan");
+    approvals.loaded(&load6, Ok(bidi_plan_records));
+    let bidi_plan_card = approvals
+        .cards()
+        .into_iter()
+        .find(|card| card.item.id == bidi_plan_item_id)
+        .expect("bidi plan card");
+    assert!(bidi_plan_card.is_plan);
+    assert!(!bidi_plan_card.is_empty_plan);
+    assert!(bidi_plan_card.plan_body_from_input);
+    assert!(bidi_plan_card.has_hidden_bidi);
+    assert!(bidi_plan_card.can_approve);
+    assert!(
+        bidi_plan_card
+            .item
+            .body
+            .contains("1. 배포 전 점검 <U+202E>txt.exe<U+200B> 확인")
+    );
+    assert!(!bidi_plan_card.item.body.contains('\u{202E}'));
+    assert!(!bidi_plan_card.item.body.contains('\u{200B}'));
+    let sent_bidi_plan = approvals
+        .begin(&bidi_plan_item_id, true)
+        .expect("non-empty ExitPlanMode with toolInput.plan can approve");
+    assert_eq!(
+        sent_bidi_plan.tool_input["plan"].as_str(),
+        Some(PLAN_BIDI_BODY)
+    );
+    let approved_bidi_plan = rt
+        .block_on(client.decide_session_tool_approval(
+            &session_id,
+            &bidi_plan_pending.approval_id,
+            ToolApprovalDecisionKind::Approve.wire_decision(),
+            &bidi_plan_pending.action_hash,
+            ToolApprovalDecisionKind::Approve.wire_reason(),
+        ))
+        .expect("approve bidi plan approval");
+    assert_eq!(approved_bidi_plan.decision.as_deref(), Some("approve"));
+    assert!(
+        approvals
+            .decided(&sent_bidi_plan, Ok(approved_bidi_plan))
+            .0
+            .is_some()
+    );
+
+    let stop_plan_records = wait_for_pending(&rt, &client, &session_id, "req-5196-stop-plan");
+    let stop_plan_pending = stop_plan_records
+        .iter()
+        .find(|record| record.request_id == "req-5196-stop-plan")
+        .expect("req-5196-stop-plan pending")
+        .clone();
+    let stop_plan_item_id = format!("tool-approval:{}", stop_plan_pending.approval_id);
+    let load7 = approvals
+        .reload_for(&session_id)
+        .expect("reload for stop plan");
+    approvals.loaded(&load7, Ok(stop_plan_records));
+    let sent_stop_plan = approvals
+        .begin(&stop_plan_item_id, false)
+        .expect("plan approval allows stop");
+    let stopped_plan = rt
+        .block_on(client.decide_session_tool_approval(
+            &session_id,
+            &stop_plan_pending.approval_id,
+            ToolApprovalDecisionKind::StopPlan.wire_decision(),
+            &stop_plan_pending.action_hash,
+            ToolApprovalDecisionKind::StopPlan.wire_reason(),
+        ))
+        .expect("stop plan approval");
+    assert_eq!(
+        stopped_plan.decision_reason.as_deref(),
+        ToolApprovalDecisionKind::StopPlan.wire_reason()
+    );
+    assert_ne!(
+        stopped_plan.decision_reason.as_deref(),
+        ToolApprovalDecisionKind::RevisePlan.wire_reason()
+    );
+    assert!(
+        approvals
+            .decided(&sent_stop_plan, Ok(stopped_plan))
+            .0
+            .is_some()
+    );
+
+    let log_deadline = Instant::now() + Duration::from_secs(5);
+    let mut fake_log_text = String::new();
+    while Instant::now() < log_deadline {
+        fake_log_text = std::fs::read_to_string(&server.fake_log).unwrap_or_default();
+        if fake_log_text.contains("RESP7=") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        fake_log_text.contains("계획을 수정해 주세요."),
+        "revise reason must reach provider: {fake_log_text}"
+    );
+    assert!(
+        fake_log_text.contains("사용자가 계획 승인을 중단했습니다."),
+        "stop reason must reach provider distinctly: {fake_log_text}"
+    );
 
     let trimmed_sep = desk_protocol::trim_ascii_whitespace("\u{2028}echo x\u{2029}");
     let humanized_sep = crate::thread_pane::humanize_approval_reason_ko(trimmed_sep);

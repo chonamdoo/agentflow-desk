@@ -18,6 +18,7 @@ const RawAuthStatusSchema = z.object({
   authenticated: z.boolean().optional(),
   signedIn: z.boolean().optional(),
   networkEnabled: z.boolean().optional(),
+  deviceId: z.string().nullable().optional(),
 });
 
 export type RealtimeAuthStrategy = "cookie" | "ticket";
@@ -28,6 +29,7 @@ export interface RealtimeSessionContext {
   readonly authenticated?: boolean;
   readonly signedIn?: boolean;
   readonly scope?: string;
+  readonly deviceId?: string | null;
 }
 
 export interface RealtimeAuthenticationDecision {

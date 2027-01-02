@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::SessionsDb;
 use af_desk_db_core::DbError;
 use af_desk_db_core::ct_eq_hex_64;
+use af_desk_db_core::validation::validate_plan_tool;
 use af_desk_db_core::{allowed_projects_param, session_in_allowed_projects};
 
 pub const TOOL_APPROVAL_STATUS_PENDING: &str = "pending";
@@ -326,6 +327,7 @@ impl SessionsDb<'_> {
                 message: "actionHash must be a 64-character hex SHA-256 digest".to_string(),
             });
         }
+        validate_plan_tool(tool_name, None, input.tool_input)?;
         let tool_input_json = serde_json::to_string(&canonicalize_json(input.tool_input))?;
         let mut guard = self.lock_raw()?;
         self.touch_access_time();
@@ -554,6 +556,9 @@ impl SessionsDb<'_> {
                 code: "approval_expired",
                 message: "Tool approval request has expired".to_string(),
             });
+        }
+        if decision == TOOL_APPROVAL_DECISION_APPROVE {
+            validate_plan_tool(&existing.tool_name, None, &existing.tool_input)?;
         }
         let reason = input
             .decision_reason
@@ -882,7 +887,9 @@ impl SessionsDb<'_> {
         let Some(existing) = select_by_id(&tx, input.approval_id.trim())? else {
             return Ok(false);
         };
-        if !ct_eq_hex_64(&existing.action_hash, &normalized_hash) {
+        if !ct_eq_hex_64(&existing.action_hash, &normalized_hash)
+            || validate_plan_tool(&existing.tool_name, None, &existing.tool_input).is_err()
+        {
             return Ok(false);
         }
         let changed = tx.execute(

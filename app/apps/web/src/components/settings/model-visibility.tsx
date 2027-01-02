@@ -1,7 +1,8 @@
-import { Eye, EyeOff, RefreshCw, Search } from "lucide-react";
+import { AlertTriangle, Eye, EyeOff, RefreshCw, Search } from "lucide-react";
 import { useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { isCustom, withCustomModels } from "@/components/composer/model-picker/custom";
+import { resolveProviderDiscoverySummary } from "@/components/composer/model-picker/discovery-status";
 import { isHidden } from "@/components/composer/model-picker/hidden";
 import {
   useCustomModels,
@@ -21,7 +22,7 @@ export function ModelVisibilitySettings() {
   const providers = withCustomModels(listedProviders, custom);
   const { hidden, toggle } = useHiddenModels();
   const { refresh, asking, refreshing } = useRefreshModels();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [query, setQuery] = useState("");
   if (providers.length === 0) return null;
   const trimmed = query.trim().toLowerCase();
@@ -57,6 +58,11 @@ export function ModelVisibilitySettings() {
         const listed = listedProviders.find((entry) => entry.id === p.id);
         const hiddenCount = p.models.filter((m) => isHidden(hidden, p.id, m.id)).length;
         const filteredModels = p.models.filter((m) => matchesModel(p.displayName, m));
+        const discovery = resolveProviderDiscoverySummary(p.capabilities, lang);
+        const isFailureNotice =
+          discovery.kind === "auth_required" ||
+          discovery.kind === "all_omitted" ||
+          discovery.kind === "unavailable";
         return (
           <SettingRow
             key={p.id}
@@ -70,12 +76,46 @@ export function ModelVisibilitySettings() {
                         shown: p.models.length - hiddenCount,
                         total: p.models.length,
                       })
-                    : t("models.none")}
+                    : isFailureNotice
+                      ? discovery.title
+                      : t("models.none")}
                 </span>
               </span>
             }
             stacked
           >
+            {discovery.kind !== "none" ? (
+              <div
+                role={isFailureNotice ? "alert" : "status"}
+                data-testid={`model-visibility-discovery-${p.id}`}
+                data-discovery-kind={discovery.kind}
+                data-discovery-failure-kind={
+                  "failureKind" in discovery ? discovery.failureKind : undefined
+                }
+                data-omitted-count={
+                  "omittedCount" in discovery ? discovery.omittedCount : undefined
+                }
+                className={cn(
+                  "mb-[var(--s2u)] flex items-start gap-[var(--s1_5u)] rounded-[var(--r-md)] border px-[var(--s2_5u)] py-[var(--s1_5u)] text-2xs",
+                  isFailureNotice
+                    ? "border-status-waiting/30 bg-status-waiting/[0.06] text-foreground"
+                    : "border-[var(--line)] bg-[var(--s2)] text-[var(--fg2)]",
+                )}
+              >
+                {isFailureNotice ? (
+                  <AlertTriangle
+                    className="mt-0.5 size-3.5 shrink-0 text-status-waiting"
+                    aria-hidden
+                  />
+                ) : null}
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-medium text-foreground">{discovery.title}</p>
+                  {discovery.detail ? (
+                    <p className="break-words text-[var(--fg3)]">{discovery.detail}</p>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
             <div className="flex flex-wrap gap-1.5" data-testid={`model-visibility-${p.id}`}>
               {filteredModels.length === 0 && trimmed ? (
                 <span className="text-2xs text-muted-foreground">

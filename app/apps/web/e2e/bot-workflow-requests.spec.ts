@@ -1,8 +1,18 @@
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type ProxiedServer, startProxiedServer } from "./support/proxied-server";
 import { type E2eServer, startE2eServer } from "./support/server";
+
+const B6_SCREENSHOT_DIR = resolve(
+  import.meta.dirname,
+  "../../../../.agent-flow/verify/web-b6-screenshots",
+);
+
+function b6Shot(name: string) {
+  mkdirSync(B6_SCREENSHOT_DIR, { recursive: true });
+  return join(B6_SCREENSHOT_DIR, name);
+}
 
 const WINDOW_MS = 1_500;
 const LOAD_FAILED = /워크플로우를 새로 불러오지 못했습니다/;
@@ -591,6 +601,547 @@ test("M15 predicate runtime: input errors block branch/file effects, fail post-h
       expect(badPatch.status()).toBe(400);
       expect((await badPatch.json()).error?.code).toBe("invalid_workflow_definition");
     }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#5286 U18 real server: vN immutable replay, isolated workflow trials (tools/confirm/WS/adopt/cancel/delete/409/simulated), and mobile:readonly 403", async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(150_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const { api, headers, ids } = await openPage(page, server, ["workflow-u18-real"]);
+    const botId = ids[0];
+    expect(botId).toBeTruthy();
+
+    const snapRes = await page.request.get(`${api}/snapshot`, { headers });
+    expect(snapRes.ok()).toBe(true);
+    const snapJson = (await snapRes.json()) as {
+      capabilities?: { items?: Record<string, { state?: string }> };
+    };
+    expect(snapJson.capabilities?.items?.["bots.workflow_trials"]?.state).toBe("available");
+
+    const createV1 = await page.request.post(`${api}/bots/${botId}/workflows`, {
+      headers,
+      data: {
+        workflowId: "wf_u18_replay",
+        name: "U18 Replay Flow",
+        steps: [
+          {
+            kind: "check",
+            stepName: "v1_check",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "chk",
+          },
+          {
+            kind: "decide_rule",
+            stepName: "v1_branch",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            thenNextIndex: 3,
+            elseNextIndex: 2,
+          },
+          {
+            kind: "file",
+            stepName: "v1_skipped_write",
+            relPath: "notes/out.md",
+            mode: "write",
+            contentFromStateKey: "chk",
+            outputKey: "written",
+          },
+        ],
+      },
+    });
+    expect(createV1.status()).toBe(201);
+
+    const runV1 = await page.request.post(`${api}/bots/${botId}/workflows/wf_u18_replay/run`, {
+      headers,
+      data: { initialState: { ready: true } },
+    });
+    expect(runV1.status()).toBe(201);
+    const runV1Id = (await runV1.json()).workflowRun.workflowRunId as string;
+
+    const patchV2 = await page.request.patch(`${api}/bots/${botId}/workflows/wf_u18_replay`, {
+      headers,
+      data: {
+        steps: [
+          {
+            kind: "check",
+            stepName: "v2_only_check",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "chk2",
+          },
+        ],
+      },
+    });
+    expect(patchV2.status()).toBe(200);
+
+    const runV2 = await page.request.post(`${api}/bots/${botId}/workflows/wf_u18_replay/run`, {
+      headers,
+      data: { initialState: { ready: true } },
+    });
+    expect(runV2.status()).toBe(201);
+    const runV2Id = (await runV2.json()).workflowRun.workflowRunId as string;
+
+    const createSimFlow = await page.request.post(`${api}/bots/${botId}/workflows`, {
+      headers,
+      data: {
+        workflowId: "wf_u18_trial_sim",
+        name: "U18 Trial Overlay Flow",
+        steps: [
+          {
+            kind: "check",
+            stepName: "precheck",
+            predicate: { stateKey: "ready", op: "equals", expected: true },
+            outputKey: "ok_text",
+          },
+          {
+            kind: "file",
+            stepName: "write_draft",
+            relPath: "notes/trial-draft.md",
+            mode: "write",
+            contentFromStateKey: "ok_text",
+            outputKey: "overlay_out",
+          },
+        ],
+      },
+    });
+    expect(createSimFlow.status()).toBe(201);
+
+    const createFailFlow = await page.request.post(`${api}/bots/${botId}/workflows`, {
+      headers,
+      data: {
+        workflowId: "wf_u18_trial_fail",
+        name: "U18 Trial Failing Overlay Flow",
+        trigger: { type: "schedule", cron: "0 9 * * 1-5" },
+        steps: [
+          {
+            kind: "file",
+            stepName: "write_before_fail",
+            relPath: "notes/fail-draft.md",
+            mode: "write",
+            contentFromStateKey: "ready",
+            outputKey: "draft_out",
+          },
+          {
+            kind: "check",
+            stepName: "failing_gate",
+            predicate: { stateKey: "ready", op: "equals", expected: false },
+            outputKey: "gate_ok",
+          },
+        ],
+      },
+    });
+    expect(createFailFlow.status()).toBe(201);
+
+    await page.request.patch(`${api}/settings`, {
+      headers,
+      data: { appearance: { theme: "light", language: "ko" } },
+    });
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("toggle-inspector-btn").click();
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    await panel.locator("summary").click();
+    await expect(page.getByTestId("workflow-card-wf_u18_replay")).toBeVisible();
+
+    await expect(page.getByTestId(`workflow-run-number-${runV1Id}`)).toHaveText("#1");
+    await expect(page.getByTestId(`workflow-run-version-${runV1Id}`)).toHaveText("v1");
+    await expect(page.getByTestId(`workflow-run-number-${runV2Id}`)).toHaveText("#2");
+    await expect(page.getByTestId(`workflow-run-version-${runV2Id}`)).toHaveText("v2");
+
+    await page.getByTestId(`workflow-run-inspect-${runV1Id}`).click();
+    const snapshotBox = page.getByTestId("workflow-run-snapshot");
+    await expect(snapshotBox).toBeVisible();
+    await expect(snapshotBox).toHaveAttribute("data-snapshot-version", "1");
+    await expect(snapshotBox).toHaveAttribute("data-readonly", "true");
+    await expect(page.getByTestId("workflow-run-snapshot-historical-note")).toContainText("v2");
+    await expect(page.getByTestId("workflow-snapshot-node-0")).toContainText("v1_check");
+    await expect(page.getByTestId("workflow-snapshot-node-0")).toHaveAttribute(
+      "data-display-state",
+      "succeeded",
+    );
+    await expect(page.getByTestId("workflow-snapshot-node-1")).toContainText("참→종료 / 거짓→#3");
+    await expect(page.getByTestId("workflow-snapshot-node-1")).not.toContainText("#4");
+    await expect(page.getByTestId("workflow-snapshot-node-2")).toContainText("v1_skipped_write");
+    await expect(page.getByTestId("workflow-snapshot-node-2")).toHaveAttribute(
+      "data-display-state",
+      "skipped",
+    );
+    await expect(snapshotBox).not.toContainText("v2_only_check");
+    await snapshotBox.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: b6Shot("5286-u18-replay-1440-light.png"),
+      animations: "disabled",
+    });
+    await page.request.patch(`${api}/settings`, {
+      headers,
+      data: { appearance: { theme: "dark", language: "ko" } },
+    });
+    await page.evaluate(() => {
+      document.documentElement.classList.add("dark");
+      document.documentElement.style.colorScheme = "dark";
+    });
+    await snapshotBox.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: b6Shot("5286-u18-replay-1440-dark.png"),
+      animations: "disabled",
+    });
+    await page.request.patch(`${api}/settings`, {
+      headers,
+      data: { appearance: { theme: "light", language: "ko" } },
+    });
+    await page.evaluate(() => {
+      document.documentElement.classList.remove("dark");
+      document.documentElement.style.colorScheme = "light";
+    });
+
+    await page.getByTestId("workflow-trial-load-tools-btn").click();
+    const toolsPanel = page.getByTestId("workflow-trial-tools-panel");
+    await expect(toolsPanel).toBeVisible();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).toBeVisible();
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).toContainText(
+      "봇 한 번 답변",
+    );
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-model.bot_turn")).not.toContainText(
+      "model.bot_turn",
+    );
+    await expect(toolsPanel.getByTestId("workflow-trial-tool-af.delegate")).toBeVisible();
+
+    await page.getByTestId("workflow-trial-run-immediately").uncheck();
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "manual");
+    await expect(toolsPanel).toContainText("수동 실행");
+    const trialPanel = page.getByTestId("workflow-trial-panel");
+    await expect(trialPanel).toBeVisible();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    const firstTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
+    expect(firstTrialId).toBeTruthy();
+
+    const firstMetaRes = await page.request.get(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}`,
+      { headers },
+    );
+    expect(firstMetaRes.status()).toBe(200);
+    const firstMeta = (await firstMetaRes.json()) as {
+      trial: { revision: number; lockedSpecSha256: string };
+    };
+    const externalConfirmRes = await page.request.post(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}/confirm`,
+      {
+        headers,
+        data: {
+          expectedRevision: firstMeta.trial.revision,
+          lockedSpecSha256: firstMeta.trial.lockedSpecSha256,
+        },
+      },
+    );
+    expect(externalConfirmRes.ok()).toBe(true);
+
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "passed", { timeout: 15_000 });
+    const receiptBox = page.getByTestId("workflow-trial-receipt");
+    await expect(receiptBox).toBeVisible();
+    await expect(receiptBox).toHaveAttribute("data-receipt-verdict", "passed_wiring_only");
+    await expect(receiptBox).not.toContainText("passed_wiring_only");
+    await expect(receiptBox).not.toContainText("run.done");
+    const simulatedStep = page.getByTestId("workflow-trial-simulated-step-1");
+    await expect(simulatedStep).toBeVisible();
+    await expect(simulatedStep).toHaveAttribute("open", "");
+    await expect(simulatedStep).toHaveAttribute("data-trial-passed", "true");
+    await expect(simulatedStep).toContainText("시범 검사 통과 · 실제 발송 없음");
+    await expect(simulatedStep).toContainText("파일 쓰기");
+    await expect(simulatedStep).not.toContainText("file.write");
+
+    const panelText = (await page.getByTestId("workflow-trial-section").textContent()) ?? "";
+    const replayText = (await snapshotBox.textContent()) ?? "";
+    for (const forbidden of ["ReAct", "Evaluator", "taint", "stateKey"]) {
+      expect(panelText).not.toContain(forbidden);
+      expect(replayText).not.toContain(forbidden);
+    }
+
+    await trialPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: b6Shot("5286-u18-replay-and-trial-1440-light.png"),
+      animations: "disabled",
+    });
+
+    await page.request.patch(`${api}/settings`, {
+      headers,
+      data: { appearance: { theme: "dark", language: "ko" } },
+    });
+    await page.evaluate(() => {
+      document.documentElement.classList.add("dark");
+      document.documentElement.style.colorScheme = "dark";
+    });
+    await trialPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: b6Shot("5286-u18-replay-and-trial-1440-dark.png"),
+      animations: "disabled",
+    });
+
+    await page.setViewportSize({ width: 320, height: 640 });
+    await expect(trialPanel).toBeVisible();
+    await trialPanel.scrollIntoViewIfNeeded();
+    const trialOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(trialOverflow.scrollWidth).toBeLessThanOrEqual(trialOverflow.clientWidth);
+    await page.screenshot({
+      path: b6Shot("5286-u18-replay-and-trial-320-dark.png"),
+      animations: "disabled",
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByTestId("workflow-trial-adopt-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "adopted");
+    await expect(page.getByTestId("workflow-trial-receipt-badge")).toContainText("반영 완료");
+
+    const staleAdoptRes = await page.request.post(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}/adopt`,
+      {
+        headers,
+        data: { expectedRevision: 1 },
+      },
+    );
+    expect(staleAdoptRes.status()).toBe(409);
+
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    await page.getByTestId("workflow-trial-confirm-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "passed");
+    const driftPatchRes = await page.request.patch(
+      `${api}/bots/${botId}/workflows/wf_u18_trial_sim`,
+      {
+        headers,
+        data: {
+          steps: [
+            {
+              kind: "check",
+              stepName: "precheck_drifted",
+              predicate: { stateKey: "ready", op: "equals", expected: true },
+              outputKey: "ok_text",
+            },
+            {
+              kind: "file",
+              stepName: "write_draft",
+              relPath: "notes/trial-draft.md",
+              mode: "write",
+              contentFromStateKey: "ok_text",
+              outputKey: "overlay_out",
+            },
+          ],
+        },
+      },
+    );
+    expect(driftPatchRes.status()).toBe(200);
+    await page.getByTestId("workflow-trial-adopt-btn").click();
+    await expect(page.getByTestId("workflow-trial-error")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("workflow-trial-cancel-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "cancelled");
+    await page.getByTestId("workflow-trial-delete-btn").click();
+    await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+
+    const immediateTrialRequests: Array<{ url: string; runImmediately?: unknown }> = [];
+    const captureImmediateTrial = (req: {
+      method: () => string;
+      url: () => string;
+      postDataJSON: () => unknown;
+    }) => {
+      if (req.method() !== "POST") return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.endsWith("/workflow-trials")) {
+        const body = req.postDataJSON() as { runImmediately?: unknown } | null;
+        immediateTrialRequests.push({ url: pathname, runImmediately: body?.runImmediately });
+      } else if (pathname.endsWith("/confirm")) {
+        immediateTrialRequests.push({ url: pathname });
+      }
+    };
+    page.on("request", captureImmediateTrial);
+    await page.getByTestId("workflow-trial-run-immediately").check();
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_fail").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "failed", { timeout: 15_000 });
+    page.off("request", captureImmediateTrial);
+    expect(immediateTrialRequests.some((r) => r.runImmediately === false)).toBe(true);
+    expect(immediateTrialRequests.some((r) => r.url.endsWith("/confirm"))).toBe(true);
+    const scheduleTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
+    expect(scheduleTrialId).toBeTruthy();
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
+    const failedSimulatedStep = page.getByTestId("workflow-trial-simulated-step-0");
+    await expect(failedSimulatedStep).toBeVisible();
+    await expect(failedSimulatedStep).toHaveAttribute("open", "");
+    await expect(failedSimulatedStep).toHaveAttribute("data-trial-passed", "false");
+    await expect(failedSimulatedStep).toContainText("모의 실행됨 · 실제 발송 없음");
+    await expect(failedSimulatedStep).not.toContainText("시범 검사 통과");
+
+    await page.getByTestId("workflow-trial-run-immediately").uncheck();
+    await page.getByTestId("workflow-trial-start-wf_u18_trial_sim").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-status", "awaiting_confirmation");
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "manual");
+    await expect(toolsPanel).toContainText("수동 실행");
+    const closedTrialId = (await trialPanel.getAttribute("data-trial-id")) ?? "";
+    expect(closedTrialId).toBeTruthy();
+    await page.getByTestId("workflow-trial-close-btn").click();
+    await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+    const lateCancelRes = await page.request.post(
+      `${api}/bots/${botId}/workflow-trials/${encodeURIComponent(closedTrialId)}/cancel`,
+      { headers },
+    );
+    expect(lateCancelRes.status()).toBe(200);
+    await page.waitForTimeout(400);
+    await expect(page.getByTestId("workflow-trial-panel")).toHaveCount(0);
+
+    await page.getByTestId("workflow-trial-lookup-input").fill(scheduleTrialId);
+    await page.getByTestId("workflow-trial-lookup-btn").click();
+    await expect(trialPanel).toHaveAttribute("data-trial-id", scheduleTrialId);
+    await expect(toolsPanel).toHaveAttribute("data-trigger-profile", "schedule");
+    await expect(toolsPanel).toContainText("예약 실행");
+
+    const pairRes = await page.request.post(`${api}/network/mobile-pair`, {
+      headers,
+      data: { scope: "mobile:readonly", allowLoopback: true },
+    });
+    expect(pairRes.ok()).toBe(true);
+    const { code } = (await pairRes.json()) as { code: string };
+    const exchangeRes = await page.request.post(`${api}/auth/pair/exchange`, {
+      headers,
+      data: { code, deviceName: "U18-Reader", scope: "mobile:readonly" },
+    });
+    expect(exchangeRes.ok()).toBe(true);
+    const { boundHost, sessionToken } = (await exchangeRes.json()) as {
+      boundHost: string;
+      sessionToken: string;
+    };
+    const roHeaders = { authorization: `Bearer ${sessionToken}` };
+    const roOrigin = `http://${boundHost}`;
+
+    const roToolsRes = await page.request.get(
+      `${roOrigin}/api/bots/${botId}/workflow-trials/tools`,
+      {
+        headers: roHeaders,
+      },
+    );
+    expect(roToolsRes.status()).toBe(403);
+    const roCreateRes = await page.request.post(`${roOrigin}/api/bots/${botId}/workflow-trials`, {
+      headers: roHeaders,
+      data: { source: { kind: "workflow", workflowId: "wf_u18_trial_sim" } },
+    });
+    expect(roCreateRes.status()).toBe(403);
+
+    const roGetRes = await page.request.get(
+      `${roOrigin}/api/bots/${botId}/workflow-trials/${encodeURIComponent(firstTrialId)}`,
+      { headers: roHeaders },
+    );
+    expect(roGetRes.status()).toBe(200);
+    const roGetJson = (await roGetRes.json()) as {
+      trial: {
+        draftDefinition?: unknown;
+        tools?: unknown;
+        verifiedTrialReceipt?: { botPolicyPins?: unknown };
+      };
+    };
+    expect(roGetJson.trial.draftDefinition).toBeUndefined();
+    expect(roGetJson.trial.tools).toBeUndefined();
+    expect(roGetJson.trial.verifiedTrialReceipt?.botPolicyPins).toBeUndefined();
+
+    const roCtx = await browser.newContext({
+      extraHTTPHeaders: roHeaders,
+    });
+    try {
+      const roPage = await roCtx.newPage();
+      await roPage.setViewportSize({ width: 1280, height: 800 });
+      await roPage.goto(`${roOrigin}/bots/${botId}`);
+      await expect(roPage.getByTestId("bot-thread-view")).toBeVisible();
+      await roPage.getByTestId("ambient-actions").click();
+      await roPage.getByTestId("toggle-inspector-btn").click();
+      const roPanel = roPage.getByTestId("inspector-disclosure-workflows");
+      await roPanel.locator("summary").click();
+      await expect(roPage.getByTestId("workflow-trial-readonly-badge")).toBeVisible();
+      await expect(roPage.getByTestId("workflow-trial-load-tools-btn")).toHaveCount(0);
+      await expect(roPage.getByTestId("workflow-trial-start-wf_u18_trial_sim")).toHaveCount(0);
+      await roPage.getByTestId("workflow-trial-lookup-input").fill(firstTrialId);
+      await roPage.getByTestId("workflow-trial-lookup-btn").click();
+      await expect(roPage.getByTestId("workflow-trial-panel")).toBeVisible();
+      await expect(roPage.getByTestId("workflow-trial-receipt")).toBeVisible();
+      await expect(roPage.getByTestId("workflow-trial-adopt-btn")).toHaveCount(0);
+      await expect(roPage.getByTestId("workflow-trial-delete-btn")).toHaveCount(0);
+    } finally {
+      await roCtx.close();
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("#5286 U18 capability gating: zero workflow-trials HTTP calls when bots.workflow_trials is unavailable", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startProxiedServer({ useAfStub: true });
+  try {
+    const trialRequests: string[] = [];
+    page.on("request", (req) => {
+      if (new URL(req.url()).pathname.includes("/workflow-trials")) {
+        trialRequests.push(`${req.method()} ${req.url()}`);
+      }
+    });
+    server.onPageRequest(/^\/api\/snapshot$/, async ({ url, method, headers }) => {
+      if (method !== "GET") return undefined;
+      const upstream = await fetch(`${server.directUrl}${url}`, {
+        headers: Object.fromEntries(
+          Object.entries(headers).filter(
+            (pair): pair is [string, string] => typeof pair[1] === "string",
+          ),
+        ),
+      });
+      const data = (await upstream.json()) as {
+        capabilities?: { items?: Record<string, unknown> };
+      };
+      if (data.capabilities?.items) {
+        delete data.capabilities.items["bots.workflow_trials"];
+      }
+      return {
+        status: upstream.status,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(data),
+      };
+    });
+
+    const { api, headers, ids } = await openPage(page, server, ["workflow-no-trials"]);
+    const botId = ids[0];
+    const created = await page.request.post(`${api}/bots/${botId}/workflows`, {
+      headers,
+      data: { workflowId: "wf_legacy_only", name: "Legacy Flow", steps: [readyCheck] },
+    });
+    expect(created.status()).toBe(201);
+
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("toggle-inspector-btn").click();
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    await panel.locator("summary").click();
+    await expect(page.getByTestId("workflow-card-wf_legacy_only")).toBeVisible();
+    await expect(page.getByTestId("workflow-trial-section")).toHaveCount(0);
+    await expect(page.getByTestId("workflow-trial-start-wf_legacy_only")).toHaveCount(0);
+
+    await page.getByTestId("workflow-create-btn").click();
+    const stepKindSelect = page.getByTestId("workflow-add-step-kind");
+    await expect(stepKindSelect).toBeVisible();
+    await expect(stepKindSelect.locator('option[value="extract"]')).toHaveCount(0);
+    await expect(stepKindSelect.locator('option[value="bot_turn"]')).toHaveCount(0);
+
+    await page.getByTestId("workflow-run-wf_legacy_only").click();
+    await expect(panel).toContainText(/wf_legacy_only \(1\/1\)SUCCEEDED/);
+    expect(trialRequests).toEqual([]);
   } finally {
     await server.stop();
   }

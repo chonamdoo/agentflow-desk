@@ -730,6 +730,7 @@ pub struct NewSessionSubmit {
     pub work_key: Option<String>,
     pub issue: Option<StartSessionIssueRef>,
     pub autonomy: Option<String>,
+    pub pinned_skills: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2050,6 +2051,8 @@ impl NewSessionState {
             })
             .map(|(issue, work_key)| (Some(issue), Some(work_key)))
             .unwrap_or((None, None));
+        let pinned_skills =
+            crate::thread_pane::slash_commands::parse_composer_slash_skills(&text).skills;
         Some(NewSessionSubmit {
             project_id: self.selected_project().map(|p| p.id.clone()),
             provider: self.selected_provider_id.clone(),
@@ -2061,6 +2064,7 @@ impl NewSessionState {
             work_key,
             issue,
             autonomy: None,
+            pinned_skills,
         })
     }
 
@@ -5841,6 +5845,7 @@ mod tests {
                     title: "Original".to_string(),
                 }),
                 autonomy: None,
+                pinned_skills: Vec::new(),
             },
         });
         state.submitting = true;

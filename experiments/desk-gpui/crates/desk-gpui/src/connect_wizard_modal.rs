@@ -1772,17 +1772,15 @@ impl Render for ConnectWizardModal {
             .flex()
             .flex_col()
             .gap(px(space::S3U))
-            .child(
-                render_fixed_row_between().child(header_left).child(
-                    render_modal_close_button("wizard-close-btn", "닫기", palette).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.state.clear_secrets();
-                            cx.notify();
-                            on_close();
-                        }),
-                    ),
+            .child(render_fixed_row_between().child(header_left).child(
+                render_modal_close_button("wizard-close-btn", "닫기", palette).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.clear_secrets();
+                        cx.notify();
+                        on_close();
+                    }),
                 ),
-            );
+            ));
 
         if self.gate_blocked {
             body = body.child(

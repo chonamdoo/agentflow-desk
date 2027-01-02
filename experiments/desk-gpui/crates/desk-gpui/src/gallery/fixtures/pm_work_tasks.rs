@@ -85,6 +85,8 @@ fn list_callbacks() -> PmWorkTaskListCallbacks {
         on_open_task: Arc::new(|_, _, _, _| {}),
         on_retry: Arc::new(|_, _| {}),
         on_unblock: Arc::new(|_, _, _| {}),
+        on_continue_team: Some(Arc::new(|_, _, _| {})),
+        can_continue_team: true,
     }
 }
 
@@ -93,6 +95,7 @@ fn back_bar_callbacks() -> PmWorkTaskBackBarCallbacks {
         on_back_to_pm: Arc::new(|_, _| {}),
         on_toggle_menu: Arc::new(|_, _| {}),
         on_mutate: Arc::new(|_, _, _, _| {}),
+        on_continue_team: Some(Arc::new(|_, _, _| {})),
     }
 }
 

@@ -924,10 +924,7 @@ pub fn build_about_version_snapshot(
                     lang,
                 ));
             }
-        } else if let Some(err) = setup_status_error
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(err) = setup_status_error.map(str::trim).filter(|s| !s.is_empty()) {
             cli_rows.push(AboutVersionRow {
                 id: "cli-check-failed".to_string(),
                 label: lang.text("명령줄 도구", "CLI tools").to_string(),

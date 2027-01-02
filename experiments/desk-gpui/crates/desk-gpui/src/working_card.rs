@@ -1703,7 +1703,7 @@ pub fn subagent_status_label_ko(status: ItemStatus) -> &'static str {
         ItemStatus::Failed => "실패",
         ItemStatus::Cancelled => "중단됨",
         ItemStatus::Declined => "거절됨",
-        ItemStatus::Unknown => "미확인",
+        ItemStatus::Unknown => "확인할 수 없음",
     }
 }
 
@@ -1743,6 +1743,8 @@ pub fn build_subagent_row_model(
         title: child.title.clone(),
         status_label: if is_stopping {
             "중지 요청됨"
+        } else if child.unconfirmed {
+            "확인할 수 없음"
         } else {
             subagent_status_label_ko(child.status)
         },
@@ -2529,6 +2531,7 @@ mod tests {
             subagent_status_label_ko(ItemStatus::Failed),
             subagent_status_label_ko(ItemStatus::Cancelled),
             subagent_status_label_ko(ItemStatus::Declined),
+            subagent_status_label_ko(ItemStatus::Unknown),
             subagent_support_label_ko(LiveStreamSupport::Supported),
             subagent_support_label_ko(LiveStreamSupport::Unsupported),
             subagent_support_label_ko(LiveStreamSupport::Unknown),
@@ -2541,5 +2544,15 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            subagent_status_label_ko(ItemStatus::Unknown),
+            "확인할 수 없음"
+        );
+        let mut unconfirmed_child = coord.projection().children[0].clone();
+        unconfirmed_child.status = ItemStatus::InProgress;
+        unconfirmed_child.unconfirmed = true;
+        let unconfirmed_row = build_subagent_row_model(&unconfirmed_child, &ctx, false);
+        assert_eq!(unconfirmed_row.status_label, "확인할 수 없음");
+        assert!(!unconfirmed_row.shows_stop_button);
     }
 }
