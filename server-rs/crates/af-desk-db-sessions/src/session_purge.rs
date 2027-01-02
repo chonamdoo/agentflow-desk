@@ -15,7 +15,8 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 28] = [
+const SESSION_OWNED_TABLES: [&str; 29] = [
+    "pm_board_wake_claims",
     "session_context_handoffs",
     "session_schedules",
     "session_schedule_drafts",
@@ -54,7 +55,7 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 12] = [
+const SESSION_FLAG_NAMES: [&str; 13] = [
     "context_handoff_note",
     "session_resume_account",
     "session_resume_anchor",
@@ -67,6 +68,7 @@ const SESSION_FLAG_NAMES: [&str; 12] = [
     "agy_session_identity",
     "limit_resume_started",
     "pm_delegation_isolated_v1",
+    "pm_pending_wake_keys",
 ];
 
 const SESSION_SCOPED_FLAG_NAMES: [&str; 9] = [

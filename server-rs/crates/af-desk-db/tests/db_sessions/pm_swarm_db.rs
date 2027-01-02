@@ -589,6 +589,7 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
         estop_epoch: e0 + 1,
         binding: Some((binding.binding_id.clone(), "hash".to_string())),
         pm_wake: false,
+        pm_wake_only_failures: false,
     };
     let err = db
         .append_session_turn_guarded(
@@ -625,6 +626,7 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
         estop_epoch: e1,
         binding: Some((binding.binding_id.clone(), "hash".to_string())),
         pm_wake: false,
+        pm_wake_only_failures: false,
     };
     db.append_session_turn_guarded(
         &pm.id,

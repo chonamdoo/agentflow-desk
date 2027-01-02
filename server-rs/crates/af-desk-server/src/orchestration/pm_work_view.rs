@@ -77,6 +77,7 @@ impl RunEvidence {
 pub struct RunFacts {
     pub status: RunStatus,
     pub board_paused: Option<bool>,
+    pub board_notices: Vec<(&'static str, String)>,
     pub evidence: RunEvidence,
     pub changed_files: Option<usize>,
     pub activity: Option<String>,
@@ -98,6 +99,7 @@ pub struct WorkSnapshot {
     pub provider_refusals: HashMap<String, FactoryWorkerRefusal>,
     pub read_only_blocked_providers: HashSet<String>,
     pub runs: HashMap<String, RunFacts>,
+    pub board_read_epoch: Option<i64>,
     pub blocks: HashMap<String, WorkBlock>,
     pub answers: PmAnswerSummary,
     pub teams: WorkTeams,
@@ -264,6 +266,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: HashSet::new(),
             runs,
+            board_read_epoch: None,
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             teams: WorkTeams::default(),
@@ -296,6 +299,7 @@ impl WorkSnapshot {
             provider_refusals: HashMap::new(),
             read_only_blocked_providers: self.read_only_blocked_providers.clone(),
             runs,
+            board_read_epoch: None,
             blocks: HashMap::new(),
             answers: PmAnswerSummary::default(),
             teams: WorkTeams::default(),
@@ -792,6 +796,13 @@ impl WorkSnapshot {
             .map(|team| format!("- this conversation: {team}"));
         let tasks = self.tasks.iter().map(|task| {
             let mut line = self.status_line(task, &self.standing(task));
+            if self.board_read_epoch.is_some()
+                && let Some(facts) = self.runs.get(&task.slice.slice_id)
+            {
+                for (label, _) in &facts.board_notices {
+                    line.push_str(&format!(" board={label}"));
+                }
+            }
             if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
                 let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
                 append_direct_messages(&mut line, messages);

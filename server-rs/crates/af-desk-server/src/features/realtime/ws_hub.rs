@@ -360,6 +360,12 @@ where
                                 drain_viewer.owner,
                             );
                         }
+                        if session_obj
+                            .get(af_desk_db::pm_wake::PM_PENDING_WAKE_COUNT_FIELD)
+                            .is_none()
+                        {
+                            let _ = d.enrich_session_value_pm_pending_wake(&sid, session_obj);
+                        }
                     }
                 } else if ev.event_type == "agent.item.completed"
                     && !drain_viewer.owner

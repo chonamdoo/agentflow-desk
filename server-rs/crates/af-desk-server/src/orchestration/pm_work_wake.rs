@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use af_desk_db::pm_wake::{PM_WAKE_NOT_NOW, PmTurnHearing, PmWakeMark};
+use af_desk_db::pm_wake::{PM_WAKE_NOT_NOW, PmTurnHearing, PmWakeMark, PmWakeReadiness};
 use af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE;
 use af_desk_db::{
     DeskDb, PAUSED_BY_INTERRUPT, PAUSED_BY_RESTART, PAUSED_BY_USER, PmWorkTask, SliceState,
@@ -11,10 +11,11 @@ use serde_json::Value;
 
 use super::pm_work::{RETRY_LATER, WorkSupervisor};
 use super::pm_work_view::{PROVIDER_MCP_UNSUPPORTED, Standing, WorkSnapshot, WorkStatus, one_line};
+use crate::event_hub::sync_db_events_and_notify;
 use crate::fleet_projector::truncate_utf8_with_ellipsis;
 use crate::http_primitives::run_db;
 
-const NOT_STARTED: [&str; 8] = [
+pub(super) const NOT_STARTED: [&str; 8] = [
     PM_WAKE_NOT_NOW,
     PREVIOUS_CLI_UNVERIFIED_CODE,
     "db_error",
@@ -171,6 +172,7 @@ impl PmWakes {
         &self,
         db: &Arc<DeskDb>,
         session_id: &str,
+        turn_id: &str,
         snapshot: &WorkSnapshot,
     ) {
         let lookup = session_id.to_string();
@@ -178,16 +180,49 @@ impl PmWakes {
             return;
         };
         let changes = work_changes(snapshot, &state.stopped_by_user, &state.pending_restart);
-        if changes.is_empty() {
-            return;
+
+        let carried = marks(&changes);
+        let mut board = Vec::new();
+        if snapshot.board_read_epoch.is_some() {
+            for task in snapshot.tasks.iter().filter(|task| !task.runs_in_session()) {
+                let id = &task.slice.slice_id;
+                if let Some(facts) = snapshot.runs.get(id)
+                    && !facts.board_notices.is_empty()
+                {
+                    board.push(PmWakeMark {
+                        task_id: id.clone(),
+                        keys: facts
+                            .board_notices
+                            .iter()
+                            .map(|(label, run)| format!("board:{id}:{label}:{run}"))
+                            .collect(),
+                    });
+                }
+            }
         }
-        let lookup = session_id.to_string();
-        if let Ok(Some(turn_id)) = run_db(db, move |db| db.running_turn_id(&lookup)).await {
-            self.expect(session_id, turn_id, marks(&changes));
+        if !carried.is_empty() {
+            self.expect(session_id, turn_id.to_owned(), carried);
+        }
+        if !board.is_empty() {
+            let turn_id = turn_id.to_owned();
+            let project = snapshot.project_id.clone();
+            let epoch = snapshot.board_read_epoch;
+            let parent = session_id.to_string();
+            if let Err(err) = run_db(db, move |db| {
+                db.claim_board_wake_keys(&project, &parent, &turn_id, epoch, &board)
+            })
+            .await
+            {
+                eprintln!("PM digest claim failed: {err}");
+            }
         }
     }
 
     async fn settle(&self, db: &Arc<DeskDb>, session_id: &str) {
+        let parent = session_id.to_string();
+        if let Err(err) = run_db(db, move |db| db.settle_board_wake_claims(&parent)).await {
+            eprintln!("PM claim settlement failed: {err}");
+        }
         let waiting = self
             .telling
             .lock()
@@ -254,16 +289,35 @@ impl WorkSupervisor {
         let Ok(state) = run_db(&self.db, move |db| db.pm_wake_state(&lookup)).await else {
             return false;
         };
+        let baseline_project = first.slice.project_id.clone();
+        let board_baseline_ready = run_db(&self.db, move |db| {
+            db.has_pm_board_wake_baseline(&baseline_project)
+        })
+        .await
+        .unwrap_or(false);
+        let checks_ids: HashSet<&str> = snapshot
+            .tasks
+            .iter()
+            .filter(|task| !task.runs_in_session())
+            .map(|task| task.slice.slice_id.as_str())
+            .collect();
         let (known, fresh): (Vec<WorkChange>, Vec<WorkChange>) =
             work_changes(snapshot, &state.stopped_by_user, &state.pending_restart)
                 .into_iter()
                 .filter(|change| !state.seen.contains(&change.key))
+                .filter(|change| {
+                    board_baseline_ready
+                        || state.archived
+                        || !checks_ids.contains(change.task_id.as_str())
+                        || !state.unobserved.contains(&change.task_id)
+                })
                 .partition(|change| state.archived || state.unobserved.contains(&change.task_id));
         let mut quiet = marks(&known);
         quiet.extend(
             snapshot
                 .tasks
                 .iter()
+                .filter(|task| task.runs_in_session() || board_baseline_ready)
                 .map(|task| &task.slice.slice_id)
                 .filter(|task_id| state.unobserved.contains(*task_id))
                 .map(|task_id| PmWakeMark {
@@ -281,20 +335,37 @@ impl WorkSupervisor {
         let waited = wakes.gathering_since(parent).elapsed();
         let lookup = parent.clone();
         let only_failures = fresh.iter().all(|change| change.failure);
-        if snapshot.host_hold
-            || snapshot.estop
-            || !run_db(&self.db, move |db| {
-                db.is_pm_wake_ready(&lookup, only_failures)
-            })
-            .await
-            .unwrap_or(false)
-        {
+        if snapshot.host_hold || snapshot.estop {
             return false;
+        }
+        let readiness = run_db(&self.db, move |db| {
+            db.pm_wake_readiness(&lookup, only_failures)
+        })
+        .await
+        .unwrap_or(PmWakeReadiness::Blocked);
+        match readiness {
+            PmWakeReadiness::Ready => {}
+            PmWakeReadiness::Capped => {
+                let parent_id = parent.clone();
+                let pending_keys: Vec<String> =
+                    fresh.iter().map(|change| change.key.clone()).collect();
+                if run_db(&self.db, move |db| {
+                    db.record_pm_pending_wake_keys(&parent_id, &pending_keys)
+                })
+                .await
+                .unwrap_or(false)
+                {
+                    sync_db_events_and_notify(&self.db, &self.realtime).await;
+                }
+                return false;
+            }
+            PmWakeReadiness::Blocked => return false,
         }
         if wakes.is_telling(parent) || waited < config.window || self.is_stopping() {
             return true;
         }
         wakes.stop_gathering(parent);
+        let fresh_keys: Vec<String> = fresh.iter().map(|change| change.key.clone()).collect();
         let text = wake_text(&fresh, config.summary_max_bytes);
         let woken = self
             .actions
@@ -305,6 +376,7 @@ impl WorkSupervisor {
                 &first.slice.project_id,
                 parent,
                 text,
+                only_failures,
             )
             .await;
         match woken {
@@ -314,7 +386,19 @@ impl WorkSupervisor {
                 }
             }
             Err((code, message)) => {
-                if !RETRY_LATER.contains(&code.as_str()) && !NOT_STARTED.contains(&code.as_str()) {
+                if code == PM_WAKE_NOT_NOW {
+                    let parent_id = parent.clone();
+                    let recorded = run_db(&self.db, move |db| {
+                        db.record_pm_pending_wake_keys(&parent_id, &fresh_keys)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if recorded {
+                        sync_db_events_and_notify(&self.db, &self.realtime).await;
+                    }
+                } else if !RETRY_LATER.contains(&code.as_str())
+                    && !NOT_STARTED.contains(&code.as_str())
+                {
                     let parent = parent.clone();
                     let message = af_redact::redact_sensitive_text(&message);
                     let _ = run_db(&self.db, move |db| {

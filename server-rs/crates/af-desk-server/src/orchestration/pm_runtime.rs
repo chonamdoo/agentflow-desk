@@ -782,6 +782,29 @@ fn board_refusal(board: &BoardSnapshot, project_id: &str, slice: &PmSwarmSlice) 
         .find_map(|request| request.refused.clone())
 }
 
+fn queued_refused_request_id(
+    board: &BoardSnapshot,
+    project_id: &str,
+    slice: &PmSwarmSlice,
+) -> Option<String> {
+    let request_id = af_request_id_for_slice(slice);
+    let origin = format!("card:{}", slice.slice_id);
+    board
+        .projects
+        .iter()
+        .filter(|project| project.id == project_id)
+        .flat_map(|project| &project.requests)
+        .find(|request| {
+            request.state.as_deref() == Some("queued")
+                && request.refused.is_some()
+                && match request.request_id.as_deref() {
+                    Some(id) => id == request_id,
+                    None => request.origin.as_deref() == Some(&origin),
+                }
+        })
+        .and_then(|request| request.request_id.clone())
+}
+
 fn board_card_is_aborted(card: &BoardCard) -> bool {
     card.card_state.eq_ignore_ascii_case("cancelled")
         || card.card_state.eq_ignore_ascii_case("canceled")
@@ -1243,11 +1266,44 @@ pub async fn read_run_facts(
                 None if has_no_run(&board, project_id, slice) => RunEvidence::Absent { refusal },
                 None => RunEvidence::Unclear,
             };
+            let mut board_notices: Vec<(&'static str, String)> = match (&run_id, run) {
+                (Some(rid), Some(run)) => {
+                    let desired = run.desired.as_deref().unwrap_or("");
+                    let is_done = desired.eq_ignore_ascii_case("done");
+                    let is_aborted = desired.eq_ignore_ascii_case("aborted");
+                    let is_unfinished = !is_done && !is_aborted;
+                    let card_state = run.card_state.as_deref().unwrap_or("");
+                    let has_open_pr = board
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .is_some_and(|p| p.open_pr_runs.contains(rid));
+                    super::fleet_runtime::board_notice_labels(
+                        is_unfinished,
+                        waits_for_person,
+                        card_state,
+                        is_done,
+                        has_open_pr,
+                    )
+                    .into_iter()
+                    .map(|label| (label, rid.clone()))
+                    .collect()
+                }
+                _ => Vec::new(),
+            };
+            if let Some(req_id) = queued_refused_request_id(&board, project_id, slice)
+                && !board_notices
+                    .iter()
+                    .any(|(label, id)| *label == "blocked" && id == &req_id)
+            {
+                board_notices.push(("blocked", req_id));
+            }
             (
                 slice.slice_id.clone(),
                 run_id,
                 outcome,
                 board_paused,
+                board_notices,
                 changed_files,
                 activity,
                 ended_at,
@@ -1291,7 +1347,17 @@ pub async fn read_run_facts(
     Ok(prepared
         .into_iter()
         .map(
-            |(slice_id, _, outcome, board_paused, changed_files, activity, ended_at, evidence)| {
+            |(
+                slice_id,
+                _,
+                outcome,
+                board_paused,
+                board_notices,
+                changed_files,
+                activity,
+                ended_at,
+                evidence,
+            )| {
                 let status = match outcome {
                     BoardRunOutcome::Done => RunStatus::Done,
                     BoardRunOutcome::Failed => RunStatus::Failed,
@@ -1309,6 +1375,7 @@ pub async fn read_run_facts(
                 let facts = RunFacts {
                     status,
                     board_paused,
+                    board_notices,
                     evidence,
                     changed_files,
                     activity,

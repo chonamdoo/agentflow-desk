@@ -78,6 +78,7 @@ pub struct CoalescedWake {
     pub events: Vec<TransitionEvent>,
     pub latest_events: Vec<TransitionEvent>,
     pub overflow_runs: Vec<String>,
+    pub overflow_latest: BTreeMap<String, TransitionEvent>,
     pub run_event_counts: BTreeMap<String, usize>,
     pub run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     /// Deterministic bounded UTF-8 summary of merged transitions.
@@ -167,6 +168,7 @@ struct ProjectWakeBucket {
     events: Vec<TransitionEvent>,
     latest_by_run: BTreeMap<String, TransitionEvent>,
     overflow_runs: BTreeSet<String>,
+    overflow_latest: BTreeMap<String, TransitionEvent>,
     run_event_counts: BTreeMap<String, usize>,
     run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
     overflow_runs_capped: bool,
@@ -249,10 +251,20 @@ impl WakeCoalescer {
 
     /// Drains and returns all project buckets whose coalescing window has expired at `now`.
     pub fn flush_due(&mut self, now: Instant) -> Vec<CoalescedWake> {
+        self.flush_due_if(now, |_| true)
+    }
+
+    pub fn flush_due_if(
+        &mut self,
+        now: Instant,
+        can_flush: impl Fn(&str) -> bool,
+    ) -> Vec<CoalescedWake> {
         let due_keys: Vec<String> = self
             .buckets
             .iter()
-            .filter_map(|(pid, bucket)| (now >= bucket.flush_at).then_some(pid.clone()))
+            .filter_map(|(pid, bucket)| {
+                (now >= bucket.flush_at && can_flush(pid)).then_some(pid.clone())
+            })
             .collect();
 
         let mut out = Vec::with_capacity(due_keys.len());
@@ -272,6 +284,43 @@ impl WakeCoalescer {
             .into_iter()
             .map(|(pid, bucket)| finalize_bucket(pid, bucket, self.config.summary_max_bytes))
             .collect()
+    }
+
+    pub fn retain_projects(&mut self, keep: impl Fn(&str) -> bool) {
+        self.buckets.retain(|project_id, _| keep(project_id));
+    }
+
+    pub fn retain_transitions(&mut self, project: &str, keep: impl Fn(&TransitionEvent) -> bool) {
+        let Some(bucket) = self.buckets.get_mut(project) else {
+            return;
+        };
+        bucket.latest_by_run.retain(|_, e| keep(e));
+        bucket.overflow_latest.retain(|_, e| keep(e));
+        bucket.events.retain(|e| keep(e));
+        bucket
+            .overflow_runs
+            .retain(|id| bucket.overflow_latest.contains_key(id));
+        bucket.run_event_counts.retain(|id, _| {
+            bucket.latest_by_run.contains_key(id) || bucket.overflow_runs.contains(id)
+        });
+        bucket
+            .run_identities
+            .retain(|id, _| bucket.run_event_counts.contains_key(id));
+        bucket.total_events = bucket.run_event_counts.values().sum();
+        if bucket.total_events == 0 {
+            self.buckets.remove(project);
+        }
+    }
+
+    pub fn contains_transition(&self, project: &str, event: &TransitionEvent) -> bool {
+        self.buckets
+            .get(project)
+            .and_then(|b| {
+                b.latest_by_run
+                    .get(&event.run_id)
+                    .or_else(|| b.overflow_latest.get(&event.run_id))
+            })
+            .is_some_and(|e| e.to_state == event.to_state)
     }
 
     fn buffer_transition(&mut self, request: WakeRequest) -> WakeAction {
@@ -302,6 +351,8 @@ impl WakeCoalescer {
                 if existing.latest_by_run.contains_key(&event.run_id)
                     || existing.latest_by_run.len() < max_retained
                 {
+                    existing.overflow_runs.remove(&event.run_id);
+                    existing.overflow_latest.remove(&event.run_id);
                     merge_run_identity(&mut existing.run_identities, &event);
                     existing
                         .latest_by_run
@@ -314,6 +365,9 @@ impl WakeCoalescer {
                 } else if existing.overflow_runs.contains(&event.run_id) {
                     merge_run_identity(&mut existing.run_identities, &event);
                     existing
+                        .overflow_latest
+                        .insert(event.run_id.clone(), event.clone());
+                    existing
                         .run_event_counts
                         .entry(event.run_id.clone())
                         .and_modify(|count| *count = count.saturating_add(1))
@@ -321,6 +375,9 @@ impl WakeCoalescer {
                 } else if existing.overflow_runs.len() < max_retained {
                     merge_run_identity(&mut existing.run_identities, &event);
                     existing.overflow_runs.insert(event.run_id.clone());
+                    existing
+                        .overflow_latest
+                        .insert(event.run_id.clone(), event.clone());
                     existing
                         .run_event_counts
                         .entry(event.run_id.clone())
@@ -355,6 +412,7 @@ impl WakeCoalescer {
                     events: vec![event],
                     latest_by_run,
                     overflow_runs: BTreeSet::new(),
+                    overflow_latest: BTreeMap::new(),
                     run_event_counts,
                     run_identities,
                     overflow_runs_capped: false,
@@ -490,6 +548,7 @@ fn build_immediate_wake(request: WakeRequest, summary_max_bytes: usize) -> Coale
         events,
         latest_events,
         overflow_runs: Vec::new(),
+        overflow_latest: BTreeMap::new(),
         run_event_counts,
         run_identities,
         summary,
@@ -521,6 +580,7 @@ fn finalize_bucket(
         events: bucket.events,
         latest_events,
         overflow_runs,
+        overflow_latest: bucket.overflow_latest,
         run_event_counts: bucket.run_event_counts,
         run_identities: bucket.run_identities,
         summary,

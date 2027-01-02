@@ -3,7 +3,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::{DeskDb, PmWorkParentTarget};
+use af_desk_db::DeskDb;
+#[cfg(test)]
+use af_desk_db::pm_wake::BoardWake;
+use af_desk_db::pm_wake::{BoardNotice, BoardWakes, PM_WAKE_NOT_NOW, PmWakeMark, PmWakeReadiness};
 use af_factory_core::WaitingKind;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +23,8 @@ use super::fleet_projector::{
     HoldMode, LiveRunRef, ProjectBoardSnapshot, ProjectExceptionItem, ProjectFetchError,
     ProjectSnapshotFetcher, SharedFleetProjector, TriageCategory, truncate_utf8_with_ellipsis,
 };
+use super::pm_work::RETRY_LATER;
+use super::pm_work_wake::NOT_STARTED;
 use super::role_wake::{
     RoleTarget, RoleWakePort, WakeProvenance, WakeRequest as RoleWakeRequest, wake_role,
 };
@@ -159,6 +164,29 @@ fn exception(category: TriageCategory, run_id: &str, summary: &str) -> ProjectEx
     }
 }
 
+pub(super) fn board_notice_labels(
+    is_unfinished: bool,
+    waiting_human: bool,
+    card_state: &str,
+    is_done: bool,
+    has_open_pr: bool,
+) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    if is_unfinished && waiting_human {
+        labels.push("needs_you");
+    } else if card_state.eq_ignore_ascii_case("conflict") {
+        labels.push("conflict");
+    } else if card_state.eq_ignore_ascii_case("failed")
+        || card_state.eq_ignore_ascii_case("blocked")
+    {
+        labels.push("blocked");
+    }
+    if is_done && has_open_pr {
+        labels.push("ready_to_merge");
+    }
+    labels
+}
+
 /// Projects one parsed `af-board/1` board into the fleet projector snapshot shape.
 pub fn project_snapshot_from_board(
     project_id: &str,
@@ -187,33 +215,30 @@ pub fn project_snapshot_from_board(
             run_id.to_string(),
             (run.origin.clone(), run.request_id.clone()),
         );
-        if run.is_unfinished() && run.waiting == WaitingKind::Human {
-            exceptions.push(exception(
-                TriageCategory::NeedsYou,
-                run_id,
-                &format!("{} waiting on human", run.card_state),
-            ));
-        } else if run.card_state.eq_ignore_ascii_case("conflict") {
-            exceptions.push(exception(
-                TriageCategory::Conflict,
-                run_id,
-                "merge conflict",
-            ));
-        } else if run.card_state.eq_ignore_ascii_case("failed")
-            || run.card_state.eq_ignore_ascii_case("blocked")
-        {
-            exceptions.push(exception(
-                TriageCategory::Blocked,
-                run_id,
-                &format!("card {}", run.card_state.to_ascii_lowercase()),
-            ));
-        }
-        if run.is_done() && board.pr_for_run(&run.run).is_some_and(|pr| !pr.merged) {
-            exceptions.push(exception(
-                TriageCategory::ReadyToMerge,
-                run_id,
-                "done with open pull request",
-            ));
+        for label in board_notice_labels(
+            run.is_unfinished(),
+            run.waiting == WaitingKind::Human,
+            &run.card_state,
+            run.is_done(),
+            board.pr_for_run(&run.run).is_some_and(|pr| !pr.merged),
+        ) {
+            let (category, summary) = match label {
+                "needs_you" => (
+                    TriageCategory::NeedsYou,
+                    format!("{} waiting on human", run.card_state),
+                ),
+                "conflict" => (TriageCategory::Conflict, "merge conflict".to_string()),
+                "blocked" => (
+                    TriageCategory::Blocked,
+                    format!("card {}", run.card_state.to_ascii_lowercase()),
+                ),
+                "ready_to_merge" => (
+                    TriageCategory::ReadyToMerge,
+                    "done with open pull request".to_string(),
+                ),
+                _ => continue,
+            };
+            exceptions.push(exception(category, run_id, &summary));
         }
     }
     for req in &board.requests {
@@ -437,39 +462,67 @@ fn notice_category(category: TriageCategory) -> Option<&'static str> {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct TransitionDetector {
-    seen: BTreeMap<String, BTreeSet<(TriageCategory, String)>>,
+type NoticeId = (String, String);
+
+fn snapshot_notices(snapshot: &ProjectBoardSnapshot) -> Vec<BoardNotice> {
+    snapshot
+        .exceptions
+        .iter()
+        .filter_map(|item| {
+            let label = notice_category(item.category)?;
+            let (origin, request_id) = snapshot
+                .run_identities
+                .get(&item.run_id)
+                .cloned()
+                .unwrap_or_default();
+            Some(BoardNotice {
+                label: label.to_owned(),
+                run_id: item.run_id.clone(),
+                origin,
+                request_id,
+            })
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct TransitionDetector {
+    unowned_seen: BTreeMap<String, BTreeSet<NoticeId>>,
 }
 
 impl TransitionDetector {
-    fn observe(&mut self, snapshot: &ProjectBoardSnapshot, now: Instant) -> Vec<CoalesceRequest> {
-        let current: BTreeMap<(TriageCategory, String), &ProjectExceptionItem> = snapshot
+    fn requests(
+        &mut self,
+        snapshot: &ProjectBoardSnapshot,
+        now: Instant,
+        eligible: &BoardWakes,
+        unowned: BTreeSet<NoticeId>,
+    ) -> Vec<CoalesceRequest> {
+        let previous = self
+            .unowned_seen
+            .insert(snapshot.project_id.clone(), unowned);
+        snapshot
             .exceptions
             .iter()
-            .filter(|item| notice_category(item.category).is_some())
-            .map(|item| ((item.category, item.run_id.clone()), item))
-            .collect();
-        let keys: BTreeSet<(TriageCategory, String)> = current.keys().cloned().collect();
-        let Some(previous) = self.seen.insert(snapshot.project_id.clone(), keys) else {
-            return Vec::new();
-        };
-        current
-            .into_iter()
-            .filter(|(key, _)| !previous.contains(key))
-            .filter_map(|((category, run_id), item)| {
+            .filter_map(|item| {
+                let label = notice_category(item.category)?;
+                let id = (label.to_owned(), item.run_id.clone());
+                let wake = eligible.get(&id)?;
+                if wake.owner.is_none() && previous.as_ref().is_none_or(|seen| seen.contains(&id)) {
+                    return None;
+                }
                 let (origin, request_id) = snapshot
                     .run_identities
-                    .get(&run_id)
+                    .get(&item.run_id)
                     .cloned()
-                    .unwrap_or((None, None));
+                    .unwrap_or_default();
                 Some(CoalesceRequest {
                     project_id: snapshot.project_id.clone(),
                     provenance: CoalesceProvenance::TransitionNotice,
                     event: Some(TransitionEvent {
-                        run_id,
+                        run_id: item.run_id.clone(),
                         from_state: None,
-                        to_state: notice_category(category)?.to_string(),
+                        to_state: label.to_string(),
                         detail: item.summary.clone(),
                         observed_at: now,
                         origin,
@@ -482,19 +535,162 @@ impl TransitionDetector {
             .collect()
     }
 
-    fn retain_projects(&mut self, keep: impl Fn(&str) -> bool) {
-        self.seen.retain(|project_id, _| keep(project_id));
+    #[cfg(test)]
+    fn observe(&mut self, snapshot: &ProjectBoardSnapshot, now: Instant) -> Vec<CoalesceRequest> {
+        let eligible: BoardWakes = snapshot_notices(snapshot)
+            .into_iter()
+            .map(|n| {
+                (
+                    (n.label, n.run_id),
+                    BoardWake {
+                        owner: None,
+                        key: String::new(),
+                    },
+                )
+            })
+            .collect();
+        self.requests(snapshot, now, &eligible, eligible.keys().cloned().collect())
     }
 }
 
-pub(crate) fn collect_due_notices(
+fn healthy(fleet: &SharedFleetProjector, project: &str) -> bool {
+    fleet.with_projector(|p| {
+        p.project_state(project).is_some_and(|s| {
+            s.health == super::fleet_projector::ProjectSyncHealth::Healthy
+                && s.snapshot.is_some()
+                && !s.in_flight
+        })
+    })
+}
+
+#[derive(Default)]
+struct DeliveryBackoff(BTreeMap<String, (Instant, u64)>);
+
+impl DeliveryBackoff {
+    fn ready(&self, id: &str) -> bool {
+        self.0
+            .get(id)
+            .is_none_or(|(until, _)| Instant::now() >= *until)
+    }
+
+    fn record(&mut self, id: String, transient: bool) {
+        if transient {
+            let seconds = self.0.get(&id).map_or(15, |(_, secs)| (secs * 2).min(60));
+            self.0
+                .insert(id, (Instant::now() + Duration::from_secs(seconds), seconds));
+        } else {
+            self.0.remove(&id);
+        }
+    }
+}
+
+async fn collect_board_notices(
+    db: &Arc<DeskDb>,
+    detector: &mut TransitionDetector,
+    fleet: &SharedFleetProjector,
+    coalescer: &SharedWakeCoalescer,
+    refreshed: Vec<String>,
+    backoff: &mut DeliveryBackoff,
+) -> (Vec<CoalescedWake>, bool) {
+    let mut changed = false;
+    let mut ready = Vec::new();
+    for project in refreshed {
+        let Some(snapshot) = fleet.with_projector(|p| {
+            p.project_state(&project)
+                .filter(|s| s.health == super::fleet_projector::ProjectSyncHealth::Healthy)?
+                .snapshot
+                .clone()
+        }) else {
+            continue;
+        };
+        let notices = snapshot_notices(&snapshot);
+        let id = project.clone();
+        let result = run_db(db, move |db| {
+            let enabled = crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
+            db.reconcile_board_wakes(&id, &notices, enabled)
+        })
+        .await;
+        let af_desk_db::pm_wake::ReconciledBoard {
+            eligible,
+            unowned,
+            pending_changed,
+        } = match result {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("PM board reconciliation failed for {project}: {err}");
+                backoff.record(project.clone(), true);
+                coalescer.with_coalescer(|c| c.retain_projects(|pid| pid != project));
+                continue;
+            }
+        };
+        changed |= pending_changed;
+        let requests = if backoff.ready(&project) {
+            detector.requests(&snapshot, Instant::now(), &eligible, unowned)
+        } else {
+            if let Some(seen) = detector.unowned_seen.get_mut(&project) {
+                seen.retain(|id| unowned.contains(id));
+            }
+            Vec::new()
+        };
+        coalescer.with_coalescer(|c| {
+            c.retain_transitions(&project, |event| {
+                eligible.contains_key(&(event.to_state.clone(), event.run_id.clone()))
+            });
+            for request in requests {
+                if request
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| c.contains_transition(&project, event))
+                {
+                    continue;
+                }
+                if let WakeAction::Immediate(wake) = c.submit(request) {
+                    ready.push(wake);
+                }
+            }
+        });
+    }
+    let healthy_projects: BTreeSet<_> = fleet.with_projector(|p| {
+        p.projects()
+            .iter()
+            .filter(|(_, s)| {
+                s.health == super::fleet_projector::ProjectSyncHealth::Healthy
+                    && s.snapshot.is_some()
+                    && !s.in_flight
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    });
+    ready.extend(coalescer.with_coalescer(|c| {
+        c.flush_due_if(Instant::now(), |id| {
+            healthy_projects.contains(id) && backoff.ready(id)
+        })
+    }));
+    (ready, changed)
+}
+
+#[derive(Default)]
+struct RecipientNoticeGroup {
+    events: Vec<TransitionEvent>,
+    overflow_runs: Vec<String>,
+    transition_count: usize,
+    pending: Vec<String>,
+    marks: Vec<PmWakeMark>,
+    unowned: Vec<NoticeId>,
+    ready_to_merge: bool,
+}
+
+#[cfg(test)]
+fn collect_due_notices(
     detector: &mut TransitionDetector,
     fleet: &SharedFleetProjector,
     coalescer: &SharedWakeCoalescer,
     now: Instant,
 ) -> Vec<CoalescedWake> {
     let requests: Vec<CoalesceRequest> = fleet.with_projector(|projector| {
-        detector.retain_projects(|id| projector.projects().contains_key(id));
+        detector
+            .unowned_seen
+            .retain(|id, _| projector.projects().contains_key(id));
         projector
             .projects()
             .values()
@@ -512,13 +708,6 @@ pub(crate) fn collect_due_notices(
         ready.extend(coalescer.flush_due(now));
         ready
     })
-}
-
-#[derive(Default)]
-struct RecipientNoticeGroup {
-    events: Vec<TransitionEvent>,
-    overflow_runs: Vec<String>,
-    transition_count: usize,
 }
 
 fn format_recipient_group_summary(group: &RecipientNoticeGroup) -> String {
@@ -549,131 +738,240 @@ fn format_recipient_group_summary(group: &RecipientNoticeGroup) -> String {
     truncate_utf8_with_ellipsis(&rendered, DEFAULT_SUMMARY_MAX_BYTES)
 }
 
-fn plan_notice_deliveries(
-    wake: CoalescedWake,
-    active_pm: &str,
-    parents: &BTreeMap<String, PmWorkParentTarget>,
-) -> Vec<(Option<String>, String)> {
-    if parents.is_empty() {
-        return vec![(None, wake.summary)];
-    }
-    let mut grouped: BTreeMap<String, RecipientNoticeGroup> = BTreeMap::new();
-    for event in wake.latest_events {
-        let recipient = match parents.get(&event.run_id) {
-            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
-            Some(PmWorkParentTarget::Archived) => continue,
-            None => active_pm.to_string(),
-        };
-        let count = wake
-            .run_event_counts
-            .get(&event.run_id)
-            .copied()
-            .unwrap_or(1);
-        let group = grouped.entry(recipient).or_default();
-        group.transition_count = group.transition_count.saturating_add(count);
-        group.events.push(event);
-    }
-    for run_id in wake.overflow_runs {
-        let recipient = match parents.get(&run_id) {
-            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
-            Some(PmWorkParentTarget::Archived) => continue,
-            None => active_pm.to_string(),
-        };
-        let count = wake.run_event_counts.get(&run_id).copied().unwrap_or(1);
-        let group = grouped.entry(recipient).or_default();
-        group.transition_count = group.transition_count.saturating_add(count);
-        group.overflow_runs.push(run_id);
-    }
-    grouped
-        .into_iter()
-        .map(|(session_id, group)| (Some(session_id), format_recipient_group_summary(&group)))
+fn wake_notices(wake: &CoalescedWake) -> Vec<BoardNotice> {
+    wake.latest_events
+        .iter()
+        .chain(wake.overflow_latest.values())
+        .map(|ev| {
+            let (origin, request_id) = wake
+                .run_identities
+                .get(&ev.run_id)
+                .cloned()
+                .unwrap_or_default();
+            BoardNotice {
+                label: ev.to_state.clone(),
+                run_id: ev.run_id.clone(),
+                origin: ev.origin.clone().or(origin),
+                request_id: ev.request_id.clone().or(request_id),
+            }
+        })
         .collect()
 }
 
-pub(crate) async fn deliver_transition_notices<P>(
+fn group_notices(
+    wake: &CoalescedWake,
+    active_pm: Option<String>,
+    mut eligible: BoardWakes,
+) -> BTreeMap<String, RecipientNoticeGroup> {
+    let mut groups = BTreeMap::<String, RecipientNoticeGroup>::new();
+    for event in wake
+        .latest_events
+        .iter()
+        .chain(wake.overflow_latest.values())
+    {
+        let id = (event.to_state.clone(), event.run_id.clone());
+        let Some(board) = eligible.remove(&id) else {
+            continue;
+        };
+        let Some(parent) = board
+            .owner
+            .as_ref()
+            .map(|(_, parent)| parent)
+            .or(active_pm.as_ref())
+        else {
+            continue;
+        };
+        let group = groups.entry(parent.clone()).or_default();
+        if let Some((slice, _)) = board.owner {
+            group.marks.push(PmWakeMark {
+                task_id: slice,
+                keys: vec![board.key.clone()],
+            });
+        } else {
+            group.unowned.push(id);
+        }
+        group.pending.push(board.key);
+        group.ready_to_merge |= event.to_state == "ready_to_merge";
+        group.transition_count = group.transition_count.saturating_add(
+            wake.run_event_counts
+                .get(&event.run_id)
+                .copied()
+                .unwrap_or(1),
+        );
+        if wake.overflow_latest.contains_key(&event.run_id) {
+            group.overflow_runs.push(event.run_id.clone());
+        } else {
+            group.events.push(event.clone());
+        }
+    }
+    if wake.latest_events.is_empty()
+        && wake.overflow_runs.is_empty()
+        && let Some(parent) = active_pm
+    {
+        groups.entry(parent).or_default();
+    }
+    groups
+}
+
+#[cfg(test)]
+async fn deliver_transition_notices<P: RoleWakePort + Sync>(
     port: &P,
     db: &Arc<DeskDb>,
     wakes: Vec<CoalescedWake>,
 ) -> usize
 where
-    P: RoleWakePort + Sync,
     P::Error: std::fmt::Debug,
 {
-    let mut delivered = 0;
+    let mut count = 0;
     for wake in wakes {
-        let project_id = wake.project_id.clone();
-        let mut keys_by_run: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-        for event in &wake.latest_events {
-            let fallback = wake
-                .run_identities
-                .get(&event.run_id)
-                .cloned()
-                .unwrap_or((None, None));
-            keys_by_run.insert(
-                event.run_id.clone(),
-                (
-                    event.origin.clone().or(fallback.0),
-                    event.request_id.clone().or(fallback.1),
-                ),
-            );
-        }
-        for run_id in &wake.overflow_runs {
-            let identity = wake
-                .run_identities
-                .get(run_id)
-                .cloned()
-                .unwrap_or((None, None));
-            keys_by_run.entry(run_id.clone()).or_insert(identity);
-        }
-        let Ok(Some((active_pm, parents))) = run_db(db, move |db| {
-            let work_tasks_enabled =
-                crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
-            let Some(active_pm) = db.active_role_session_id("pm", Some(&project_id))? else {
-                return Ok(None);
-            };
-            let mut parents = BTreeMap::new();
-            if work_tasks_enabled {
-                for (run_id, (origin, request_id)) in keys_by_run {
-                    if let Some(parent) = db.pm_work_parent_for_run(
-                        &project_id,
-                        &run_id,
-                        origin.as_deref(),
-                        request_id.as_deref(),
-                    )? {
-                        parents.insert(run_id, parent);
-                    }
-                }
+        db.reconcile_board_wakes(
+            &wake.project_id,
+            &wake_notices(&wake),
+            crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir()),
+        )
+        .expect("reconcile");
+        count += deliver_board_notice(port, db, wake, None, &mut TransitionDetector::default())
+            .await
+            .0;
+    }
+    count
+}
+
+async fn deliver_board_notice<P: RoleWakePort + Sync>(
+    port: &P,
+    db: &Arc<DeskDb>,
+    wake: CoalescedWake,
+    fleet: Option<&SharedFleetProjector>,
+    detector: &mut TransitionDetector,
+) -> (usize, bool)
+where
+    P::Error: std::fmt::Debug,
+{
+    let project = &wake.project_id;
+    let id = project.clone();
+    let notices = wake_notices(&wake);
+    let loaded = run_db(db, move |db| {
+        let enabled = crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
+        Ok((
+            db.active_role_session_id("pm", Some(&id))?,
+            db.board_wakes_for_delivery(&id, &notices, enabled)?,
+        ))
+    })
+    .await;
+    let Ok((active, eligible)) = loaded else {
+        if let Some(seen) = detector.unowned_seen.get_mut(project) {
+            for event in wake
+                .latest_events
+                .iter()
+                .chain(wake.overflow_latest.values())
+            {
+                seen.remove(&(event.to_state.clone(), event.run_id.clone()));
             }
-            Ok(Some((active_pm, parents)))
-        })
-        .await
-        else {
+        }
+        return (0, true);
+    };
+    let mut delivered = 0;
+    let mut transient = false;
+    for (parent, group) in group_notices(&wake, active, eligible) {
+        let sid = parent.clone();
+        let only_failures = !group.ready_to_merge;
+        let readiness = run_db(db, move |db| db.pm_wake_readiness(&sid, only_failures)).await;
+        if fleet.is_some_and(|f| !healthy(f, project)) {
             continue;
-        };
-        let project_id = wake.project_id.clone();
-        for (session_id, summary) in plan_notice_deliveries(wake, &active_pm, &parents) {
+        }
+        let mut capped = matches!(readiness, Ok(PmWakeReadiness::Capped));
+        if readiness.is_err() {
+            transient = true;
+        }
+        if matches!(readiness, Ok(PmWakeReadiness::Ready)) {
+            let summary = if group.pending.is_empty() {
+                wake.summary.clone()
+            } else {
+                format_recipient_group_summary(&group)
+            };
             let request = RoleWakeRequest {
-                target: RoleTarget::Pm(project_id.clone()),
-                session_id,
+                target: RoleTarget::Pm(project.clone()),
+                session_id: Some(parent.clone()),
                 provenance: WakeProvenance::TransitionNotice,
                 binding_id: None,
                 raw_sha256: None,
                 shared_turn: false,
-                body: json!({ "input": { "text": format!("[Worker transition] {summary}") } }),
+                pm_wake_only_failures: only_failures,
+                body: json!({"input":{"text":format!("[Worker transition] {summary}")}}),
             };
             match wake_role(port, db, request).await {
-                Ok(_) => delivered += 1,
+                Ok(outcome) => {
+                    delivered += 1;
+                    if !group.marks.is_empty()
+                        && let Some(turn) = outcome
+                            .delivery
+                            .get("turnId")
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        let turn = turn.to_owned();
+                        let id = project.clone();
+                        if let Err(err) = run_db(db, move |db| {
+                            db.claim_board_wake_keys(&id, &parent, &turn, None, &group.marks)
+                        })
+                        .await
+                        {
+                            eprintln!("PM board claim failed: {err}");
+                            transient = true;
+                        }
+                    }
+                    continue;
+                }
                 Err(err) => {
-                    if !P::is_role_session_archived_error(&err) {
-                        eprintln!(
-                            "transition notice for project {project_id} was not delivered: {err:?}"
-                        );
+                    if P::is_role_session_archived_error(&err) {
+                        continue;
+                    }
+                    if let Some((code, message)) = P::wake_error_pair(&err) {
+                        if code == PM_WAKE_NOT_NOW {
+                            capped = true;
+                        } else if RETRY_LATER.contains(&code.as_str())
+                            || NOT_STARTED.contains(&code.as_str())
+                        {
+                            transient = true;
+                        } else {
+                            let message = af_redact::redact_sensitive_text(&message);
+                            let sid = parent.clone();
+                            if let Err(err) = run_db(db, move |db| {
+                                db.record_failed_pm_wake(&sid, &code, &message)
+                            })
+                            .await
+                            {
+                                eprintln!("PM wake failure could not be recorded: {err}");
+                                transient = true;
+                            }
+                        }
+                    } else {
+                        eprintln!("PM board notice failed: {err:?}");
+                        transient = true;
                     }
                 }
             }
         }
+        if capped {
+            match run_db(db, move |db| {
+                db.record_pm_pending_wake_keys(&parent, &group.pending)
+            })
+            .await
+            {
+                Ok(true) => {
+                    port.notify_db_changed();
+                    continue;
+                }
+                Ok(false) => {}
+                Err(_) => transient = true,
+            }
+        }
+        if let Some(previous) = detector.unowned_seen.get_mut(project) {
+            for id in group.unowned {
+                previous.remove(&id);
+            }
+        }
     }
-    delivered
+    (delivered, transient)
 }
 
 /// Starts the fleet poll loop: mirrors E-STOP onto the hold gate, registers active projects, polls due ones through `af`, and delivers coalesced transition notices to project PMs through `notice_port`.
@@ -693,6 +991,7 @@ pub fn spawn_fleet_poll_loop<P>(
     let fetcher = AfBoardFetcher::new(Arc::clone(&db), home_dir, timeout);
     tokio::spawn(async move {
         let mut detector = TransitionDetector::default();
+        let mut backoff = DeliveryBackoff::default();
         let mut db_sync = FleetDbSyncState::default();
         #[cfg(any(test, feature = "test-support"))]
         let tick_interval = test_fleet_poll_tick_from_env().unwrap_or(FLEET_POLL_TICK);
@@ -707,16 +1006,34 @@ pub fn spawn_fleet_poll_loop<P>(
                         break;
                     }
                     sync_fleet_db_if_changed(&db, &fleet, &mut db_sync).await;
-                    tokio::select! {
-                        _ = fleet.poll_due_projects(&fetcher, Instant::now()) => {}
+                    let registered: BTreeSet<String> = fleet.with_projector(|p| {
+                        p.projects().keys().cloned().collect()
+                    });
+                    coalescer.with_coalescer(|c| c.retain_projects(|id| registered.contains(id)));
+                    detector.unowned_seen.retain(|id, _| registered.contains(id));
+                    backoff.0.retain(|id, _| registered.contains(id));
+                    let report = tokio::select! {
+                        report = fleet.poll_due_projects(&fetcher, Instant::now()) => report,
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 break;
                             }
+                            continue;
                         }
+                    };
+                    let (wakes, changed) = collect_board_notices(
+                        &db, &mut detector, &fleet, &coalescer, report.refreshed, &mut backoff,
+                    ).await;
+                    if changed {
+                        notice_port.notify_db_changed();
                     }
-                    let wakes = collect_due_notices(&mut detector, &fleet, &coalescer, Instant::now());
-                    deliver_transition_notices(&notice_port, &db, wakes).await;
+                    for wake in wakes {
+                        let id = wake.project_id.clone();
+                        let (_, transient) = deliver_board_notice(
+                            &notice_port, &db, wake, Some(&fleet), &mut detector,
+                        ).await;
+                        backoff.record(id, transient);
+                    }
                 }
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -798,7 +1115,14 @@ mod tests {
             )
             .is_err()
         );
-        assert!(parse_project_board("p1", "not json").is_err());
+        for raw in [
+            "not json",
+            "",
+            r#"{"schema":"af-board/1","runs":["#,
+            r#"{"schema":"af-board/1","requests":[],"prs":[]}"#,
+        ] {
+            assert!(parse_project_board("p1", raw).is_err());
+        }
     }
 
     #[test]
@@ -1118,6 +1442,7 @@ mod tests {
             events: Vec::new(),
             latest_events: Vec::new(),
             overflow_runs: Vec::new(),
+            overflow_latest: BTreeMap::new(),
             run_event_counts: BTreeMap::new(),
             run_identities: BTreeMap::new(),
             summary: "r-1 -> conflict".to_string(),
@@ -1277,6 +1602,7 @@ mod tests {
             events,
             latest_events,
             overflow_runs: Vec::new(),
+            overflow_latest: BTreeMap::new(),
             run_event_counts,
             run_identities: BTreeMap::new(),
             summary,
@@ -1396,6 +1722,7 @@ mod tests {
                 binding_id: None,
                 raw_sha256: None,
                 shared_turn: false,
+                pm_wake_only_failures: false,
                 body: serde_json::json!({ "input": { "text": "archived" } }),
             },
         )
@@ -1432,6 +1759,7 @@ mod tests {
                 binding_id: None,
                 raw_sha256: None,
                 shared_turn: false,
+                pm_wake_only_failures: false,
                 body: serde_json::json!({ "input": { "text": "wrong role" } }),
             },
         )
@@ -1479,6 +1807,7 @@ mod tests {
                 binding_id: None,
                 raw_sha256: None,
                 shared_turn: false,
+                pm_wake_only_failures: false,
                 body: serde_json::json!({ "input": { "text": "wrong project" } }),
             },
         )
@@ -1943,6 +2272,7 @@ mod tests {
             binding_id: None,
             raw_sha256: None,
             shared_turn: false,
+            pm_wake_only_failures: false,
             body: serde_json::json!({ "input": { "text": "wake" } }),
         };
         let err = wake_role(&port, &db, request)

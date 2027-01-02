@@ -102,6 +102,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         provider_refusals: HashMap::new(),
         read_only_blocked_providers: HashSet::new(),
         runs: HashMap::new(),
+        board_read_epoch: None,
         blocks: HashMap::new(),
         answers: PmAnswerSummary::default(),
         teams: WorkTeams::default(),
@@ -115,6 +116,7 @@ fn run(status: RunStatus) -> RunFacts {
     RunFacts {
         status,
         board_paused: None,
+        board_notices: Vec::new(),
         evidence: RunEvidence::Found("run-1".to_string()),
         changed_files: None,
         activity: None,

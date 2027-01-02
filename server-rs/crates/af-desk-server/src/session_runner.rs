@@ -5770,6 +5770,7 @@ async fn session_host_counter(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
+    turn_id: &str,
 ) -> Option<String> {
     if session.role == "pm" {
         let host = state.work_tasks_host.get()?;
@@ -5777,6 +5778,7 @@ async fn session_host_counter(
             db,
             data_dir,
             &session.id,
+            turn_id,
             state.current_host_mode() != af_protocol::host_mode::HostMode::Normal,
         )
         .await
@@ -9902,7 +9904,14 @@ async fn refresh_session_skill_mcp_for_retry(
         );
         return false;
     };
-    let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
+    let host_counter = session_host_counter(
+        args.state,
+        args.db,
+        args.data_dir,
+        args.session,
+        args.turn_id,
+    )
+    .await;
     let home_dir = Some(resolve_turn_home_dir(&args.state.env, args.data_dir));
     let refreshed = prepare_session_turn_context_with_options(
         args.db,
@@ -13527,7 +13536,7 @@ pub fn spawn_session_turn_holding_workspace(
             chrono::Utc::now().date_naive(),
             permission_turn_options(
                 permission,
-                session_host_counter(&state, &db, &data_dir, &session).await,
+                session_host_counter(&state, &db, &data_dir, &session, &turn_id).await,
                 turn_home_dir,
                 Some(turn_id.clone()),
             ),
@@ -15008,7 +15017,7 @@ pub fn spawn_session_turn_holding_workspace(
                     chrono::Utc::now().date_naive(),
                     permission_turn_options(
                         permission,
-                        session_host_counter(&state, &db, &data_dir, &session).await,
+                        session_host_counter(&state, &db, &data_dir, &session, &turn_id).await,
                         reseed_home_dir,
                         Some(turn_id.clone()),
                     ),
