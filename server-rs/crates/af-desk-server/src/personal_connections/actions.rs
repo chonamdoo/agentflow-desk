@@ -1424,7 +1424,7 @@ async fn handle_execute(
 }
 
 pub(crate) async fn execute_workflow_send(ctx: &Batch3Context<'_>, send: WorkflowSend) {
-    if ctx.raw_query.is_some() || !action_available(ctx).await {
+    if !action_available(ctx).await {
         return;
     }
     let Ok(actor) = resolve_action_actor(ctx) else {

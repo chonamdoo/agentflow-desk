@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::bot_workflows::{
-    compute_behavior_sha256, compute_step_input_sha256, eval_extract_step, eval_pred,
-    execute_tabular_query_with_deadline, handed_input, matches_approval, paired_send, send_binding,
+    approved_send_body, compute_behavior_sha256, compute_step_input_sha256, eval_extract_step,
+    eval_pred, execute_tabular_query_with_deadline, handed_input, paired_send, send_binding,
     step_taints_model_output, workflow_has_model,
 };
 use af_desk_db::workflow_trials::{TrialAttemptSummary, TrialEffectWrite, TrialStepWrite};
@@ -417,13 +417,10 @@ pub fn run_trial(
                 }
                 "effect_send" if restricted => Err(("E_POLICY_ASK_CEILING".into(), "blocked")),
                 "effect_send" => {
-                    if send_approval
+                    if let Some(body) = send_approval
                         .take()
-                        .is_some_and(|v| matches_approval(&v, step, idx, &state))
+                        .and_then(|v| approved_send_body(&v, step, idx, &state))
                     {
-                        let body = state[jstr(step, "contentStateKey")]
-                            .as_str()
-                            .unwrap_or_default();
                         overlay.record_simulated_effect(
                             jstr(step, "effectKind"),
                             "simulated",

@@ -25,7 +25,7 @@ use af_desk_db_core::{
 };
 
 mod effect_send;
-pub use effect_send::{WorkflowSend, matches_approval, paired_send, send_binding};
+pub use effect_send::{WorkflowSend, approved_send_body, paired_send, send_binding};
 
 pub const MAX_WORKFLOW_STEPS: usize = 64;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
@@ -2699,7 +2699,7 @@ pub fn execute_steps(
                 Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
             }
             "effect_send" => {
-                if effect_send::prepare(c, &rs, step)? {
+                if effect_send::prepare(c, &rs, step, &step_input_sha, now)? {
                     rs.save(c, "NEEDS_YOU", rs.comp, rs.cur, now)?;
                     return Ok((RunState::load(c, rid)?.0, None, None));
                 }

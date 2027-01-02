@@ -1,4 +1,7 @@
 use super::*;
+use af_desk_db_core::send_payload::{
+    normalize_channel_id, normalize_channel_text, normalize_mail_body, normalize_recipient,
+};
 
 pub(super) fn validate(steps: &[Value], idx: usize) -> Result<(), DbError> {
     let step = &steps[idx];
@@ -75,30 +78,54 @@ pub fn paired_send(steps: &[Value], ask: usize) -> Option<usize> {
     (steps[idx]["kind"] == "effect_send").then_some(idx)
 }
 
-pub fn send_binding(step: &Value, idx: usize, state: &Map<String, Value>) -> Option<Value> {
+fn normalized_send(
+    step: &Value,
+    idx: usize,
+    state: &Map<String, Value>,
+) -> Option<(Value, String)> {
     let body = state.get(jstr(step, "contentStateKey"))?.as_str()?;
     let target = match step.get("targetStateKey") {
         Some(key) => state.get(key.as_str()?)?.as_str()?,
         None => step["targetRef"].as_str()?,
     };
-    if body.trim().is_empty() || target.trim().is_empty() || target.len() > 512 {
-        return None;
-    }
-    Some(
-        json!({"stepIndex":idx,"effectKind":step["effectKind"],"connectionId":step["connectionId"],"contentStateKey":step["contentStateKey"],"contentSha256":sha256_lower_hex(body.as_bytes()),"targetRef":target}),
-    )
+    let (text, address) = match jstr(step, "effectKind") {
+        "mail.send" => (
+            normalize_mail_body(body).ok()?,
+            normalize_recipient(target, "to").ok()?,
+        ),
+        "channel.send" => (
+            normalize_channel_text(body).ok()?,
+            normalize_channel_id(target).ok()?,
+        ),
+        _ => return None,
+    };
+    let raw = serde_json::to_vec(&(body, target)).ok()?;
+    let binding = json!({
+        "stepIndex":idx,
+        "effectKind":step["effectKind"],
+        "connectionId":step["connectionId"],
+        "contentStateKey":step["contentStateKey"],
+        "contentSha256":sha256_lower_hex(text.as_bytes()),
+        "targetRef":address,
+        "sourceSha256":sha256_lower_hex(&raw)
+    });
+    Some((binding, text))
 }
 
-pub fn matches_approval(
+pub fn send_binding(step: &Value, idx: usize, state: &Map<String, Value>) -> Option<Value> {
+    normalized_send(step, idx, state).map(|(binding, _)| binding)
+}
+
+pub fn approved_send_body(
     binding: &Value,
     step: &Value,
     idx: usize,
     state: &Map<String, Value>,
-) -> bool {
-    send_binding(step, idx, state).as_ref() == Some(binding)
-        && state
-            .get(jstr(step, "approvalStateKey"))
-            .is_some_and(|v| v["approved"] == true && v["send"] == *binding)
+) -> Option<String> {
+    let (current, body) = normalized_send(step, idx, state)?;
+    let decision = state.get(jstr(step, "approvalStateKey"))?;
+    (current == *binding && decision["approved"] == true && decision["send"] == *binding)
+        .then_some(body)
 }
 
 pub(super) fn reserve(
@@ -156,7 +183,13 @@ pub(super) fn reserve(
     Ok(())
 }
 
-pub(super) fn prepare(c: &Connection, rs: &RunState, step: &Value) -> Result<bool, DbError> {
+pub(super) fn prepare(
+    c: &Connection,
+    rs: &RunState,
+    step: &Value,
+    input: &str,
+    now: i64,
+) -> Result<bool, DbError> {
     let raw: Option<String> = c
         .query_row(
             "SELECT binding_json FROM workflow_send_approvals
@@ -166,7 +199,7 @@ pub(super) fn prepare(c: &Connection, rs: &RunState, step: &Value) -> Result<boo
         )
         .optional()?;
     let Some(raw) = raw else { return Ok(false) };
-    if !matches_approval(&serde_json::from_str(&raw)?, step, rs.cur, &rs.state) {
+    if approved_send_body(&serde_json::from_str(&raw)?, step, rs.cur, &rs.state).is_none() {
         return Ok(false);
     }
     let state_hash = sha256_lower_hex(serde_json::to_string(&rs.state)?.as_bytes());
@@ -174,6 +207,16 @@ pub(super) fn prepare(c: &Connection, rs: &RunState, step: &Value) -> Result<boo
         "UPDATE workflow_send_approvals SET state_seq=?3,state_sha256=?4
          WHERE run_id=?1 AND step_index=?2",
         params![rs.run_id, rs.cur as i64, rs.seq + 1, state_hash],
+    )?;
+    let pending = json!({"stepName": step["stepName"], "outputKey":step["outputKey"]});
+    rs.rec(
+        c,
+        rs.cur,
+        "effect_send",
+        "waiting_handoff",
+        input,
+        &pending,
+        (0, now, now),
     )?;
     Ok(true)
 }
@@ -230,43 +273,88 @@ impl BotsDb<'_> {
     pub fn finish_workflow_send(&self, rid: &str, lease: &str) -> Result<Value, DbError> {
         let files = self.file_step_scope();
         self.with_conn(|c| {
-            with_write_tx(c, |tx| {
-                let now = now_millis();
-                let (run, mut rs) = RunState::load(tx, rid)?;
-                if run["status"] != "NEEDS_YOU"
-                    || tx.execute(
-                        "UPDATE workflow_send_approvals SET closed=1
-               WHERE run_id=?1 AND step_index=?2 AND state_seq=?3 AND lease_id=?4 AND closed=0 AND state_sha256=?5",
-                        params![rid, rs.cur as i64, rs.seq, lease, jstr(&run, "stateSha256")],
-                    )? != 1
-                {
-                    return Ok(());
-                }
-                let (effect, status): (String, String) = tx.query_row(
-                    "SELECT w.effect_id,COALESCE(p.state,'unknown') FROM workflow_send_approvals w
-                LEFT JOIN personal_action_approvals p ON p.effect_id=w.effect_id AND p.lease_id=w.lease_id WHERE w.lease_id=?1",
-                    [lease],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
-                let step = &steps[rs.cur];
-                let input = compute_step_input_sha256(rs.cur, "effect_send", step, &rs.state);
-                let ok = status == "succeeded";
-                let mut receipt = json!({"effectId":effect,"status":status,"stepName":step["stepName"],"outputKey":step["outputKey"]});
-                if !ok {
-                    receipt["errorCode"] = json!(if status == "outcome_uncertain" { "outcome_uncertain" } else { "effect_send_failed" });
-                }
-                rs.rec(tx, rs.cur, "effect_send", if ok { "succeeded" } else { "failed" }, &input, &receipt, (0, now, now))?;
-                if ok {
+            let result = with_write_tx(c, |tx| record_send_outcome(tx, rid, lease))?;
+            if let Some(receipt) = result {
+                with_write_tx(c, |tx| {
+                    let (run, mut rs) = RunState::load(tx, rid)?;
+                    if run["status"] != "NEEDS_YOU"
+                        || !tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workflow_send_approvals
+                         WHERE run_id=?1 AND step_index=?2 AND state_seq=?3 AND lease_id=?4
+                           AND state_sha256=?5 AND closed=1)",
+                            params![rid, rs.cur as i64, rs.seq, lease, jstr(&run, "stateSha256")],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                    {
+                        return Ok(());
+                    }
                     check_estop(tx)?;
                     check_run_policy_pins(tx, rid)?;
-                    rs.state.insert(jstr(step, "outputKey").into(), receipt);
+                    let steps = load_pinned_workflow_steps_on_conn(tx, &run, &rs)?;
+                    let now = now_millis();
+                    rs.state
+                        .insert(jstr(&steps[rs.cur], "outputKey").into(), receipt);
                     rs.save(tx, "RUNNING", rs.comp + 1, rs.cur + 1, now)?;
                     execute_steps(tx, files.as_ref(), rid, &steps, now, true)?;
-                }
-                Ok(())
-            })
+                    Ok(())
+                })?;
+            }
+            Ok(())
         })?;
         self.list_workflow_steps(rid)
     }
+}
+
+fn record_send_outcome(tx: &Connection, rid: &str, lease: &str) -> Result<Option<Value>, DbError> {
+    if tx.execute(
+        "UPDATE workflow_send_approvals SET closed=1 WHERE run_id=?1 AND lease_id=?2 AND closed=0",
+        params![rid, lease],
+    )? != 1
+    {
+        return Ok(None);
+    }
+    let (idx, attempt, raw, effect, status): (i64, i64, String, String, String) = tx.query_row(
+        "SELECT w.step_index,x.attempt,x.output_json,w.effect_id,COALESCE(p.state,'unknown')
+         FROM workflow_send_approvals w
+         JOIN workflow_step_executions x ON x.workflow_run_id=w.run_id AND x.step_index=w.step_index
+           AND x.kind='effect_send' AND x.status='waiting_handoff'
+         LEFT JOIN personal_action_approvals p ON p.effect_id=w.effect_id AND p.lease_id=w.lease_id
+         WHERE w.lease_id=?1",
+        [lease],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let ok = status == "succeeded";
+    let mut receipt: Value = serde_json::from_str(&raw)?;
+    receipt["effectId"] = json!(effect);
+    receipt["status"] = json!(status);
+    if !ok {
+        receipt["errorCode"] = json!(if status == "outcome_uncertain" {
+            "outcome_uncertain"
+        } else {
+            "effect_send_failed"
+        });
+    }
+    let output = serde_json::to_string(&receipt)?;
+    tx.execute(
+        "UPDATE workflow_step_executions SET status=?4,output_json=?5,output_sha256=?6,ended_at=?7
+         WHERE workflow_run_id=?1 AND step_index=?2 AND attempt=?3",
+        params![
+            rid,
+            idx,
+            attempt,
+            if ok { "succeeded" } else { "failed" },
+            output,
+            sha256_lower_hex(output.as_bytes()),
+            now_millis()
+        ],
+    )?;
+    Ok(ok.then_some(receipt))
 }
